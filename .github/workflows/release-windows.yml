@@ -1,0 +1,95 @@
+name: Build & Release Windows .exe
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Version à compiler (ex: 1.0.0) — laissez vide pour utiliser package.json'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync GitHub owner/repo & release version
+        shell: node {0}
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPO_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO_NAME: ${{ github.event.repository.name }}
+          MANUAL_VERSION: ${{ inputs.release_version }}
+        run: |
+          const fs = require('fs');
+
+          // 1. Auto-fill desktop-release.config.json if still using placeholder owner
+          const cfgPath = 'desktop-release.config.json';
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          if (!cfg.githubOwner || cfg.githubOwner === 'REMPLACER_PAR_TON_PSEUDO_GITHUB') {
+            cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
+            cfg.githubRepo = process.env.GITHUB_REPO_NAME;
+            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+            console.log(`Auto-configured GitHub feed: ${cfg.githubOwner}/${cfg.githubRepo}`);
+          }
+
+          // 2. Sync package.json version from git tag (e.g. v1.0.2 -> 1.0.2) or manual input
+          const tag = process.env.GITHUB_REF_NAME || '';
+          const manual = (process.env.MANUAL_VERSION || '').trim();
+          const detectedVersion = manual || (tag.startsWith('v') ? tag.slice(1) : '');
+          if (detectedVersion && /^\d+\.\d+\.\d+/.test(detectedVersion)) {
+            const pkgPath = 'package.json';
+            const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+            pkg.version = detectedVersion;
+            fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+            console.log(`Synced package.json version to ${detectedVersion}`);
+          }
+
+      - name: Install web dependencies
+        run: npm install
+
+      - name: Install Electron desktop packaging & mandatory updater dependencies
+        run: |
+          npm install --save-exact electron-updater
+          npm install --save-dev electron electron-builder
+
+      - name: Build web bundle for Electron (relative paths)
+        shell: bash
+        run: ELECTRON_BUILD=true npm run build
+
+      - name: Build Windows .exe Installer + Portable & Publish to GitHub Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            npx electron-builder --win --config electron-builder.config.cjs --publish always
+          else
+            npx electron-builder --win --config electron-builder.config.cjs --publish never
+          fi
+
+      - name: Upload Windows .exe artifacts (always downloadable from Actions tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ant-Colony-Windows-EXE
+          path: |
+            release/*.exe
+            release/latest.yml
+            release/*.blockmap
+          if-no-files-found: error

@@ -1,0 +1,9 @@
+{
+  "appName": "Ant Colony",
+  "appId": "com.antcolony.rts",
+  "githubOwner": "REMPLACER_PAR_TON_PSEUDO_GITHUB",
+  "githubRepo": "ant-colony",
+  "mandatoryUpdate": true,
+  "autoRestartDelaySec": 5,
+  "recheckIntervalMinutes": 15
+}

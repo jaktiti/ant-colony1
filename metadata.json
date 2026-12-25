@@ -1,0 +1,6 @@
+{
+  "name": "Ant Colony - StarCraft II Arcade Sim",
+  "description": "A StarCraft II Arcade-inspired RTS colony sim where you command a thriving subterranean ant colony, harvest surface resources, dig intricate tunnels, hatch specialized castes, and defend the Queen against fierce subterranean and surface predator invasions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

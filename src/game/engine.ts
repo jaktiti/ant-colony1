@@ -1,0 +1,5786 @@
+/**
+ * Ant Colony - StarCraft II Arcade Sim
+ * 60 FPS Canvas RTS Simulation Engine
+ * Big Central Empty Zone, Side Burrow Walls with Mucus,
+ * Queen 250 Energy Instant Break, Dynamic 5s Resource Spawner,
+ * Dual-Mode Harvesters (Cloaked Worker vs Passive +2/3s Siphon)
+ */
+
+import {
+  AntEntity,
+  EnemyEntity,
+  ResourceNode,
+  MapTile,
+  BuildingEntity,
+  BuildingType,
+  Projectile,
+  Particle,
+  PheromoneBeacon,
+  UpgradesState,
+  WaveInfo,
+  ColonyResources,
+  RunStats,
+  AntCaste,
+  GameMode,
+  CTFState,
+  MapSizeId,
+  MapLayoutId,
+  MAP_SIZES,
+  MAP_LAYOUTS,
+  AntOrder,
+  AntOrderType,
+  AntCommandMode,
+  PendingBuildOrder,
+  QueenType,
+} from './types';
+import { generateOrganicBorderMap } from './mapGenerator';
+import { multiplayer } from './multiplayer';
+import {
+  CASTE_CONFIGS,
+  BUILDING_CONFIGS,
+  ENEMY_CONFIGS,
+  calculateAntDamage,
+  calculateAntMaxHp,
+  calculateAntRange,
+  calculateAntAttackCooldown,
+  calculateWorkerHarvestYield,
+  calculateFireTitanDamage,
+  calculateProjectileDamageAfterArmor,
+  calculateAntSpeed,
+  calculateIncomingDamage,
+  calculateEnemyEffectiveSpeed,
+  calculateQueenEnergyRegen,
+  generateWaveEnemies,
+  canPlaceBuilding,
+  canPlaceBuildingOnGrid,
+  calculateMaxPopulation,
+  isCasteUnlocked,
+  calculateTurretStats,
+  UPGRADE_CONFIGS,
+  WORKER_MAX_CARRY_CAPACITY,
+  getStealthUpgradeCost,
+  getPassiveUpgradeCost,
+  calculateBatchSiphonCost,
+  getBuildingAntUpgradeCost,
+  calculateCombatRespawnTime,
+} from './rules';
+import { sound } from './audio';
+import {
+  findAStarPath,
+  calculateContourStep,
+  navigateUnitWithAvoidance,
+  resolveWallRepulsion,
+  isCircleWalkable,
+  getWalkableTarget,
+  hasLineOfSight,
+} from './pathfinding';
+import { PlayerLeaderboardEntry } from './types';
+import { FogOfWarManager, FogState, DynamicFogTarget, FogTarget, FogVisionSource } from './fogOfWar';
+import { HighCraftRenderer, RenderContextState } from './renderer';
+
+export { FogOfWarManager, FogState, DynamicFogTarget };
+export type { FogTarget, FogVisionSource };
+
+export const MAP_COLS = 42;
+export const MAP_ROWS = 32;
+export const TILE_SIZE = 60;
+export const WORLD_WIDTH = MAP_COLS * TILE_SIZE;  // 2520
+export const WORLD_HEIGHT = MAP_ROWS * TILE_SIZE; // 1920
+export const CAMERA_BOTTOM_HUD_PADDING = TILE_SIZE * 3.5; // Extra bottom scroll margin so HUD never hides lower map rows
+
+// Central Empty Zone Bounds (no mucus, open foraging field)
+export const CENTER_MIN_COL = 10;
+export const CENTER_MAX_COL = 31;
+export const CENTER_MIN_ROW = 6;
+export const CENTER_MAX_ROW = 25;
+
+export const TEAM_BASES: Record<'red' | 'blue' | 'green' | 'purple', { x: number; y: number; name: string }> = {
+  red: { x: 360, y: 960, name: 'Ouest (Rouge)' },
+  blue: { x: 2160, y: 960, name: 'Est (Bleue)' },
+  green: { x: 1260, y: 210, name: 'Nord (Verte)' },
+  purple: { x: 1260, y: 1710, name: 'Sud (Violette)' },
+};
+
+export interface EngineOptions {
+  isEndlessMode?: boolean;
+  gameMode?: GameMode;
+  playerTeam?: 'red' | 'blue' | 'green' | 'purple';
+  roomId?: string;
+  flagScoreLimit?: number;
+  pseudo?: string;
+  mapSize?: MapSizeId;
+  mapLayout?: MapLayoutId;
+  queenType?: QueenType;
+}
+
+export interface EngineCallbacks {
+  onStateUpdate: (data: {
+    resources: ColonyResources;
+    wave: WaveInfo;
+    selectedAnts: AntEntity[];
+    selectedBuilding: BuildingEntity | null;
+    buildings: BuildingEntity[];
+    upgrades: UpgradesState;
+    stats: RunStats;
+    queenHp: number;
+    maxQueenHp: number;
+    queenEnergy: number;
+    maxQueenEnergy: number;
+    stealthHarvesterCount: number;
+    passiveHarvesterCount: number;
+    touchMode?: 'action' | 'select' | 'pan';
+    buildMode?: BuildingType | null;
+    gameMode?: GameMode;
+    playerTeam?: 'red' | 'blue' | 'green' | 'purple';
+    ctfScores?: Record<string, number>;
+    flagCarrierTeam?: string | null;
+    pvpQueens?: Array<{ team: string; name: string; hp: number; maxHp: number; isAlive: boolean; isPlayer: boolean }>;
+    queenType?: QueenType;
+    commandCursor?: 'attack_move' | 'patrol' | 'move' | null;
+    pendingBuildsCount?: number;
+    controlGroups?: Record<number, number>;
+  }) => void;
+  onGameOver: (stats: RunStats) => void;
+  onVictory: (stats: RunStats) => void;
+}
+
+export class AntColonyEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private callbacks: EngineCallbacks;
+
+  // Simulation State
+  public isRunning: boolean = false;
+  public isPaused: boolean = false;
+  private animationFrameId: number | null = null;
+  private lastTime: number = 0;
+  private hitstopTimer: number = 0;
+  private gfx: HighCraftRenderer = new HighCraftRenderer();
+
+  // Camera
+  public cameraX: number = 1260 - 640;
+  public cameraY: number = 960 - 450;
+  public cameraZoom: number = 1.0;
+  public viewWidth: number = 1280;
+  public viewHeight: number = 800;
+
+  // Input State
+  private keysHeld: Set<string> = new Set();
+  private mouseX: number = 0;
+  private mouseY: number = 0;
+  private isMouseDownLeft: boolean = false;
+  private isMouseDownMiddle: boolean = false;
+  private boxSelectStart: { x: number; y: number } | null = null;
+  private middlePanStart: { mouseX: number; mouseY: number; camX: number; camY: number } | null = null;
+  private rightDragStart: {
+    mouseX: number;
+    mouseY: number;
+    camX: number;
+    camY: number;
+    shiftKey: boolean;
+    isDragging: boolean;
+  } | null = null;
+  private lastHotkeyCode: string = '';
+  private lastHotkeyTime: number = 0;
+
+  // Touch & Mobile state
+  public touchMode: 'action' | 'select' | 'pan' = 'action';
+  private touchStartPos: { screenX: number; screenY: number; worldX: number; worldY: number } | null = null;
+  private touchStartTime: number = 0;
+  private isTouchDragging: boolean = false;
+  private touchPanStart: { screenX: number; screenY: number; camX: number; camY: number } | null = null;
+  private lastPinchDistance: number | null = null;
+  private lastPinchCenter: { x: number; y: number } | null = null;
+
+  // Building Placement & StarCraft II Tactical Command Modes
+  public buildMode: BuildingType | null = null;
+  public commandCursor: 'attack_move' | 'patrol' | 'move' | null = null;
+  public selectedBuilding: BuildingEntity | null = null;
+  public pendingBuilds: PendingBuildOrder[] = [];
+  public controlGroups: Record<number, string[]> = {};
+  private activeSubgroupCasteIndex: number = 0;
+
+  // Game Entities
+  public ants: AntEntity[] = [];
+  public enemies: EnemyEntity[] = [];
+  public resources: ResourceNode[] = [];
+  public mapTiles: MapTile[] = [];
+  public buildings: BuildingEntity[] = [];
+  public projectiles: Projectile[] = [];
+  public particles: Particle[] = [];
+  public beacons: PheromoneBeacon[] = [];
+
+  // Colony Economy (Single Resource: Food)
+  public colonyResources: ColonyResources = {
+    food: 250, // Starts with 250 food as requested
+    larvae: 4,
+    maxLarvae: 15,
+    population: 0,
+    maxPopulation: 15, // Base population; increased by military den buildings up to 100
+  };
+
+  public upgrades: UpgradesState = {
+    // Reine
+    queenDamageLevel: 0,
+    queenHpLevel: 0,
+    queenRegenLevel: 0,
+    diggingSpeedLevel: 0,
+    queenEnergyRegenLevel: 0,
+
+    // Ouvrière
+    workerSpeedLevel: 0,
+    workerHarvestSpeedLevel: 0,
+    workerArmorLevel: 0,
+
+    // Soldat
+    soldierDamageLevel: 0,
+    soldierArmorLevel: 0,
+    soldierAttackSpeedLevel: 0,
+
+    // Cracheuse
+    spitterDamageLevel: 0,
+    spitterRangeLevel: 0,
+    spitterAttackSpeedLevel: 0,
+
+    // Vitesse de production combat
+    combatProductionSpeedLevel: 0,
+
+    // Titan
+    titanHpLevel: 0,
+    titanDamageLevel: 0,
+    titanArmorLevel: 0,
+
+    // Tourelle
+    turretDamageLevel: 0,
+    turretRangeLevel: 0,
+    turretRegenLevel: 0,
+    turretHpLevel: 0,
+
+    // Défense
+    defenseSlowUpgrade: false,
+  };
+
+  public wave: WaveInfo = {
+    waveNumber: 1,
+    totalWaves: 10,
+    timeRemaining: 45,
+    waveDuration: 45,
+    incomingWarning: false,
+    isWaveActive: false,
+    enemyCount: 0,
+  };
+
+  public stats: RunStats = {
+    score: 0,
+    enemiesDefeated: 0,
+    antsHatched: 0,
+    foodGathered: 0,
+    dirtExcavated: 0,
+    wavesCleared: 0,
+    elapsedTime: 0,
+    buildingsConstructed: 0,
+  };
+
+  private larvaSpawnTimer: number = 0;
+  private resourceSpawnTimer: number = 0; // Spawns resource every 5s in central zone
+  private uiSyncFrameCount: number = 0;
+  private cameraShake: number = 0;
+
+  // Harvester Specialization Counters (starts at 5 and 10, increasing by 1)
+  public stealthHarvesterCount: number = 0;
+  public passiveHarvesterCount: number = 0;
+  public isEndlessMode: boolean = false;
+
+  // Multiplayer & Game Mode
+  public gameMode: GameMode = 'waves';
+  public playerTeam: 'red' | 'blue' | 'green' | 'purple' = 'red';
+  public roomId: string | null = null;
+  public playerPseudo: string = 'Fourmi-Alpha';
+  // Map configuration (Square 28x28, 36x36, 44x44)
+  public mapSize: MapSizeId = 'medium';
+  public mapLayout: MapLayoutId = 'random';
+  public queenType: QueenType = 'standard';
+  public mapCols: number = 36;
+  public mapRows: number = 36;
+  public worldWidth: number = 36 * TILE_SIZE;
+  public worldHeight: number = 36 * TILE_SIZE;
+  public centerMinCol: number = 11;
+  public centerMaxCol: number = 24;
+  public centerMinRow: number = 11;
+  public centerMaxRow: number = 24;
+
+  public ctfState: CTFState = {
+    flagPos: { x: 36 * TILE_SIZE / 2, y: 36 * TILE_SIZE / 2 },
+    flagCarrierId: null,
+    flagCarrierTeam: null,
+    scores: { red: 0, blue: 0, green: 0, purple: 0 },
+    scoreLimit: 3,
+  };
+  public pvpQueens: Array<{ team: 'red' | 'blue' | 'green' | 'purple'; id: string; name: string; hp: number; maxHp: number; isAlive: boolean; isPlayer: boolean }> = [];
+  public fogManager: FogOfWarManager;
+  public get isFogOfWarEnabled(): boolean {
+    return this.fogManager ? this.fogManager.isEnabled : true;
+  }
+  public set isFogOfWarEnabled(enabled: boolean) {
+    if (this.fogManager) {
+      this.fogManager.isEnabled = enabled;
+    }
+  }
+  public isShiftActive: boolean = false; // Shift order queue mode (keyboard Shift or mobile HUD toggle)
+
+  public toggleShiftQueue(active?: boolean): boolean {
+    this.isShiftActive = active !== undefined ? active : !this.isShiftActive;
+    return this.isShiftActive;
+  }
+  private lastClickTime: number = 0;
+  private lastClickedAntId: string | null = null;
+  private lastTapAntTime: number = 0;
+  private lastTapAntId: string | null = null;
+  private peerSyncTimer: number = 0;
+  private unbindPeerListeners: (() => void) | null = null;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    callbacks: EngineCallbacks,
+    options?: EngineOptions
+  ) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d', { alpha: false })!;
+    this.callbacks = callbacks;
+    this.isEndlessMode = options?.isEndlessMode ?? false;
+    this.gameMode = options?.gameMode ?? 'waves';
+    this.playerTeam = options?.playerTeam ?? 'red';
+    this.roomId = options?.roomId ?? null;
+    this.playerPseudo = options?.pseudo ?? 'Fourmi-Alpha';
+
+    this.mapSize = options?.mapSize ?? 'medium';
+    this.mapLayout = options?.mapLayout ?? 'random';
+    this.queenType = options?.queenType ?? 'standard';
+
+    const sizeConfig = MAP_SIZES[this.mapSize] || MAP_SIZES.medium;
+    this.mapCols = sizeConfig.gridSize;
+    this.mapRows = sizeConfig.gridSize;
+    this.worldWidth = sizeConfig.worldSize;
+    this.worldHeight = sizeConfig.worldSize;
+
+    // Classic RTS 3-State Fog of War Manager
+    this.fogManager = new FogOfWarManager(this.mapCols, this.mapRows, this.worldWidth, this.worldHeight, TILE_SIZE);
+    this.fogManager.setLineOfSightChecker((x1, y1, x2, y2) => this.hasVisionLineOfSight(x1, y1, x2, y2));
+
+    // Enforce user strict condition: "la seule condition c'est qu'il y ait une zone vide au centre"
+    const halfGrid = Math.floor(this.mapCols / 2);
+    const centerSpan = Math.floor(this.mapCols * 0.19);
+    this.centerMinCol = halfGrid - centerSpan;
+    this.centerMaxCol = halfGrid + centerSpan;
+    this.centerMinRow = halfGrid - centerSpan;
+    this.centerMaxRow = halfGrid + centerSpan;
+
+    this.ctfState.flagPos = { x: this.worldWidth / 2, y: this.worldHeight / 2 };
+    this.cameraX = (this.worldWidth / 2) - 640;
+    this.cameraY = (this.worldHeight / 2) - 450;
+
+    if (options?.flagScoreLimit) {
+      this.ctfState.scoreLimit = options.flagScoreLimit;
+    }
+
+    if (this.isEndlessMode) {
+      this.wave.isEndlessMode = true;
+      this.wave.totalWaves = 999;
+    }
+
+    this.handleResize();
+    this.initMap();
+    this.initColony();
+    this.bindEvents();
+    this.setupMultiplayerSync();
+  }
+
+  public getTeamBase(team: 'red' | 'blue' | 'green' | 'purple'): { x: number; y: number; name: string } {
+    const midX = this.worldWidth / 2;
+    const midY = this.worldHeight / 2;
+    const offsetFromEdge = Math.round(this.mapCols * 0.12) * TILE_SIZE + TILE_SIZE / 2;
+
+    switch (team) {
+      case 'red':
+        return { x: offsetFromEdge, y: midY, name: 'Ouest (Rouge)' };
+      case 'blue':
+        return { x: this.worldWidth - offsetFromEdge, y: midY, name: 'Est (Bleue)' };
+      case 'green':
+        return { x: midX, y: offsetFromEdge, name: 'Nord (Verte)' };
+      case 'purple':
+        return { x: midX, y: this.worldHeight - offsetFromEdge, name: 'Sud (Violette)' };
+    }
+  }
+
+  public handleResize() {
+    if (typeof window === 'undefined') {
+      this.viewWidth = 1280;
+      this.viewHeight = 800;
+      return;
+    }
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rect = this.canvas.getBoundingClientRect();
+    this.viewWidth = rect.width || window.innerWidth;
+    this.viewHeight = rect.height || window.innerHeight;
+
+    this.canvas.width = Math.round(this.viewWidth * dpr);
+    this.canvas.height = Math.round(this.viewHeight * dpr);
+    this.ctx.resetTransform?.();
+    this.ctx.scale(dpr, dpr);
+  }
+
+  /**
+   * Initializes Map using the organic contiguous-border generator:
+   * - Strictly square dimensions (28x28, 36x36, 44x44, 65x65)
+   * - Minimum 7 solid wall blocks from every border (zero detached islands)
+   * - Non-linear organic cavern boundaries attached continuously to outer edges
+   * - Guaranteed empty cleared center zone (no mucus, no walls)
+   */
+  public initMap() {
+    this.mapTiles = [];
+    this.resources = [];
+    this.buildings = [];
+    this.pendingBuilds = [];
+
+    this.mapTiles = generateOrganicBorderMap({
+      cols: this.mapCols,
+      rows: this.mapRows,
+      tileSize: TILE_SIZE,
+      centerMinCol: this.centerMinCol,
+      centerMaxCol: this.centerMaxCol,
+      centerMinRow: this.centerMinRow,
+      centerMaxRow: this.centerMaxRow,
+    });
+
+    // Dynamic initial central resources (5 for small, 7 for medium, 9 for large, 14 for colossal 65x65)
+    const initialResources = this.mapSize === 'small' ? 5 : this.mapSize === 'colossal' ? 14 : this.mapSize === 'large' ? 9 : 7;
+    for (let i = 0; i < initialResources; i++) {
+      this.spawnRandomCentralResource();
+    }
+
+    // Reset Fog of War for new map grid
+    if (this.fogManager) {
+      this.fogManager.init(this.mapCols, this.mapRows, this.worldWidth, this.worldHeight, TILE_SIZE);
+      this.fogManager.setLineOfSightChecker((x1, y1, x2, y2) => this.hasVisionLineOfSight(x1, y1, x2, y2));
+    }
+
+    this.centerOn(this.worldWidth / 2, this.worldHeight / 2);
+  }
+
+  /**
+   * Spawns a random resource point in the central open zone (max 200 amount, max 20 nodes total)
+   */
+  public spawnRandomCentralResource(): boolean {
+    if (this.resources.length >= 20) return false;
+
+    const col = this.centerMinCol + 1 + Math.floor(Math.random() * (this.centerMaxCol - this.centerMinCol - 1));
+    const row = this.centerMinRow + 1 + Math.floor(Math.random() * (this.centerMaxRow - this.centerMinRow - 1));
+
+    const x = col * TILE_SIZE + TILE_SIZE * 0.2 + Math.random() * (TILE_SIZE * 0.6);
+    const y = row * TILE_SIZE + TILE_SIZE * 0.2 + Math.random() * (TILE_SIZE * 0.6);
+
+    const styles: ('sugar' | 'seed' | 'aphid')[] = ['sugar', 'aphid', 'seed'];
+    const visualStyle = styles[Math.floor(Math.random() * styles.length)];
+
+    this.resources.push({
+      id: `res_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      type: 'food',
+      visualStyle,
+      x,
+      y,
+      amount: 200,
+      maxAmount: 200,
+      radius: 20,
+    });
+    return true;
+  }
+
+  public getTile(col: number, row: number): MapTile | null {
+    if (col < 0 || col >= this.mapCols || row < 0 || row >= this.mapRows) return null;
+    return this.mapTiles[row * this.mapCols + col] || null;
+  }
+
+  public getTileAtWorld(x: number, y: number): MapTile | null {
+    const col = Math.floor(x / TILE_SIZE);
+    const row = Math.floor(y / TILE_SIZE);
+    return this.getTile(col, row);
+  }
+
+  /**
+   * Accurate AABB bounding-box check: prioritizes exact tile footprint first so adjacent buildings
+   * (e.g., dense Forager Nest grids) never steal clicks from each other, then falls back to nearest padded center.
+   */
+  public getBuildingAtWorld(worldX: number, worldY: number, padding: number = 18): BuildingEntity | null {
+    // Pass 1: Exact footprint match (zero overlap between adjacent tiles)
+    for (const b of this.buildings) {
+      const left = b.gridX * TILE_SIZE;
+      const right = (b.gridX + b.tileWidth) * TILE_SIZE;
+      const top = b.gridY * TILE_SIZE;
+      const bottom = (b.gridY + b.tileHeight) * TILE_SIZE;
+      if (worldX >= left && worldX <= right && worldY >= top && worldY <= bottom) {
+        return b;
+      }
+    }
+
+    // Pass 2: Generous touch/click padding fallback choosing the CLOSEST building center
+    let closest: BuildingEntity | null = null;
+    let closestDistSq = Infinity;
+    for (const b of this.buildings) {
+      const left = b.gridX * TILE_SIZE - padding;
+      const right = (b.gridX + b.tileWidth) * TILE_SIZE + padding;
+      const top = b.gridY * TILE_SIZE - padding;
+      const bottom = (b.gridY + b.tileHeight) * TILE_SIZE + padding;
+      if (worldX >= left && worldX <= right && worldY >= top && worldY <= bottom) {
+        const dx = b.worldX - worldX;
+        const dy = b.worldY - worldY;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < closestDistSq) {
+          closestDistSq = distSq;
+          closest = b;
+        }
+      }
+    }
+    return closest;
+  }
+
+  /**
+   * Finds a random cleared spawn position strictly in the central zone without mucus
+   * ("le spawn de la reine dans la base c'est non, le spawn c'est dans la zone sans mucus")
+   */
+  public getRandomClearedSpawnPos(excludePos?: { x: number; y: number }, minDistance: number = 220): { x: number; y: number } {
+    const candidates = this.mapTiles.filter((t) => {
+      if (t.blocked || t.hasMucus || t.type !== 'cleared') return false;
+      const inCenter =
+        t.col >= this.centerMinCol &&
+        t.col <= this.centerMaxCol &&
+        t.row >= this.centerMinRow &&
+        t.row <= this.centerMaxRow;
+      if (!inCenter) return false;
+
+      if (excludePos) {
+        const tx = t.x + TILE_SIZE / 2;
+        const ty = t.y + TILE_SIZE / 2;
+        const dist = Math.hypot(tx - excludePos.x, ty - excludePos.y);
+        if (dist < minDistance) return false;
+      }
+      return true;
+    });
+
+    if (candidates.length > 0) {
+      const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+      return {
+        x: chosen.x + TILE_SIZE * 0.25 + Math.random() * (TILE_SIZE * 0.5),
+        y: chosen.y + TILE_SIZE * 0.25 + Math.random() * (TILE_SIZE * 0.5),
+      };
+    }
+
+    // Fallback: any cleared tile without mucus
+    const allCleared = this.mapTiles.filter((t) => !t.blocked && !t.hasMucus);
+    if (allCleared.length > 0) {
+      const chosen = allCleared[Math.floor(Math.random() * allCleared.length)];
+      return {
+        x: chosen.x + TILE_SIZE / 2,
+        y: chosen.y + TILE_SIZE / 2,
+      };
+    }
+
+    return {
+      x: this.worldWidth / 2,
+      y: this.worldHeight / 2,
+    };
+  }
+
+  /**
+   * Handles building destruction when attacked by enemies
+   */
+  public destroyBuilding(b: BuildingEntity) {
+    const idx = this.buildings.findIndex((bld) => bld.id === b.id);
+    if (idx !== -1) {
+      this.buildings.splice(idx, 1);
+    }
+    if (this.selectedBuilding?.id === b.id) {
+      this.selectedBuilding = null;
+    }
+    // Free any worker assigned to this building
+    for (const ant of this.ants) {
+      if (ant.assignedBuildingId === b.id) {
+        ant.assignedBuildingId = undefined;
+        ant.state = 'idle';
+        ant.isCloaked = false;
+      }
+    }
+    // Retarget enemies targeting this building
+    for (const enemy of this.enemies) {
+      if (enemy.targetBuildingId === b.id) {
+        enemy.targetBuildingId = null;
+        enemy.spottedTargetType = null;
+      }
+    }
+    this.spawnParticleBurst(b.worldX, b.worldY, '#f97316', 22);
+    sound.playDeath(false);
+    this.cameraShake = 4;
+    this.updateColonyPopulation();
+    this.syncUIState();
+  }
+
+  /**
+   * Immediately synchronizes state with React HUD without waiting for throttled frame counter
+   */
+  /**
+   * Immediately synchronizes state with React HUD without waiting for throttled frame counter
+   */
+  public syncUIState() {
+    const queen = this.ants.find((a) => a.caste === 'queen' && a.team === this.playerTeam) || this.ants.find((a) => a.caste === 'queen');
+    this.updateColonyPopulation();
+    this.callbacks.onStateUpdate({
+      resources: { ...this.colonyResources },
+      wave: {
+        ...this.wave,
+        enemyCount: this.enemies.length,
+        isEndlessMode: this.isEndlessMode,
+      },
+      selectedAnts: this.ants.filter((a) => a.selected),
+      selectedBuilding: this.selectedBuilding ? { ...this.selectedBuilding } : null,
+      buildings: [...this.buildings],
+      upgrades: { ...this.upgrades },
+      stats: { ...this.stats },
+      queenHp: queen?.hp || 0,
+      maxQueenHp: queen?.maxHp || 800,
+      queenEnergy: Math.round(queen?.energy || 0),
+      maxQueenEnergy: 250,
+      stealthHarvesterCount: this.stealthHarvesterCount,
+      passiveHarvesterCount: this.passiveHarvesterCount,
+      touchMode: this.touchMode,
+      buildMode: this.buildMode,
+      gameMode: this.gameMode,
+      playerTeam: this.playerTeam,
+      ctfScores: { ...this.ctfState.scores },
+      flagCarrierTeam: this.ctfState.flagCarrierTeam,
+      pvpQueens: this.pvpQueens.map((q) => {
+        const found = this.ants.find((a) => a.id === q.id);
+        return {
+          ...q,
+          hp: found ? found.hp : 0,
+          isAlive: found ? found.hp > 0 : false,
+        };
+      }),
+      queenType: this.queenType,
+      commandCursor: this.commandCursor,
+      pendingBuildsCount: this.pendingBuilds.length,
+      controlGroups: this.getControlGroupCounts(),
+    });
+  }
+
+  private initColony() {
+    this.ants = [];
+    this.enemies = [];
+    this.pvpQueens = [];
+
+    // Spawn Queen randomly in the central open zone without mucus ("le spawn de la reine dans la base c'est non, le spawn c'est dans la zone sans mucus")
+    const queenSpawn = this.getRandomClearedSpawnPos();
+    const spawnX = queenSpawn.x;
+    const spawnY = queenSpawn.y;
+
+    const isFireQueen = this.queenType === 'fire';
+    const queen: AntEntity = {
+      id: `ant_queen_${this.playerTeam}`,
+      caste: 'queen',
+      team: this.playerTeam,
+      queenType: this.queenType,
+      x: spawnX,
+      y: spawnY,
+      vx: 0,
+      vy: 0,
+      radius: CASTE_CONFIGS.queen.radius,
+      angle: 0,
+      speed: CASTE_CONFIGS.queen.speed,
+      maxHp: CASTE_CONFIGS.queen.maxHp,
+      hp: CASTE_CONFIGS.queen.maxHp,
+      damage: isFireQueen ? 35 : CASTE_CONFIGS.queen.damage,
+      range: CASTE_CONFIGS.queen.range,
+      attackCooldown: CASTE_CONFIGS.queen.attackCooldown,
+      lastAttackTime: 0,
+      state: 'idle',
+      targetPos: null,
+      targetEntityId: null,
+      targetTileKey: null,
+      carryingType: null,
+      carryingAmount: 0,
+      selected: true,
+      legPhase: 0,
+      hitFlashTimer: 0,
+      energy: 250,
+      maxEnergy: 250,
+    };
+    this.ants.push(queen);
+
+    this.pvpQueens.push({
+      team: this.playerTeam,
+      id: queen.id,
+      name: this.playerPseudo,
+      hp: queen.hp,
+      maxHp: queen.maxHp,
+      isAlive: true,
+      isPlayer: true,
+    });
+
+    // In PvP or CTF mode: spawn opposing rival queen randomly in non-mucus zone
+    if (this.gameMode === 'pvp' || this.gameMode === 'ctf') {
+      const opposingTeam: 'red' | 'blue' | 'green' | 'purple' =
+        this.playerTeam === 'red' ? 'blue' : 'red';
+      const oppSpawn = this.getRandomClearedSpawnPos(queenSpawn, 240);
+
+      const rivalQueen: AntEntity = {
+        id: `ant_queen_${opposingTeam}`,
+        caste: 'queen',
+        team: opposingTeam,
+        x: oppSpawn.x,
+        y: oppSpawn.y,
+        vx: 0,
+        vy: 0,
+        radius: CASTE_CONFIGS.queen.radius,
+        angle: Math.PI,
+        speed: CASTE_CONFIGS.queen.speed,
+        maxHp: CASTE_CONFIGS.queen.maxHp,
+        hp: CASTE_CONFIGS.queen.maxHp,
+        damage: CASTE_CONFIGS.queen.damage,
+        range: CASTE_CONFIGS.queen.range,
+        attackCooldown: CASTE_CONFIGS.queen.attackCooldown,
+        lastAttackTime: 0,
+        state: 'idle',
+        targetPos: null,
+        targetEntityId: null,
+        targetTileKey: null,
+        carryingType: null,
+        carryingAmount: 0,
+        selected: false,
+        legPhase: 0,
+        hitFlashTimer: 0,
+        energy: 250,
+        maxEnergy: 250,
+      };
+      this.ants.push(rivalQueen);
+
+      this.pvpQueens.push({
+        team: opposingTeam,
+        id: rivalQueen.id,
+        name: `Reine ${opposingTeam.toUpperCase()}`,
+        hp: rivalQueen.hp,
+        maxHp: rivalQueen.maxHp,
+        isAlive: true,
+        isPlayer: false,
+      });
+
+      // Spawn 2 rival guards for defense near rival queen
+      const guard1 = this.createAnt('soldier', oppSpawn.x - 30, oppSpawn.y - 30, { team: opposingTeam });
+      const guard2 = this.createAnt('soldier', oppSpawn.x + 30, oppSpawn.y + 30, { team: opposingTeam });
+      this.ants.push(guard1, guard2);
+    }
+
+    if (this.gameMode === 'ctf') {
+      this.ctfState.flagPos = { x: this.worldWidth / 2, y: this.worldHeight / 2 };
+      this.ctfState.flagCarrierId = null;
+      this.ctfState.flagCarrierTeam = null;
+    }
+
+    // Center camera on player's queen
+    this.centerOn(spawnX, spawnY);
+    this.updateColonyPopulation();
+
+    // Initial Fog of War discovery around starting Queen and colony
+    if (this.fogManager) {
+      this.fogManager.update(
+        this.getPlayerVisionSources(),
+        (ox, oy, r, rays) => this.getVisionPolygon(ox, oy, r, rays)
+      );
+    }
+  }
+
+  public createAnt(
+    caste: AntCaste,
+    x: number,
+    y: number,
+    options?: {
+      assignedBuildingId?: string;
+      isTemporary?: boolean;
+      tempLifetime?: number;
+      isCloaked?: boolean;
+      team?: 'red' | 'blue' | 'green' | 'purple';
+    }
+  ): AntEntity {
+    const config = CASTE_CONFIGS[caste];
+    const isFireTitan = caste === 'titan' && this.queenType === 'fire';
+    const maxHp = calculateAntMaxHp(caste, this.upgrades, this.queenType);
+    const range = calculateAntRange(caste, this.upgrades, this.queenType);
+    const attackCooldown = calculateAntAttackCooldown(caste, this.upgrades, this.queenType);
+    const damage = isFireTitan ? calculateFireTitanDamage(this.upgrades) : calculateAntDamage(caste, this.upgrades);
+    return {
+      id: `ant_${caste}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      caste,
+      team: options?.team ?? this.playerTeam,
+      queenType: this.queenType,
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      radius: config.radius,
+      angle: Math.random() * Math.PI * 2,
+      speed: config.speed,
+      maxHp,
+      hp: maxHp,
+      damage,
+      range,
+      attackCooldown,
+      lastAttackTime: 0,
+      state: 'idle',
+      targetPos: null,
+      targetEntityId: null,
+      targetTileKey: null,
+      carryingType: null,
+      carryingAmount: 0,
+      selected: false,
+      legPhase: 0,
+      hitFlashTimer: 0,
+      assignedBuildingId: options?.assignedBuildingId,
+      isTemporary: options?.isTemporary,
+      tempLifetime: options?.tempLifetime,
+      isCloaked: options?.isCloaked,
+    };
+  }
+
+  public updateColonyPopulation() {
+    this.colonyResources.maxPopulation = calculateMaxPopulation(this.buildings);
+    const activeAnts = this.ants.filter((a) => a.caste !== 'queen' && !a.isTemporary).length;
+    const reservedTitans = this.buildings.filter((b) => b.type === 'titan_chamber' && b.isProducingTitan).length;
+    this.colonyResources.population = activeAnts + reservedTitans;
+  }
+
+  public setBuildMode(type: BuildingType | null) {
+    this.buildMode = type;
+    if (type) {
+      this.commandCursor = null;
+    }
+    this.syncUIState();
+  }
+
+  public setCommandCursor(mode: 'attack_move' | 'patrol' | 'move' | null) {
+    this.commandCursor = this.commandCursor === mode ? null : mode;
+    if (this.commandCursor) {
+      this.buildMode = null;
+    }
+    this.syncUIState();
+  }
+
+  private getPlayerQueen(): AntEntity | null {
+    return (
+      this.ants.find((a) => a.caste === 'queen' && (!a.team || a.team === this.playerTeam) && a.hp > 0) ||
+      this.ants.find((a) => a.caste === 'queen' && a.hp > 0) ||
+      null
+    );
+  }
+
+  /**
+   * Checks if a proposed building footprint overlaps any queued pending Queen build blueprint
+   */
+  private overlapsPendingBuild(col: number, row: number, tileWidth: number, tileHeight: number): boolean {
+    for (const pb of this.pendingBuilds) {
+      const overlapsX = col < pb.col + pb.tileWidth && col + tileWidth > pb.col;
+      const overlapsY = row < pb.row + pb.tileHeight && row + tileHeight > pb.row;
+      if (overlapsX && overlapsY) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Player-initiated building placement: reserves food, creates a construction blueprint,
+   * and commands the Queen to walk to the site and construct the building on arrival!
+   */
+  public orderQueenToBuild(type: BuildingType, col: number, row: number, keepBuildMode: boolean = false): boolean {
+    const config = BUILDING_CONFIGS[type];
+    if (!config) return false;
+
+    const queen = this.getPlayerQueen();
+    if (!queen) {
+      sound.playAlert();
+      return false;
+    }
+
+    const check = canPlaceBuildingOnGrid(
+      type,
+      col,
+      row,
+      this.colonyResources,
+      (c, r) => this.getTile(c, r),
+      this.buildings
+    );
+    if (!check.canPlace || this.overlapsPendingBuild(col, row, config.tileWidth, config.tileHeight)) {
+      sound.playAlert();
+      return false;
+    }
+
+    // Reserve food immediately so queued blueprints never overspend
+    this.colonyResources.food -= config.costFood;
+
+    const { tileWidth, tileHeight } = config;
+    const worldX = (col + tileWidth / 2) * TILE_SIZE;
+    const worldY = (row + tileHeight / 2) * TILE_SIZE;
+
+    const pending: PendingBuildOrder = {
+      id: `pbuild_${type}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      type,
+      col,
+      row,
+      tileWidth,
+      tileHeight,
+      worldX,
+      worldY,
+      costFood: config.costFood,
+    };
+
+    const distToSite = Math.hypot(worldX - queen.x, worldY - queen.y);
+    const buildReach = queen.radius + config.radius + TILE_SIZE * 0.75;
+    const queenHasQueuedBuilds = Boolean(queen.activeBuildId) || (queen.orderQueue?.some((o) => o.type === 'build') ?? false);
+
+    // If Queen is already right next to the site and has no earlier queued builds, construct immediately!
+    if (distToSite <= buildReach && !queenHasQueuedBuilds) {
+      this.finalizeBuildingConstruction(type, col, row, config.costFood);
+    } else {
+      this.pendingBuilds.push(pending);
+      const order: AntOrder = {
+        type: 'build',
+        targetPos: { x: worldX, y: worldY },
+        pendingBuildId: pending.id,
+        description: `Construire ${config.name}`,
+      };
+
+      // Chain onto Queen's queue if she is already walking to build another structure (or Shift is held)
+      if (queenHasQueuedBuilds || keepBuildMode) {
+        if (!queen.activeBuildId && queen.state === 'idle') {
+          this.executeAntOrder(queen, order);
+        } else {
+          queen.orderQueue = queen.orderQueue || [];
+          queen.orderQueue.push(order);
+        }
+      } else {
+        queen.orderQueue = [];
+        this.executeAntOrder(queen, order);
+      }
+
+      sound.playCommand();
+      this.beacons.push({ x: worldX, y: worldY, type: 'rally', life: 0.9 });
+    }
+
+    if (!(keepBuildMode && this.colonyResources.food >= config.costFood)) {
+      this.buildMode = null;
+    }
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Completes a pending Queen build order once the Queen arrives at the site
+   */
+  public completePendingBuild(pendingId: string): boolean {
+    const idx = this.pendingBuilds.findIndex((pb) => pb.id === pendingId);
+    if (idx === -1) return false;
+
+    const pending = this.pendingBuilds[idx];
+    this.pendingBuilds.splice(idx, 1);
+
+    // Re-validate tile footprint (with unlimited food check since food was already reserved)
+    const check = canPlaceBuildingOnGrid(
+      pending.type,
+      pending.col,
+      pending.row,
+      { ...this.colonyResources, food: pending.costFood },
+      (c, r) => this.getTile(c, r),
+      this.buildings
+    );
+    if (!check.canPlace) {
+      // Refund 100% reserved nectar if site became obstructed
+      this.colonyResources.food += pending.costFood;
+      sound.playAlert();
+      this.syncUIState();
+      return false;
+    }
+
+    this.finalizeBuildingConstruction(pending.type, pending.col, pending.row, pending.costFood);
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Cancels all pending unbuilt blueprints for the Queen and refunds 100% of their reserved food
+   */
+  public cancelQueenPendingBuilds(queen?: AntEntity): number {
+    if (this.pendingBuilds.length === 0) return 0;
+    const refunded = this.pendingBuilds.reduce((sum, pb) => sum + pb.costFood, 0);
+    const count = this.pendingBuilds.length;
+    this.colonyResources.food += refunded;
+    this.pendingBuilds = [];
+
+    const q = queen || this.getPlayerQueen();
+    if (q) {
+      if (q.activeBuildId) q.activeBuildId = null;
+      if (q.orderQueue) {
+        q.orderQueue = q.orderQueue.filter((o) => o.type !== 'build');
+      }
+    }
+    this.syncUIState();
+    return count;
+  }
+
+  /**
+   * Shared internal finalizer that materializes a BuildingEntity on the map
+   */
+  private finalizeBuildingConstruction(type: BuildingType, col: number, row: number, costFood: number): BuildingEntity {
+    const config = BUILDING_CONFIGS[type];
+    const { tileWidth, tileHeight } = config;
+    const worldX = (col + tileWidth / 2) * TILE_SIZE;
+    const worldY = (row + tileHeight / 2) * TILE_SIZE;
+
+    const turretStats = calculateTurretStats(this.upgrades);
+    const building: BuildingEntity = {
+      id: `bld_${type}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      type,
+      name: config.name,
+      gridX: col,
+      gridY: row,
+      tileWidth,
+      tileHeight,
+      worldX,
+      worldY,
+      radius: config.radius,
+      hp: type === 'turret' ? turretStats.maxHp : config.maxHp,
+      maxHp: type === 'turret' ? turretStats.maxHp : config.maxHp,
+      costFood,
+      spawnTimer: 0,
+      spawnInterval: type === 'defense_nest' ? 7.0 : 1.0,
+      spawnedUnitIds: [],
+      hasSlowUpgrade: this.upgrades.defenseSlowUpgrade,
+      slowRadius: 180,
+      mode: type === 'harvester' ? 'standard' : undefined,
+      specialization: type === 'harvester' ? 'none' : undefined,
+      passiveTimer: 0,
+      turretAttackTimer: 0,
+      turretRange: turretStats.range,
+      turretDamage: turretStats.damage,
+      regenTimer: 0,
+      upkeepTimer: 0,
+      isActive: true,
+      purchasedUnitCount: 0,
+      targetUnitCapacity: (type === 'soldier_chamber' || type === 'spitter_den' || type === 'harvester') ? 1 : 0,
+      isProducingTitan: false,
+      titanProductionTimer: 0,
+      titanProductionDuration: 15.0,
+    };
+
+    this.buildings.push(building);
+    this.stats.buildingsConstructed = (this.stats.buildingsConstructed || 0) + 1;
+    sound.playUpgrade();
+    this.spawnParticleBurst(worldX, worldY, '#38bdf8', 18);
+
+    // If Mucus Spreader: immediately spread mucus in a circle of 3.5 blocks!
+    if (type === 'mucus_spreader') {
+      for (const tile of this.mapTiles) {
+        const dist = Math.hypot(tile.col - col, tile.row - row);
+        if (dist <= 3.5 && !tile.blocked) {
+          tile.hasMucus = true;
+        }
+      }
+      this.spawnParticleBurst(worldX, worldY, '#a855f7', 24);
+    }
+
+    if (this.roomId) {
+      multiplayer.sendPeerAction({
+        action: 'building_constructed',
+        team: this.playerTeam,
+        buildingType: type,
+        col,
+        row,
+      });
+    }
+
+    // Spawn initial dedicated unit(s) for harvester, soldier chamber, and spitter den (1 unit base)
+    if (type === 'harvester') {
+      const dedicatedWorker = this.createAnt('worker', worldX, worldY, {
+        assignedBuildingId: building.id,
+        isCloaked: false,
+      });
+      this.ants.push(dedicatedWorker);
+      building.spawnedUnitIds.push(dedicatedWorker.id);
+      this.spawnParticleBurst(worldX, worldY, '#34d399', 12);
+    } else if (type === 'soldier_chamber') {
+      const soldier = this.createAnt('soldier', worldX, worldY + 10, {
+        assignedBuildingId: building.id,
+      });
+      this.ants.push(soldier);
+      building.spawnedUnitIds.push(soldier.id);
+      this.spawnParticleBurst(worldX, worldY, '#f87171', 14);
+    } else if (type === 'spitter_den') {
+      const spitter = this.createAnt('spitter', worldX, worldY + 10, {
+        assignedBuildingId: building.id,
+      });
+      this.ants.push(spitter);
+      building.spawnedUnitIds.push(spitter.id);
+      this.spawnParticleBurst(worldX, worldY, '#a3e635', 14);
+    }
+    // Titan Chamber requires manual purchase (200 N) with production timer, not auto-spawned!
+
+    this.updateColonyPopulation();
+    return building;
+  }
+
+  /**
+   * Construct a building immediately on a cleared tile with mucus (used by direct/programmatic callers)
+   */
+  public constructBuilding(type: BuildingType, col: number, row: number, keepBuildMode: boolean = false): boolean {
+    const config = BUILDING_CONFIGS[type];
+    if (!config) return false;
+
+    const check = canPlaceBuildingOnGrid(
+      type,
+      col,
+      row,
+      this.colonyResources,
+      (c, r) => this.getTile(c, r),
+      this.buildings
+    );
+    if (!check.canPlace) {
+      sound.playAlert();
+      return false;
+    }
+
+    this.colonyResources.food -= config.costFood;
+    this.finalizeBuildingConstruction(type, col, row, config.costFood);
+
+    if (!(keepBuildMode && this.colonyResources.food >= config.costFood)) {
+      this.buildMode = null;
+    }
+    this.syncUIState();
+    return true;
+  }
+
+  public cancelBuildMode(): boolean {
+    if (!this.buildMode && !this.commandCursor) return false;
+    this.buildMode = null;
+    this.commandCursor = null;
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Purchases an extra permanent ant on a Soldier Chamber or Spitter Den.
+   * Base produces 1 ant. Purchase 1: produces 2 ants (cost 60).
+   * Purchase 2: produces 3 ants (cost 70).
+   * Increases by +10 each time, up to 10 purchases max (11 ants total).
+   */
+  public upgradeBuildingAntCapacity(buildingId: string): boolean {
+    const b = this.buildings.find((bld) => bld.id === buildingId);
+    if (!b || (b.type !== 'soldier_chamber' && b.type !== 'spitter_den')) return false;
+
+    const currentPurchased = b.purchasedUnitCount || 0;
+    if (currentPurchased >= 10) {
+      sound.playAlert();
+      return false;
+    }
+
+    const cost = getBuildingAntUpgradeCost(currentPurchased);
+    if (this.colonyResources.food < cost) {
+      sound.playAlert();
+      return false;
+    }
+
+    if (this.colonyResources.population >= this.colonyResources.maxPopulation) {
+      sound.playAlert();
+      return false;
+    }
+
+    this.colonyResources.food -= cost;
+    b.purchasedUnitCount = currentPurchased + 1;
+    b.targetUnitCapacity = 1 + b.purchasedUnitCount;
+
+    const caste: AntCaste = b.type === 'soldier_chamber' ? 'soldier' : 'spitter';
+    const newUnit = this.createAnt(
+      caste,
+      b.worldX + (Math.random() - 0.5) * 24,
+      b.worldY + (Math.random() - 0.5) * 24,
+      { assignedBuildingId: b.id }
+    );
+    this.ants.push(newUnit);
+    b.spawnedUnitIds.push(newUnit.id);
+    this.updateColonyPopulation();
+    this.stats.antsHatched++;
+    sound.playUpgrade();
+    this.spawnParticleBurst(b.worldX, b.worldY, caste === 'soldier' ? '#f43f5e' : '#a3e635', 18);
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Purchases a Titan Colossus from the Titan Chamber (cost: 200 food).
+   * Has a production time (15s), does NOT produce titans indefinitely.
+   */
+  public buyTitan(buildingId: string): boolean {
+    const b = this.buildings.find((bld) => bld.id === buildingId);
+    if (!b || b.type !== 'titan_chamber') return false;
+
+    if (b.isProducingTitan) {
+      sound.playAlert();
+      return false;
+    }
+
+    if (this.colonyResources.food < 200) {
+      sound.playAlert();
+      return false;
+    }
+
+    if (this.colonyResources.population >= this.colonyResources.maxPopulation) {
+      sound.playAlert();
+      return false;
+    }
+
+    this.colonyResources.food -= 200;
+    b.isProducingTitan = true;
+    b.titanProductionTimer = 15.0;
+    b.titanProductionDuration = 15.0;
+    sound.playUpgrade();
+    this.spawnParticleBurst(b.worldX, b.worldY, '#818cf8', 22);
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Trains an extra combat unit directly from the selected building
+   */
+  public trainUnitFromBuilding(buildingId: string): boolean {
+    const b = this.buildings.find((bld) => bld.id === buildingId);
+    if (!b) return false;
+
+    if (b.type === 'soldier_chamber' || b.type === 'spitter_den') {
+      return this.upgradeBuildingAntCapacity(buildingId);
+    }
+    if (b.type === 'titan_chamber') {
+      return this.buyTitan(buildingId);
+    }
+    if (b.type === 'harvester' && b.mode !== 'passive_siphon') {
+      if (this.colonyResources.food < 20) {
+        sound.playAlert();
+        return false;
+      }
+      if (this.colonyResources.population >= this.colonyResources.maxPopulation) {
+        sound.playAlert();
+        return false;
+      }
+      this.colonyResources.food -= 20;
+      b.targetUnitCapacity = (b.targetUnitCapacity || 1) + 1;
+      const worker = this.createAnt('worker', b.worldX, b.worldY, {
+        assignedBuildingId: b.id,
+        isCloaked: b.mode === 'stealth_worker',
+      });
+      this.ants.push(worker);
+      b.spawnedUnitIds.push(worker.id);
+      this.updateColonyPopulation();
+      this.stats.antsHatched++;
+      sound.playHatch();
+      this.syncUIState();
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Selects all combat units assigned to a specific building so player can command them
+   */
+  public selectBuildingUnits(buildingId: string) {
+    const b = this.buildings.find((bld) => bld.id === buildingId);
+    if (!b) return;
+
+    const assigned = this.ants.filter((a) => a.assignedBuildingId === b.id && a.hp > 0);
+    if (assigned.length > 0) {
+      this.ants.forEach((a) => {
+        a.selected = a.assignedBuildingId === b.id;
+      });
+      this.selectedBuilding = null;
+      sound.playSelect();
+      this.centerOn(assigned[0].x, assigned[0].y);
+      this.syncUIState();
+    }
+  }
+
+  /**
+   * Specializes a Harvester permanently into either:
+   * - 'stealth_worker' : Cloaks the worker permanently. Cost starts at 5 food, increases by +1 each time.
+   * - 'passive_siphon' : Worker moves inside, generates +2 food every 4s. Cost starts at 10 food, increases by +1 each time.
+   * Once specialized, it CANNOT be modified or reverted!
+   */
+  public specializeHarvester(buildingId: string, spec: 'stealth_worker' | 'passive_siphon'): boolean {
+    const b = this.buildings.find((bld) => bld.id === buildingId);
+    if (!b || b.type !== 'harvester') return false;
+
+    // Permanent choice check: if already specialized, cannot change!
+    if (b.specialization && b.specialization !== 'none') {
+      sound.playAlert();
+      return false;
+    }
+
+    if (spec === 'stealth_worker') {
+      const cost = getStealthUpgradeCost(this.stealthHarvesterCount);
+      if (this.colonyResources.food < cost) {
+        sound.playAlert();
+        return false;
+      }
+
+      this.colonyResources.food -= cost;
+      this.stealthHarvesterCount++;
+      b.specialization = 'stealth_worker';
+      b.mode = 'stealth_worker';
+
+      // Find dedicated worker and cloak it
+      const worker = this.ants.find((a) => a.assignedBuildingId === b.id);
+      if (worker) {
+        worker.isCloaked = true;
+      }
+      sound.playUpgrade();
+      this.spawnParticleBurst(b.worldX, b.worldY, '#38bdf8', 25);
+      this.syncUIState();
+      return true;
+    } else if (spec === 'passive_siphon') {
+      const cost = getPassiveUpgradeCost(this.passiveHarvesterCount);
+      if (this.colonyResources.food < cost) {
+        sound.playAlert();
+        return false;
+      }
+
+      this.colonyResources.food -= cost;
+      this.passiveHarvesterCount++;
+      b.specialization = 'passive_siphon';
+      b.mode = 'passive_siphon';
+      b.passiveTimer = 0;
+
+      // Dedicated worker disappears into building
+      this.ants = this.ants.filter((a) => a.assignedBuildingId !== b.id);
+      b.spawnedUnitIds = [];
+      this.updateColonyPopulation();
+
+      sound.playUpgrade();
+      this.spawnParticleBurst(b.worldX, b.worldY, '#c084fc', 25);
+      this.syncUIState();
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * Batch-converts all eligible unspecialized Forager Nests into Passive Siphon mode in one click.
+   * Returns the number of nests converted.
+   */
+  public specializeAllHarvestersToSiphon(): number {
+    const eligible = this.buildings.filter(
+      (b) => b.type === 'harvester' && b.hp > 0 && (!b.specialization || b.specialization === 'none')
+    );
+    if (eligible.length === 0) return 0;
+
+    let converted = 0;
+    for (const nest of eligible) {
+      const cost = getPassiveUpgradeCost(this.passiveHarvesterCount);
+      if (this.colonyResources.food < cost) break;
+
+      this.colonyResources.food -= cost;
+      this.passiveHarvesterCount++;
+      nest.specialization = 'passive_siphon';
+      nest.mode = 'passive_siphon';
+      nest.passiveTimer = 0;
+      this.ants = this.ants.filter((a) => a.assignedBuildingId !== nest.id);
+      nest.spawnedUnitIds = [];
+      this.spawnParticleBurst(nest.worldX, nest.worldY, '#c084fc', 18);
+      converted++;
+    }
+
+    if (converted > 0) {
+      this.updateColonyPopulation();
+      sound.playUpgrade();
+      this.syncUIState();
+    } else {
+      sound.playAlert();
+    }
+    return converted;
+  }
+
+  /**
+   * Returns count and total progressive cost of all unspecialized Forager Nests ready for Siphon
+   */
+  public getBatchSiphonSummary(): { count: number; totalCost: number } {
+    const count = this.buildings.filter(
+      (b) => b.type === 'harvester' && b.hp > 0 && (!b.specialization || b.specialization === 'none')
+    ).length;
+    return {
+      count,
+      totalCost: calculateBatchSiphonCost(this.passiveHarvesterCount, count),
+    };
+  }
+
+  /**
+   * Finds the nearest active Forager Nest for a given world position.
+   * Workers carrying food prioritize delivering their harvest to the closest nest.
+   */
+  public getNearestForagerNest(x: number, y: number, team?: string): BuildingEntity | null {
+    let nearest: BuildingEntity | null = null;
+    let minDist = Infinity;
+    for (const b of this.buildings) {
+      if (b.type === 'harvester' && b.hp > 0 && (!team || !b.team || b.team === team)) {
+        const d = Math.hypot(b.worldX - x, b.worldY - y);
+        if (d < minDist) {
+          minDist = d;
+          nearest = b;
+        }
+      }
+    }
+    return nearest;
+  }
+
+  /**
+   * Gets the central colony base anchor (barracks, forager nest, queen, or primary building)
+   */
+  public getColonyBaseAnchor(team?: string): { x: number; y: number } | null {
+    // 1. Soldier Chamber (barracks)
+    const soldierChamber = this.buildings.find(
+      (b) => b.type === 'soldier_chamber' && b.hp > 0 && (!team || !b.team || b.team === team)
+    );
+    if (soldierChamber) return { x: soldierChamber.worldX, y: soldierChamber.worldY };
+
+    // 2. Forager Nest
+    const nest = this.buildings.find(
+      (b) => b.type === 'harvester' && b.hp > 0 && (!team || !b.team || b.team === team)
+    );
+    if (nest) return { x: nest.worldX, y: nest.worldY };
+
+    // 3. Queen
+    const queen = this.ants.find((a) => a.caste === 'queen' && a.hp > 0 && (!team || !a.team || a.team === team));
+    if (queen) return { x: queen.x, y: queen.y };
+
+    // 4. Any active team building
+    const anyB = this.buildings.find((b) => b.hp > 0 && (!team || !b.team || b.team === team));
+    if (anyB) return { x: anyB.worldX, y: anyB.worldY };
+
+    return null;
+  }
+
+  /**
+   * Checks if a world position is within proximity of any base structure or Queen
+   */
+  public isNearColonyBase(x: number, y: number, team?: string, threshold: number = 130): boolean {
+    const nearBld = this.buildings.some(
+      (b) => b.hp > 0 && (!team || !b.team || b.team === team) && Math.hypot(b.worldX - x, b.worldY - y) <= threshold
+    );
+    if (nearBld) return true;
+
+    const nearQueen = this.ants.some(
+      (a) => a.caste === 'queen' && a.hp > 0 && (!team || !a.team || a.team === team) && Math.hypot(a.x - x, a.y - y) <= threshold
+    );
+    return nearQueen;
+  }
+
+  public hatchAnt(caste: AntCaste): boolean {
+    if (this.colonyResources.larvae < 1) return false;
+    const config = CASTE_CONFIGS[caste];
+    if (this.colonyResources.food < config.foodCost) return false;
+    if (this.colonyResources.population >= this.colonyResources.maxPopulation) return false;
+
+    // Military units require their specific buildings!
+    if (!isCasteUnlocked(caste, this.buildings)) {
+      sound.playAlert();
+      return false;
+    }
+
+    this.colonyResources.food -= config.foodCost;
+    this.colonyResources.larvae -= 1;
+
+    // Find respective building or spawn near queen
+    let spawnX = this.worldWidth / 2;
+    let spawnY = this.worldHeight / 2;
+    if (caste === 'soldier') {
+      const chamber = this.buildings.find((b) => b.type === 'soldier_chamber');
+      if (chamber) {
+        spawnX = chamber.worldX;
+        spawnY = chamber.worldY;
+      }
+    } else if (caste === 'spitter') {
+      const den = this.buildings.find((b) => b.type === 'spitter_den');
+      if (den) {
+        spawnX = den.worldX;
+        spawnY = den.worldY;
+      }
+    } else if (caste === 'titan') {
+      const chamber = this.buildings.find((b) => b.type === 'titan_chamber');
+      if (chamber) {
+        spawnX = chamber.worldX;
+        spawnY = chamber.worldY;
+      }
+    } else {
+      const queen = this.ants.find((a) => a.caste === 'queen');
+      if (queen) {
+        spawnX = queen.x;
+        spawnY = queen.y;
+      }
+    }
+
+    const offsetX = (Math.random() - 0.5) * 50;
+    const offsetY = (Math.random() - 0.5) * 50;
+
+    const newAnt = this.createAnt(caste, spawnX + offsetX, spawnY + offsetY);
+    this.ants.push(newAnt);
+    this.stats.antsHatched++;
+    this.updateColonyPopulation();
+
+    sound.playHatch();
+    this.spawnParticleBurst(spawnX + offsetX, spawnY + offsetY, '#10b981', 12);
+    return true;
+  }
+
+  public purchaseUpgrade(upgradeId: keyof UpgradesState): boolean {
+    const config = UPGRADE_CONFIGS.find((u) => u.id === upgradeId);
+    if (!config) return false;
+
+    if (upgradeId === 'defenseSlowUpgrade') {
+      if (this.upgrades.defenseSlowUpgrade) return false;
+      if (this.colonyResources.food < config.baseCostFood) return false;
+
+      this.colonyResources.food -= config.baseCostFood;
+      this.upgrades.defenseSlowUpgrade = true;
+
+      this.buildings.forEach((b) => {
+        if (b.type === 'defense_nest') b.hasSlowUpgrade = true;
+      });
+
+      sound.playUpgrade();
+      this.spawnParticleBurst(this.ants[0]?.x || 1200, this.ants[0]?.y || 960, '#c084fc', 24);
+      this.syncUIState();
+      return true;
+    }
+
+    const currentLvl = (this.upgrades[upgradeId] as number) || 0;
+    if (currentLvl >= config.maxLevel) return false;
+
+    const foodCost = Math.round(config.baseCostFood * Math.pow(config.costMultiplier, currentLvl));
+    if (this.colonyResources.food < foodCost) return false;
+
+    this.colonyResources.food -= foodCost;
+    (this.upgrades[upgradeId] as number) = currentLvl + 1;
+
+    // Apply immediate stat upgrades retroactively to ALL existing living units and turrets!
+    if (upgradeId === 'queenHpLevel') {
+      const queen = this.ants.find((a) => a.caste === 'queen');
+      if (queen) {
+        queen.maxHp = calculateAntMaxHp('queen', this.upgrades, this.queenType);
+        queen.hp = Math.min(queen.maxHp, queen.hp + 200);
+      }
+    } else if (upgradeId === 'workerArmorLevel') {
+      const newMax = calculateAntMaxHp('worker', this.upgrades, this.queenType);
+      this.ants.forEach((a) => {
+        if (a.caste === 'worker') {
+          a.maxHp = newMax;
+          a.hp = Math.min(a.maxHp, a.hp + 15);
+        }
+      });
+    } else if (upgradeId === 'soldierArmorLevel') {
+      const newSoldierMax = calculateAntMaxHp('soldier', this.upgrades, this.queenType);
+      const newGuardMax = calculateAntMaxHp('temp_guard', this.upgrades, this.queenType);
+      this.ants.forEach((a) => {
+        if (a.caste === 'soldier') {
+          a.maxHp = newSoldierMax;
+          a.hp = Math.min(a.maxHp, a.hp + 35);
+        } else if (a.caste === 'temp_guard') {
+          a.maxHp = newGuardMax;
+          a.hp = Math.min(a.maxHp, a.hp + 15);
+        }
+      });
+    } else if (upgradeId === 'soldierAttackSpeedLevel') {
+      const newCd = calculateAntAttackCooldown('soldier', this.upgrades, this.queenType);
+      this.ants.forEach((a) => {
+        if (a.caste === 'soldier') a.attackCooldown = newCd;
+      });
+    } else if (upgradeId === 'spitterRangeLevel') {
+      const newSpitterRange = calculateAntRange('spitter', this.upgrades, this.queenType);
+      const newFireTitanRange = calculateAntRange('titan', this.upgrades, this.queenType);
+      this.ants.forEach((a) => {
+        if (a.caste === 'spitter') a.range = newSpitterRange;
+        else if (a.caste === 'titan' && this.queenType === 'fire') a.range = newFireTitanRange;
+      });
+    } else if (upgradeId === 'spitterAttackSpeedLevel') {
+      const newCd = calculateAntAttackCooldown('spitter', this.upgrades, this.queenType);
+      this.ants.forEach((a) => {
+        if (a.caste === 'spitter') a.attackCooldown = newCd;
+      });
+    } else if (upgradeId === 'titanHpLevel') {
+      const newMax = calculateAntMaxHp('titan', this.upgrades, this.queenType);
+      const hpGain = this.queenType === 'fire' ? 85 : 100;
+      this.ants.forEach((a) => {
+        if (a.caste === 'titan') {
+          a.maxHp = newMax;
+          a.hp = Math.min(a.maxHp, a.hp + hpGain);
+        }
+      });
+    } else if (upgradeId === 'turretHpLevel' || upgradeId === 'turretRangeLevel' || upgradeId === 'turretDamageLevel') {
+      const turretStats = calculateTurretStats(this.upgrades);
+      this.buildings.forEach((b) => {
+        if (b.type === 'turret') {
+          if (upgradeId === 'turretHpLevel') {
+            b.maxHp = turretStats.maxHp;
+            b.hp = Math.min(b.maxHp, b.hp + 100);
+          }
+          b.turretRange = turretStats.range;
+          b.turretDamage = turretStats.damage;
+        }
+      });
+    }
+
+    sound.playUpgrade();
+    this.spawnParticleBurst(this.ants[0]?.x || 1200, this.ants[0]?.y || 960, '#38bdf8', 20);
+    this.syncUIState();
+    return true;
+  }
+
+  // Events & Controls
+  private bindEvents() {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('resize', () => this.handleResize());
+    this.canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    this.canvas.addEventListener('mousedown', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const screenX = e.clientX - rect.left;
+      const screenY = e.clientY - rect.top;
+      const worldPos = this.screenToWorld(screenX, screenY);
+
+      if (e.button === 0) {
+        if (this.buildMode) {
+          const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
+          if (tile) {
+            this.orderQueenToBuild(this.buildMode, tile.col, tile.row, e.shiftKey || this.isShiftActive);
+          }
+          return;
+        }
+
+        if (this.commandCursor) {
+          const mode = this.commandCursor;
+          const shift = e.shiftKey || this.isShiftActive;
+          if (mode === 'attack_move') {
+            this.issueAttackMoveOrder(worldPos.x, worldPos.y, shift);
+          } else if (mode === 'patrol') {
+            this.issuePatrolOrder(worldPos.x, worldPos.y, shift);
+          } else if (mode === 'move') {
+            this.issueMoveDisengageOrder(worldPos.x, worldPos.y, shift);
+          }
+          if (!shift) {
+            this.commandCursor = null;
+            this.syncUIState();
+          }
+          return;
+        }
+
+        this.isMouseDownLeft = true;
+        this.boxSelectStart = { x: worldPos.x, y: worldPos.y, screenX, screenY } as any;
+      } else if (e.button === 1) {
+        e.preventDefault();
+        this.isMouseDownMiddle = true;
+        this.middlePanStart = { mouseX: screenX, mouseY: screenY, camX: this.cameraX, camY: this.cameraY };
+        this.canvas.style.cursor = 'grabbing';
+      } else if (e.button === 2) {
+        if (this.buildMode || this.commandCursor) {
+          this.cancelBuildMode();
+          return;
+        }
+        this.rightDragStart = {
+          mouseX: screenX,
+          mouseY: screenY,
+          camX: this.cameraX,
+          camY: this.cameraY,
+          shiftKey: e.shiftKey,
+          isDragging: false,
+        };
+      }
+    });
+
+    this.canvas.addEventListener('mousemove', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      this.mouseX = e.clientX - rect.left;
+      this.mouseY = e.clientY - rect.top;
+
+      if (this.isMouseDownMiddle && this.middlePanStart) {
+        const dx = (this.mouseX - this.middlePanStart.mouseX) / this.cameraZoom;
+        const dy = (this.mouseY - this.middlePanStart.mouseY) / this.cameraZoom;
+        this.cameraX = this.middlePanStart.camX - dx;
+        this.cameraY = this.middlePanStart.camY - dy;
+        this.clampCamera();
+        return;
+      }
+
+      if (this.rightDragStart) {
+        const moveDist = Math.hypot(
+          this.mouseX - this.rightDragStart.mouseX,
+          this.mouseY - this.rightDragStart.mouseY
+        );
+        if (!this.rightDragStart.isDragging && moveDist > 12) {
+          this.rightDragStart.isDragging = true;
+          this.canvas.style.cursor = 'grabbing';
+        }
+        if (this.rightDragStart.isDragging) {
+          const dx = (this.mouseX - this.rightDragStart.mouseX) / this.cameraZoom;
+          const dy = (this.mouseY - this.rightDragStart.mouseY) / this.cameraZoom;
+          this.cameraX = this.rightDragStart.camX - dx;
+          this.cameraY = this.rightDragStart.camY - dy;
+          this.clampCamera();
+        }
+        return;
+      }
+
+      this.canvas.style.cursor = this.buildMode || this.commandCursor ? 'crosshair' : 'default';
+    });
+
+    window.addEventListener('mouseup', (e) => {
+      if (e.button === 0 && this.isMouseDownLeft && this.boxSelectStart) {
+        const rect = this.canvas.getBoundingClientRect();
+        const screenX = e.clientX - rect.left;
+        const screenY = e.clientY - rect.top;
+        const worldPos = this.screenToWorld(screenX, screenY);
+
+        const startScreenX = (this.boxSelectStart as any).screenX ?? screenX;
+        const startScreenY = (this.boxSelectStart as any).screenY ?? screenY;
+        const dragDist = Math.hypot(screenX - startScreenX, screenY - startScreenY);
+
+        if (dragDist > 10) {
+          // Drag-selection box
+          this.finishBoxSelect(this.boxSelectStart, worldPos, e.shiftKey);
+          this.selectedBuilding = null;
+          this.syncUIState();
+        } else {
+          // Precise Click handling on PC:
+          // 1. Check if clicked on a building (with generous 24px padding)
+          const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 24);
+          if (clickedBld) {
+            this.selectedBuilding = clickedBld;
+            this.ants.forEach((a) => (a.selected = false));
+            sound.playSelect();
+            this.syncUIState();
+          } else {
+            // 2. Check if clicked directly on an ant
+            const clickedAnt = this.getAntAtWorld(worldPos.x, worldPos.y, 18);
+
+            if (clickedAnt) {
+              this.selectedBuilding = null;
+              const now = performance.now();
+              const isDoubleClick = this.lastClickedAntId === clickedAnt.id && (now - this.lastClickTime < 350);
+              this.lastClickTime = now;
+              this.lastClickedAntId = clickedAnt.id;
+
+              if (isDoubleClick || e.ctrlKey || e.metaKey) {
+                // Double-click or Ctrl+Click selects all units of same caste (StarCraft II standard!)
+                this.selectAllOfCaste(clickedAnt.caste, e.shiftKey);
+              } else {
+                if (e.shiftKey) {
+                  clickedAnt.selected = !clickedAnt.selected;
+                } else {
+                  this.ants.forEach((a) => (a.selected = a.id === clickedAnt!.id));
+                }
+                sound.playSelect();
+                this.syncUIState();
+              }
+            } else {
+              // 3. Clicked on ground / target while units selected:
+              const selectedCount = this.ants.filter((a) => a.selected).length;
+              if (selectedCount > 0) {
+                // Execute move / attack / harvest / dig order (support Shift queueing)
+                this.handleRightClick(worldPos.x, worldPos.y, e.shiftKey);
+              } else {
+                // Deselect building & ants
+                this.selectedBuilding = null;
+                this.finishBoxSelect(this.boxSelectStart, worldPos, false);
+                this.syncUIState();
+              }
+            }
+          }
+        }
+
+        this.boxSelectStart = null;
+        this.isMouseDownLeft = false;
+      }
+      if (e.button === 1) {
+        this.isMouseDownMiddle = false;
+        this.middlePanStart = null;
+        this.canvas.style.cursor = this.buildMode ? 'crosshair' : 'default';
+      }
+      if (e.button === 2 && this.rightDragStart) {
+        const dragInfo = this.rightDragStart;
+        this.rightDragStart = null;
+        this.canvas.style.cursor = this.buildMode ? 'crosshair' : 'default';
+
+        if (!dragInfo.isDragging) {
+          const rect = this.canvas.getBoundingClientRect();
+          const screenX = e.clientX - rect.left;
+          const screenY = e.clientY - rect.top;
+          const worldPos = this.screenToWorld(screenX, screenY);
+          this.issueOrderAtWorld(worldPos.x, worldPos.y, dragInfo.shiftKey || e.shiftKey);
+        }
+      }
+    });
+
+    this.canvas.addEventListener('dblclick', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const screenX = e.clientX - rect.left;
+      const screenY = e.clientY - rect.top;
+      const worldPos = this.screenToWorld(screenX, screenY);
+
+      const clickedAnt = this.getAntAtWorld(worldPos.x, worldPos.y, 22);
+      if (clickedAnt) {
+        this.selectAllOfCaste(clickedAnt.caste, e.shiftKey);
+      }
+    });
+
+    this.canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
+      this.setZoom(this.cameraZoom * zoomFactor, this.mouseX, this.mouseY);
+    }, { passive: false });
+
+    window.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+      ) {
+        return;
+      }
+
+      this.keysHeld.add(e.code);
+
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        this.isShiftActive = true;
+      }
+
+      if (this.isPaused || !this.isRunning) return;
+
+      const handled = this.handleHotKey(e.code, {
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+        altKey: e.altKey,
+      });
+      if (handled && (e.code === 'Space' || e.code === 'F1' || e.code === 'F2' || e.code === 'Tab' || e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+      }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      this.keysHeld.delete(e.code);
+
+      if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+        this.isShiftActive = false;
+      }
+    });
+
+    window.addEventListener('blur', () => {
+      this.keysHeld.clear();
+      this.isShiftActive = false;
+      this.isMouseDownLeft = false;
+      this.isMouseDownMiddle = false;
+      this.rightDragStart = null;
+      this.boxSelectStart = null;
+      this.touchStartPos = null;
+      this.touchPanStart = null;
+      this.canvas.style.cursor = 'default';
+    });
+
+    // Touch event handling for mobile devices
+    this.canvas.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        const screenX = t.clientX - rect.left;
+        const screenY = t.clientY - rect.top;
+        const worldPos = this.screenToWorld(screenX, screenY);
+
+        this.touchStartPos = { screenX, screenY, worldX: worldPos.x, worldY: worldPos.y };
+        this.touchStartTime = performance.now();
+        this.isTouchDragging = false;
+        this.mouseX = screenX;
+        this.mouseY = screenY;
+
+        if (this.touchMode === 'pan') {
+          this.touchPanStart = { screenX, screenY, camX: this.cameraX, camY: this.cameraY };
+        } else if (this.touchMode === 'select') {
+          this.isMouseDownLeft = true;
+          this.boxSelectStart = { x: worldPos.x, y: worldPos.y };
+        } else {
+          // 'action' mode: initialize pan fallback in case user drags
+          this.touchPanStart = { screenX, screenY, camX: this.cameraX, camY: this.cameraY };
+        }
+      } else if (e.touches.length === 2) {
+        // Multi-touch pinch zoom & 2-finger pan
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const center = {
+          x: (t0.clientX + t1.clientX) / 2 - rect.left,
+          y: (t0.clientY + t1.clientY) / 2 - rect.top,
+        };
+
+        this.lastPinchDistance = dist;
+        this.lastPinchCenter = center;
+        this.touchPanStart = { screenX: center.x, screenY: center.y, camX: this.cameraX, camY: this.cameraY };
+
+        // Cancel any box selection
+        this.isMouseDownLeft = false;
+        this.boxSelectStart = null;
+        this.isTouchDragging = true;
+      }
+    }, { passive: false });
+
+    this.canvas.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+
+      if (e.touches.length === 2 && this.lastPinchDistance && this.lastPinchCenter) {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+        const center = {
+          x: (t0.clientX + t1.clientX) / 2 - rect.left,
+          y: (t0.clientY + t1.clientY) / 2 - rect.top,
+        };
+
+        // Pinch zoom
+        const scaleDelta = dist / this.lastPinchDistance;
+        if (Math.abs(scaleDelta - 1.0) > 0.01) {
+          this.setZoom(this.cameraZoom * scaleDelta, center.x, center.y);
+          this.lastPinchDistance = dist;
+        }
+
+        // Two-finger pan
+        if (this.touchPanStart) {
+          const dx = (center.x - this.touchPanStart.screenX) / this.cameraZoom;
+          const dy = (center.y - this.touchPanStart.screenY) / this.cameraZoom;
+          this.cameraX = this.touchPanStart.camX - dx;
+          this.cameraY = this.touchPanStart.camY - dy;
+          this.clampCamera();
+        }
+        this.lastPinchCenter = center;
+      } else if (e.touches.length === 1 && this.touchStartPos) {
+        const t = e.touches[0];
+        const screenX = t.clientX - rect.left;
+        const screenY = t.clientY - rect.top;
+        this.mouseX = screenX;
+        this.mouseY = screenY;
+
+        const moveDist = Math.hypot(screenX - this.touchStartPos.screenX, screenY - this.touchStartPos.screenY);
+        if (moveDist > 10) {
+          this.isTouchDragging = true;
+        }
+
+        if (this.touchMode === 'select' && this.boxSelectStart) {
+          // Drawing selection box on canvas
+        } else if (this.touchMode === 'pan' || (this.touchMode === 'action' && this.isTouchDragging)) {
+          // Smooth 1-finger camera drag
+          if (this.touchPanStart) {
+            const dx = (screenX - this.touchPanStart.screenX) / this.cameraZoom;
+            const dy = (screenY - this.touchPanStart.screenY) / this.cameraZoom;
+            this.cameraX = this.touchPanStart.camX - dx;
+            this.cameraY = this.touchPanStart.camY - dy;
+            this.clampCamera();
+          }
+        }
+      }
+    }, { passive: false });
+
+    const handleTouchEnd = (e: TouchEvent) => {
+      e.preventDefault();
+      const rect = this.canvas.getBoundingClientRect();
+
+      if (e.touches.length === 0) {
+        const duration = performance.now() - this.touchStartTime;
+
+        if (!this.isTouchDragging && duration < 380 && this.touchStartPos) {
+          // Clean single tap!
+          const screenX = this.touchStartPos.screenX;
+          const screenY = this.touchStartPos.screenY;
+          const worldPos = this.screenToWorld(screenX, screenY);
+
+          if (this.buildMode) {
+            const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
+            if (tile) {
+              this.orderQueenToBuild(this.buildMode, tile.col, tile.row, this.isShiftActive);
+            }
+            return;
+          }
+
+          if (this.commandCursor) {
+            const mode = this.commandCursor;
+            if (mode === 'attack_move') {
+              this.issueAttackMoveOrder(worldPos.x, worldPos.y, this.isShiftActive);
+            } else if (mode === 'patrol') {
+              this.issuePatrolOrder(worldPos.x, worldPos.y, this.isShiftActive);
+            } else if (mode === 'move') {
+              this.issueMoveDisengageOrder(worldPos.x, worldPos.y, this.isShiftActive);
+            }
+            this.commandCursor = null;
+            this.syncUIState();
+            return;
+          }
+
+          // 1. HIGHEST TOUCH PRIORITY: Check if a building was tapped!
+          // Generous 24px padding around the entire building rectangle ensures easy thumb taps on mobile
+          const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 24);
+
+          if (clickedBld) {
+            this.selectedBuilding = clickedBld;
+            // CRITICAL: Deselect all ants! Never move Queen or combat units when tapping a building!
+            this.ants.forEach((a) => (a.selected = false));
+            sound.playSelect();
+            this.syncUIState();
+            return;
+          }
+
+          if (this.touchMode === 'select') {
+            this.selectedBuilding = null;
+            this.finishBoxSelect({ x: this.touchStartPos.worldX, y: this.touchStartPos.worldY }, worldPos, false);
+            return;
+          }
+
+          // 'action' mode tap:
+          // Check if an ant was tapped directly
+          const clickedAnt = this.getAntAtWorld(worldPos.x, worldPos.y, 20);
+
+          if (clickedAnt) {
+            const now = performance.now();
+            const isDoubleTap = this.lastTapAntId === clickedAnt.id && (now - this.lastTapAntTime < 380);
+            this.lastTapAntTime = now;
+            this.lastTapAntId = clickedAnt.id;
+
+            if (isDoubleTap) {
+              // Double tap selects all units of same caste
+              this.selectAllOfCaste(clickedAnt.caste, false);
+              return;
+            }
+
+            const selectedCount = this.ants.filter((a) => a.selected).length;
+            if (selectedCount === 0) {
+              this.ants.forEach((a) => (a.selected = a.id === clickedAnt.id));
+              this.selectedBuilding = null;
+              sound.playSelect();
+              this.syncUIState();
+              return;
+            }
+          }
+
+          // Otherwise execute move / attack / dig action
+          this.selectedBuilding = null;
+          this.handleRightClick(worldPos.x, worldPos.y);
+        } else if (this.touchMode === 'select' && this.boxSelectStart) {
+          const lastX = this.mouseX;
+          const lastY = this.mouseY;
+          const worldPos = this.screenToWorld(lastX, lastY);
+          this.finishBoxSelect(this.boxSelectStart, worldPos, false);
+        }
+
+        // Reset touch state
+        this.touchStartPos = null;
+        this.isTouchDragging = false;
+        this.touchPanStart = null;
+        this.lastPinchDistance = null;
+        this.lastPinchCenter = null;
+        this.boxSelectStart = null;
+        this.isMouseDownLeft = false;
+      } else if (e.touches.length === 1) {
+        // One touch left from pinch
+        const t = e.touches[0];
+        const screenX = t.clientX - rect.left;
+        const screenY = t.clientY - rect.top;
+        this.touchPanStart = { screenX, screenY, camX: this.cameraX, camY: this.cameraY };
+        this.lastPinchDistance = null;
+        this.lastPinchCenter = null;
+      }
+    };
+
+    this.canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
+    this.canvas.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+  }
+
+  public setTouchMode(mode: 'action' | 'select' | 'pan') {
+    this.touchMode = mode;
+  }
+
+  public zoomIn() {
+    this.setZoom(this.cameraZoom * 1.25, this.viewWidth / 2, this.viewHeight / 2);
+  }
+
+  public zoomOut() {
+    this.setZoom(this.cameraZoom * 0.8, this.viewWidth / 2, this.viewHeight / 2);
+  }
+
+  public setZoom(newZoom: number, focalX: number = this.viewWidth / 2, focalY: number = this.viewHeight / 2) {
+    const clampedZoom = Math.max(0.45, Math.min(1.6, newZoom));
+    const worldBefore = this.screenToWorld(focalX, focalY);
+
+    this.cameraZoom = clampedZoom;
+    const worldAfter = this.screenToWorld(focalX, focalY);
+
+    this.cameraX += (worldBefore.x - worldAfter.x);
+    this.cameraY += (worldBefore.y - worldAfter.y);
+    this.clampCamera();
+  }
+
+  public screenToWorld(sx: number, sy: number): { x: number; y: number } {
+    return {
+      x: this.cameraX + sx / this.cameraZoom,
+      y: this.cameraY + sy / this.cameraZoom,
+    };
+  }
+
+  public worldToScreen(wx: number, wy: number): { x: number; y: number } {
+    return {
+      x: (wx - this.cameraX) * this.cameraZoom,
+      y: (wy - this.cameraY) * this.cameraZoom,
+    };
+  }
+
+  private clampCamera() {
+    const visibleW = this.viewWidth / this.cameraZoom;
+    const visibleH = this.viewHeight / this.cameraZoom;
+    const maxCamX = Math.max(0, this.worldWidth - visibleW);
+    // Allow scrolling 3.5+ blocks past the bottom edge so the bottom HUD never obscures the lower map rows
+    const maxCamY = Math.max(0, this.worldHeight + CAMERA_BOTTOM_HUD_PADDING - visibleH);
+    this.cameraX = Math.max(0, Math.min(maxCamX, this.cameraX));
+    this.cameraY = Math.max(0, Math.min(maxCamY, this.cameraY));
+  }
+
+  public centerOnQueen() {
+    const queen = this.ants.find((a) => a.caste === 'queen');
+    if (queen) {
+      this.cameraX = queen.x - (this.viewWidth / 2) / this.cameraZoom;
+      this.cameraY = queen.y - (this.viewHeight / 2) / this.cameraZoom;
+      this.clampCamera();
+    }
+  }
+
+  public centerOnArmy() {
+    const combatAnts = this.ants.filter(
+      (a) => a.caste === 'soldier' || a.caste === 'spitter' || a.caste === 'titan' || a.caste === 'temp_guard'
+    );
+    if (combatAnts.length > 0) {
+      const avgX = combatAnts.reduce((sum, a) => sum + a.x, 0) / combatAnts.length;
+      const avgY = combatAnts.reduce((sum, a) => sum + a.y, 0) / combatAnts.length;
+      this.centerOn(avgX, avgY);
+    } else {
+      this.centerOnQueen();
+    }
+  }
+
+  public centerOn(x: number, y: number) {
+    this.cameraX = x - (this.viewWidth / 2) / this.cameraZoom;
+    this.cameraY = y - (this.viewHeight / 2) / this.cameraZoom;
+    this.clampCamera();
+  }
+
+  public panCamera(dx: number, dy: number) {
+    this.cameraX += dx / this.cameraZoom;
+    this.cameraY += dy / this.cameraZoom;
+    this.clampCamera();
+  }
+
+  public selectCaste(caste: AntCaste, addToSelection: boolean = false) {
+    return this.selectAllOfCaste(caste, addToSelection);
+  }
+
+  public selectQueen(centerCamera: boolean = false): boolean {
+    const isPlayerUnit = (ant: AntEntity) =>
+      this.gameMode === 'waves' || !ant.team || ant.team === this.playerTeam;
+    const queen = this.ants.find((a) => a.caste === 'queen' && isPlayerUnit(a) && a.hp > 0) ||
+      this.ants.find((a) => a.caste === 'queen' && a.hp > 0);
+    if (!queen) return false;
+    this.selectedBuilding = null;
+    this.ants.forEach((a) => {
+      a.selected = a.id === queen.id;
+    });
+    if (centerCamera) {
+      this.centerOn(queen.x, queen.y);
+    }
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  public centerOnCaste(caste: AntCaste): boolean {
+    const isPlayerUnit = (ant: AntEntity) =>
+      this.gameMode === 'waves' || !ant.team || ant.team === this.playerTeam;
+    const units = this.ants.filter((a) => a.caste === caste && isPlayerUnit(a) && a.hp > 0);
+    if (units.length === 0) return false;
+    const avgX = units.reduce((sum, a) => sum + a.x, 0) / units.length;
+    const avgY = units.reduce((sum, a) => sum + a.y, 0) / units.length;
+    this.centerOn(avgX, avgY);
+    return true;
+  }
+
+  public centerOnSelection(): boolean {
+    const selected = this.ants.filter((a) => a.selected && a.hp > 0);
+    if (selected.length > 0) {
+      const avgX = selected.reduce((sum, a) => sum + a.x, 0) / selected.length;
+      const avgY = selected.reduce((sum, a) => sum + a.y, 0) / selected.length;
+      this.centerOn(avgX, avgY);
+      return true;
+    }
+    if (this.selectedBuilding) {
+      this.centerOn(this.selectedBuilding.worldX, this.selectedBuilding.worldY);
+      return true;
+    }
+    this.centerOnQueen();
+    return false;
+  }
+
+  public stopSelectedUnits(): number {
+    let count = 0;
+    for (const ant of this.ants) {
+      if (!ant.selected || ant.hp <= 0) continue;
+      if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+        this.cancelQueenPendingBuilds(ant);
+      }
+      ant.targetPos = null;
+      ant.targetEntityId = null;
+      ant.targetTileKey = null;
+      ant.orderQueue = [];
+      ant.hasManualOrder = false;
+      ant.commandMode = 'auto';
+      ant.patrolOrigin = null;
+      ant.patrolTarget = null;
+      ant.activeBuildId = null;
+      ant.state = 'idle';
+      ant.vx = 0;
+      ant.vy = 0;
+      count++;
+    }
+    if (count > 0) {
+      const selected = this.ants.filter((a) => a.selected && a.hp > 0);
+      const avgX = selected.reduce((sum, a) => sum + a.x, 0) / selected.length;
+      const avgY = selected.reduce((sum, a) => sum + a.y, 0) / selected.length;
+      this.beacons.push({
+        x: avgX,
+        y: avgY,
+        type: 'rally',
+        life: 0.45,
+      });
+      sound.playSelect();
+      this.syncUIState();
+    }
+    return count;
+  }
+
+  /**
+   * StarCraft II Hold Position [H]: units stay anchored at their current spot and only fire/strike enemies within weapon range
+   */
+  public holdPositionSelectedUnits(): number {
+    let count = 0;
+    for (const ant of this.ants) {
+      if (!ant.selected || ant.hp <= 0) continue;
+      if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+        this.cancelQueenPendingBuilds(ant);
+      }
+      ant.targetPos = null;
+      ant.targetEntityId = null;
+      ant.targetTileKey = null;
+      ant.orderQueue = [];
+      ant.hasManualOrder = true;
+      ant.commandMode = 'hold';
+      ant.patrolOrigin = null;
+      ant.patrolTarget = null;
+      ant.activeBuildId = null;
+      ant.state = 'idle';
+      ant.vx = 0;
+      ant.vy = 0;
+      count++;
+    }
+    if (count > 0) {
+      sound.playCommand();
+      this.syncUIState();
+    }
+    return count;
+  }
+
+  /**
+   * StarCraft II Strict Move / Disengage [M / Right-Click ground]:
+   * Forces ALL selected units (even those locked in combat or assigned to buildings) to disengage immediately and move to destination.
+   */
+  public issueMoveDisengageOrder(worldX: number, worldY: number, isShift?: boolean): number {
+    const selectedAnts = this.ants.filter((a) => a.selected && a.hp > 0);
+    if (selectedAnts.length === 0) return 0;
+
+    const shiftHeld = Boolean(
+      isShift ?? (this.isShiftActive || this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight'))
+    );
+
+    if (!shiftHeld) {
+      for (const ant of selectedAnts) {
+        ant.orderQueue = [];
+        if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+          this.cancelQueenPendingBuilds(ant);
+        }
+      }
+    }
+
+    sound.playCommand();
+    this.beacons.push({ x: worldX, y: worldY, type: 'gather', life: 0.9 });
+
+    const count = selectedAnts.length;
+    selectedAnts.forEach((ant, idx) => {
+      const destPos = this.computeFormationDestination(worldX, worldY, idx, count, ant.radius);
+      const order: AntOrder = {
+        type: 'move',
+        targetPos: destPos,
+        description: 'Déplacement / Dégager',
+      };
+      const isBusy =
+        ant.state !== 'idle' ||
+        ant.targetPos !== null ||
+        ant.targetTileKey !== null ||
+        ant.targetEntityId !== null ||
+        (ant.orderQueue && ant.orderQueue.length > 0);
+
+      if (shiftHeld && isBusy) {
+        ant.orderQueue = ant.orderQueue || [];
+        ant.orderQueue.push(order);
+      } else {
+        this.executeAntOrder(ant, order);
+      }
+    });
+    if (!shiftHeld) this.commandCursor = null;
+    this.syncUIState();
+    return count;
+  }
+
+  /**
+   * StarCraft II Attack-Move [Q / AZERTY A]: marches toward target and auto-engages enemies encountered along the way
+   */
+  public issueAttackMoveOrder(worldX: number, worldY: number, isShift?: boolean): number {
+    const selectedAnts = this.ants.filter((a) => a.selected && a.hp > 0);
+    if (selectedAnts.length === 0) return 0;
+
+    const shiftHeld = Boolean(
+      isShift ?? (this.isShiftActive || this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight'))
+    );
+
+    if (!shiftHeld) {
+      for (const ant of selectedAnts) {
+        ant.orderQueue = [];
+        if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+          this.cancelQueenPendingBuilds(ant);
+        }
+      }
+    }
+
+    sound.playCommand();
+    this.beacons.push({ x: worldX, y: worldY, type: 'attack', life: 1.0 });
+
+    const count = selectedAnts.length;
+    selectedAnts.forEach((ant, idx) => {
+      const destPos = this.computeFormationDestination(worldX, worldY, idx, count, ant.radius);
+      const order: AntOrder = {
+        type: 'attack_move',
+        targetPos: destPos,
+        description: 'Attaque-Mouvement',
+      };
+      const isBusy =
+        ant.state !== 'idle' ||
+        ant.targetPos !== null ||
+        ant.targetTileKey !== null ||
+        ant.targetEntityId !== null ||
+        (ant.orderQueue && ant.orderQueue.length > 0);
+
+      if (shiftHeld && isBusy) {
+        ant.orderQueue = ant.orderQueue || [];
+        ant.orderQueue.push(order);
+      } else {
+        this.executeAntOrder(ant, order);
+      }
+    });
+    if (!shiftHeld) this.commandCursor = null;
+    this.syncUIState();
+    return count;
+  }
+
+  /**
+   * StarCraft II Patrol [P]: loops between current location and target, attacking threats en route
+   */
+  public issuePatrolOrder(worldX: number, worldY: number, isShift?: boolean): number {
+    const selectedAnts = this.ants.filter((a) => a.selected && a.hp > 0);
+    if (selectedAnts.length === 0) return 0;
+
+    const shiftHeld = Boolean(
+      isShift ?? (this.isShiftActive || this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight'))
+    );
+
+    if (!shiftHeld) {
+      for (const ant of selectedAnts) {
+        ant.orderQueue = [];
+        if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+          this.cancelQueenPendingBuilds(ant);
+        }
+      }
+    }
+
+    sound.playCommand();
+    this.beacons.push({ x: worldX, y: worldY, type: 'rally', life: 1.0 });
+
+    const count = selectedAnts.length;
+    selectedAnts.forEach((ant, idx) => {
+      const destPos = this.computeFormationDestination(worldX, worldY, idx, count, ant.radius);
+      const order: AntOrder = {
+        type: 'patrol',
+        targetPos: destPos,
+        patrolOrigin: { x: ant.x, y: ant.y },
+        description: 'Patrouille',
+      };
+      const isBusy =
+        ant.state !== 'idle' ||
+        ant.targetPos !== null ||
+        ant.targetTileKey !== null ||
+        ant.targetEntityId !== null ||
+        (ant.orderQueue && ant.orderQueue.length > 0);
+
+      if (shiftHeld && isBusy) {
+        ant.orderQueue = ant.orderQueue || [];
+        ant.orderQueue.push(order);
+      } else {
+        this.executeAntOrder(ant, order);
+      }
+    });
+    if (!shiftHeld) this.commandCursor = null;
+    this.syncUIState();
+    return count;
+  }
+
+  /**
+   * Computes tidy concentric StarCraft-style arrival formation offsets
+   */
+  private computeFormationDestination(
+    worldX: number,
+    worldY: number,
+    idx: number,
+    count: number,
+    radius: number
+  ): { x: number; y: number } {
+    if (count <= 1) {
+      return getWalkableTarget(worldX, worldY, radius, this.mapTiles);
+    }
+    const ring = Math.floor(idx / 8);
+    const posInRing = idx % 8;
+    const slotsInRing = Math.min(8, count - ring * 8);
+    const angle = (posInRing / Math.max(1, slotsInRing)) * Math.PI * 2 + ring * 0.4;
+    const dist = Math.min(85, 22 + ring * 24);
+    return getWalkableTarget(
+      worldX + Math.cos(angle) * dist,
+      worldY + Math.sin(angle) * dist,
+      radius,
+      this.mapTiles
+    );
+  }
+
+  /**
+   * StarCraft II Control Groups (Ctrl+1..5 to assign, Shift+Ctrl+1..5 to append, Alt+1..5 to steal)
+   */
+  public assignControlGroup(slot: number, append: boolean = false, steal: boolean = false): number {
+    if (slot < 1 || slot > 5) return 0;
+    const selectedIds = this.ants.filter((a) => a.selected && a.hp > 0).map((a) => a.id);
+    if (selectedIds.length === 0) return 0;
+
+    if (steal) {
+      for (const key of Object.keys(this.controlGroups)) {
+        const s = Number(key);
+        if (s !== slot) {
+          this.controlGroups[s] = (this.controlGroups[s] || []).filter((id) => !selectedIds.includes(id));
+        }
+      }
+    }
+
+    if (append) {
+      const existing = new Set(this.controlGroups[slot] || []);
+      for (const id of selectedIds) existing.add(id);
+      this.controlGroups[slot] = Array.from(existing);
+    } else {
+      this.controlGroups[slot] = selectedIds;
+    }
+
+    sound.playSelect();
+    this.syncUIState();
+    return this.controlGroups[slot].length;
+  }
+
+  public getControlGroupCounts(): Record<number, number> {
+    const aliveIds = new Set(this.ants.filter((a) => a.hp > 0).map((a) => a.id));
+    const counts: Record<number, number> = {};
+    for (let slot = 1; slot <= 5; slot++) {
+      const ids = (this.controlGroups[slot] || []).filter((id) => aliveIds.has(id));
+      if (ids.length > 0) {
+        this.controlGroups[slot] = ids;
+        counts[slot] = ids.length;
+      } else if (this.controlGroups[slot]) {
+        delete this.controlGroups[slot];
+      }
+    }
+    return counts;
+  }
+
+  public selectControlGroup(slot: number, addToSelection: boolean = false, centerCamera: boolean = false): number {
+    const aliveIds = new Set(this.ants.filter((a) => a.hp > 0).map((a) => a.id));
+    const ids = (this.controlGroups[slot] || []).filter((id) => aliveIds.has(id));
+    if (ids.length === 0) return 0;
+    this.controlGroups[slot] = ids;
+
+    const idSet = new Set(ids);
+    this.selectedBuilding = null;
+    let count = 0;
+    this.ants.forEach((a) => {
+      if (idSet.has(a.id)) {
+        a.selected = true;
+        count++;
+      } else if (!addToSelection) {
+        a.selected = false;
+      }
+    });
+    if (count > 0) {
+      if (centerCamera) this.centerOnSelection();
+      sound.playSelect();
+      this.syncUIState();
+    }
+    return count;
+  }
+
+  /**
+   * StarCraft II [Tab]: cycles through castes inside current selection (or across colony castes)
+   */
+  public cycleSelectionSubgroup(): boolean {
+    const selected = this.ants.filter((a) => a.selected && a.hp > 0);
+    const order: AntCaste[] = ['queen', 'titan', 'soldier', 'spitter', 'worker'];
+    const presentCastes = order.filter((c) => selected.some((a) => a.caste === c));
+    if (presentCastes.length > 1) {
+      this.activeSubgroupCasteIndex = (this.activeSubgroupCasteIndex + 1) % presentCastes.length;
+      const focusCaste = presentCastes[this.activeSubgroupCasteIndex];
+      this.ants.forEach((a) => {
+        if (a.selected) a.selected = a.caste === focusCaste;
+      });
+      sound.playSelect();
+      this.syncUIState();
+      return true;
+    }
+    return false;
+  }
+
+  public issueOrderAtWorld(worldX: number, worldY: number, isShift?: boolean) {
+    const hasSelected = this.ants.some((a) => a.selected && a.hp > 0);
+    if (!hasSelected) {
+      const queen = this.getPlayerQueen();
+      if (queen) queen.selected = true;
+    }
+    if (this.commandCursor === 'attack_move') {
+      this.issueAttackMoveOrder(worldX, worldY, isShift);
+      if (!isShift) this.commandCursor = null;
+      this.syncUIState();
+      return;
+    }
+    if (this.commandCursor === 'patrol') {
+      this.issuePatrolOrder(worldX, worldY, isShift);
+      if (!isShift) this.commandCursor = null;
+      this.syncUIState();
+      return;
+    }
+    if (this.commandCursor === 'move') {
+      this.issueMoveDisengageOrder(worldX, worldY, isShift);
+      if (!isShift) this.commandCursor = null;
+      this.syncUIState();
+      return;
+    }
+    this.handleRightClick(worldX, worldY, isShift);
+  }
+
+  public handleHotKey(
+    code: string,
+    opts: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean; altKey?: boolean } = {}
+  ): boolean {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const isDoubleTap = this.lastHotkeyCode === code && now - this.lastHotkeyTime < 380;
+    this.lastHotkeyCode = code;
+    this.lastHotkeyTime = now;
+
+    // StarCraft II Control Group Assignment [Ctrl+1..5 / Alt+1..5]
+    const digitMatch = /^Digit([1-5])$/.exec(code);
+    if (digitMatch && (opts.ctrlKey || opts.metaKey || opts.altKey)) {
+      const slot = Number(digitMatch[1]);
+      this.assignControlGroup(slot, !!opts.shiftKey, !!opts.altKey);
+      return true;
+    }
+
+    if (opts.ctrlKey || opts.metaKey || opts.altKey) return false;
+
+    // StarCraft II Attack-Move [Q on QWERTY / A on AZERTY]
+    if (code === 'KeyQ') {
+      this.setCommandCursor('attack_move');
+      return true;
+    }
+
+    // StarCraft II Move / Disengage [M]
+    if (code === 'KeyM') {
+      this.setCommandCursor('move');
+      return true;
+    }
+
+    // StarCraft II Patrol [P]
+    if (code === 'KeyP') {
+      this.setCommandCursor('patrol');
+      return true;
+    }
+
+    // StarCraft II Hold Position [H]
+    if (code === 'KeyH') {
+      this.holdPositionSelectedUnits();
+      return true;
+    }
+
+    // StarCraft II Subgroup Cycle [Tab]
+    if (code === 'Tab') {
+      return this.cycleSelectionSubgroup();
+    }
+
+    // Queen Instant Wall Break [E] (no conflict with WASD/ZQSD camera!)
+    if (code === 'KeyE') {
+      this.queenInstantBreakTarget();
+      return true;
+    }
+
+    // Stop Selected Units [X]
+    if (code === 'KeyX') {
+      this.stopSelectedUnits();
+      return true;
+    }
+
+    // Center on Selection / Army [R]
+    if (code === 'KeyR') {
+      this.centerOnSelection();
+      return true;
+    }
+
+    // Control Groups [1-5] with automatic fallback to Caste selection [1-4] + double-tap center
+    if (digitMatch) {
+      const slot = Number(digitMatch[1]);
+      const groupCount = this.selectControlGroup(slot, !!opts.shiftKey, isDoubleTap);
+      if (groupCount > 0) return true;
+
+      const casteMap: Record<number, AntCaste> = {
+        1: 'worker',
+        2: 'soldier',
+        3: 'spitter',
+        4: 'titan',
+      };
+      const caste = casteMap[slot];
+      if (caste) {
+        this.selectCaste(caste, !!opts.shiftKey);
+        if (isDoubleTap) this.centerOnCaste(caste);
+        return true;
+      }
+      return true;
+    }
+
+    // Select All Army [F] or [F2] (double-tap centers on army)
+    if (code === 'KeyF' || code === 'F2') {
+      this.selectAllArmy();
+      if (isDoubleTap) this.centerOnArmy();
+      return true;
+    }
+
+    // Select & Center Queen [F1]
+    if (code === 'F1') {
+      this.selectQueen(true);
+      return true;
+    }
+
+    // Center on Queen [Space] (double-tap also selects Queen)
+    if (code === 'Space') {
+      if (isDoubleTap) {
+        this.selectQueen(true);
+      } else {
+        this.centerOnQueen();
+      }
+      return true;
+    }
+
+    // Building placement hotkeys (conflict-free across AZERTY & QWERTY)
+    const buildHotkeys: Record<string, BuildingType> = {
+      KeyB: 'harvester',
+      KeyC: 'soldier_chamber',
+      KeyV: 'spitter_den',
+      KeyG: 'titan_chamber',
+      KeyN: 'defense_nest',
+      KeyU: 'turret',
+      KeyJ: 'mucus_spreader',
+    };
+    const buildingType = buildHotkeys[code];
+    if (buildingType) {
+      const cfg = BUILDING_CONFIGS[buildingType];
+      if (this.buildMode === buildingType) {
+        this.cancelBuildMode();
+      } else if (cfg && this.colonyResources.food >= cfg.costFood) {
+        this.setBuildMode(buildingType);
+      } else {
+        sound.playAlert();
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  public selectAllArmy() {
+    let count = 0;
+    this.selectedBuilding = null;
+    const isPlayerUnit = (ant: AntEntity) =>
+      this.gameMode === 'waves' || !ant.team || ant.team === this.playerTeam;
+
+    this.ants.forEach((ant) => {
+      if (
+        (ant.caste === 'soldier' || ant.caste === 'spitter' || ant.caste === 'titan' || ant.caste === 'queen') &&
+        isPlayerUnit(ant) &&
+        ant.hp > 0
+      ) {
+        ant.selected = true;
+        count++;
+      } else {
+        ant.selected = false;
+      }
+    });
+    if (count > 0) sound.playSelect();
+    this.syncUIState();
+  }
+
+  /**
+   * Returns ant entity under given world coordinates (with optional padding)
+   */
+  public getAntAtWorld(worldX: number, worldY: number, padding: number = 18): AntEntity | null {
+    let closestAnt: AntEntity | null = null;
+    let closestDist = Infinity;
+    for (const ant of this.ants) {
+      if (ant.hp <= 0) continue;
+      const dx = ant.x - worldX;
+      const dy = ant.y - worldY;
+      const d = Math.hypot(dx, dy);
+      if (d <= ant.radius + padding && d < closestDist) {
+        closestDist = d;
+        closestAnt = ant;
+      }
+    }
+    return closestAnt;
+  }
+
+  /**
+   * Selects all units of the same caste in the player's colony (e.g. on double-click)
+   */
+  public selectAllOfCaste(caste: AntCaste, addToSelection: boolean = false): number {
+    let count = 0;
+    this.selectedBuilding = null;
+    const isPlayerUnit = (ant: AntEntity) =>
+      this.gameMode === 'waves' || !ant.team || ant.team === this.playerTeam;
+
+    this.ants.forEach((ant) => {
+      if (ant.caste === caste && isPlayerUnit(ant) && ant.hp > 0) {
+        ant.selected = true;
+        count++;
+      } else if (!addToSelection) {
+        ant.selected = false;
+      }
+    });
+    if (count > 0) sound.playSelect();
+    this.syncUIState();
+    return count;
+  }
+
+  private finishBoxSelect(p1: { x: number; y: number }, p2: { x: number; y: number }, isShift: boolean) {
+    const minX = Math.min(p1.x, p2.x);
+    const maxX = Math.max(p1.x, p2.x);
+    const minY = Math.min(p1.y, p2.y);
+    const maxY = Math.max(p1.y, p2.y);
+    const isBox = (maxX - minX) > 10 || (maxY - minY) > 10;
+
+    let anySelected = false;
+
+    if (!isBox) {
+      let closestAnt: AntEntity | null = null;
+      let closestDist = 24;
+
+      for (const ant of this.ants) {
+        const dx = ant.x - p2.x;
+        const dy = ant.y - p2.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < closestDist + ant.radius) {
+          closestDist = dist;
+          closestAnt = ant;
+        }
+      }
+
+      if (!isShift) {
+        this.ants.forEach((a) => (a.selected = false));
+      }
+
+      if (closestAnt) {
+        closestAnt.selected = !closestAnt.selected;
+        anySelected = closestAnt.selected;
+      }
+    } else {
+      if (!isShift) {
+        this.ants.forEach((a) => (a.selected = false));
+      }
+
+      for (const ant of this.ants) {
+        if (ant.x >= minX && ant.x <= maxX && ant.y >= minY && ant.y <= maxY) {
+          ant.selected = true;
+          anySelected = true;
+        }
+      }
+    }
+
+    if (anySelected) {
+      sound.playSelect();
+    }
+  }
+
+  /**
+   * Queen Instant Break wall trigger
+   */
+  public queenInstantBreakTarget() {
+    const queen = this.ants.find((a) => a.caste === 'queen');
+    if (!queen || (queen.energy || 0) < 20) {
+      sound.playAlert();
+      return;
+    }
+
+    // Find nearest wall block to Queen across map
+    let targetTile: MapTile | null = null;
+    let closestDistSq = Infinity;
+
+    for (const tile of this.mapTiles) {
+      if (tile.blocked) {
+        const dx = (tile.x + TILE_SIZE / 2) - queen.x;
+        const dy = (tile.y + TILE_SIZE / 2) - queen.y;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < closestDistSq) {
+          closestDistSq = distSq;
+          targetTile = tile;
+        }
+      }
+    }
+
+    if (targetTile) {
+      const dist = Math.sqrt(closestDistSq);
+      if (dist <= queen.range + TILE_SIZE * 0.7) {
+        this.breakWallBlockInstantly(queen, targetTile);
+      } else {
+        // Approach nearest wall to smash it
+        queen.targetTileKey = `${targetTile.col},${targetTile.row}`;
+        queen.targetPos = { x: targetTile.x + TILE_SIZE / 2, y: targetTile.y + TILE_SIZE / 2 };
+        queen.targetEntityId = null;
+        queen.state = 'digging';
+        sound.playCommand();
+        this.beacons.push({ x: targetTile.x + TILE_SIZE / 2, y: targetTile.y + TILE_SIZE / 2, type: 'rally', life: 1.0 });
+      }
+    }
+  }
+
+  /**
+   * Instantly breaks a wall block in one shot using 20 Queen energy
+   */
+  public breakWallBlockInstantly(queen: AntEntity, tile: MapTile) {
+    if ((queen.energy || 0) < 20) return;
+
+    queen.energy = (queen.energy || 20) - 20;
+
+    tile.blocked = false;
+    tile.hasMucus = true; // Burrow gets lined with mucus!
+    tile.type = 'cleared';
+    tile.hp = 0;
+
+    this.stats.dirtExcavated++;
+    this.stats.score += 25;
+    this.cameraShake = 5;
+
+    sound.playDig();
+    this.spawnParticleBurst(tile.x + TILE_SIZE / 2, tile.y + TILE_SIZE / 2, '#c084fc', 20);
+  }
+
+  /**
+   * Executes a specific AntOrder immediately
+   */
+  public executeAntOrder(ant: AntEntity, order: AntOrder) {
+    ant.hasManualOrder = true;
+    ant.patrolTimer = 0;
+    ant.patrolOrigin = null;
+    ant.patrolTarget = null;
+    if (order.type !== 'build') {
+      ant.activeBuildId = null;
+    }
+
+    switch (order.type) {
+      case 'build': {
+        if (ant.caste === 'queen' && order.pendingBuildId) {
+          const pending = this.pendingBuilds.find((pb) => pb.id === order.pendingBuildId);
+          if (!pending) {
+            this.advanceAntOrder(ant);
+            return;
+          }
+          ant.activeBuildId = pending.id;
+          ant.commandMode = 'build';
+          ant.targetPos = getWalkableTarget(pending.worldX, pending.worldY, ant.radius, this.mapTiles);
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'dig': {
+        if (order.targetTileKey) {
+          const [tc, tr] = order.targetTileKey.split(',').map(Number);
+          const tile = this.getTile(tc, tr);
+          if (!tile || !tile.blocked) {
+            this.advanceAntOrder(ant);
+            return;
+          }
+
+          const tileCenter = { x: tile.x + TILE_SIZE / 2, y: tile.y + TILE_SIZE / 2 };
+          if (ant.caste === 'queen' && (ant.energy || 0) >= 20) {
+            const dx = tileCenter.x - ant.x;
+            const dy = tileCenter.y - ant.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist <= ant.range + TILE_SIZE * 0.7) {
+              this.breakWallBlockInstantly(ant, tile);
+              this.advanceAntOrder(ant);
+              return;
+            }
+          }
+
+          ant.commandMode = 'move';
+          ant.targetTileKey = order.targetTileKey;
+          ant.targetPos = tileCenter;
+          ant.targetEntityId = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'digging';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'attack': {
+        if (order.targetEntityId) {
+          const enemy = this.enemies.find((e) => e.id === order.targetEntityId);
+          const rival = (this.gameMode === 'pvp' || this.gameMode === 'ctf')
+            ? this.ants.find((a) => a.id === order.targetEntityId && a.team !== ant.team && a.hp > 0)
+            : null;
+          if (!enemy && !rival) {
+            this.advanceAntOrder(ant);
+            return;
+          }
+          ant.commandMode = 'attack_target';
+          ant.targetEntityId = order.targetEntityId;
+          ant.targetPos = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'attacking';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'attack_move': {
+        if (order.targetPos) {
+          ant.commandMode = 'attack_move';
+          ant.targetPos = getWalkableTarget(order.targetPos.x, order.targetPos.y, ant.radius, this.mapTiles);
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'patrol': {
+        if (order.targetPos) {
+          const dest = getWalkableTarget(order.targetPos.x, order.targetPos.y, ant.radius, this.mapTiles);
+          ant.commandMode = 'patrol';
+          ant.patrolOrigin = order.patrolOrigin ? { ...order.patrolOrigin } : { x: ant.x, y: ant.y };
+          ant.patrolTarget = dest;
+          ant.targetPos = dest;
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'gather': {
+        if (order.targetEntityId) {
+          const res = this.resources.find((r) => r.id === order.targetEntityId);
+          if (!res || res.amount <= 0) {
+            this.advanceAntOrder(ant);
+            return;
+          }
+          ant.commandMode = 'move';
+          if (ant.caste === 'worker') {
+            ant.targetEntityId = res.id;
+            ant.targetPos = getWalkableTarget(res.x, res.y, ant.radius, this.mapTiles);
+            ant.targetTileKey = null;
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+            ant.pathTimer = 0;
+            ant.state = 'moving';
+          } else {
+            ant.targetPos = getWalkableTarget(res.x, res.y, ant.radius, this.mapTiles);
+            ant.targetEntityId = null;
+            ant.targetTileKey = null;
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+            ant.pathTimer = 0;
+            ant.state = 'moving';
+          }
+        } else if (order.targetPos) {
+          ant.commandMode = 'move';
+          ant.targetPos = getWalkableTarget(order.targetPos.x, order.targetPos.y, ant.radius, this.mapTiles);
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+
+      case 'move':
+      default: {
+        if (order.targetPos) {
+          // STRICT MOVE / DISENGAGE: clears targetEntityId and prevents combat re-lock while moving
+          ant.commandMode = 'move';
+          ant.targetPos = getWalkableTarget(order.targetPos.x, order.targetPos.y, ant.radius, this.mapTiles);
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else {
+          this.advanceAntOrder(ant);
+        }
+        break;
+      }
+    }
+  }
+
+  /**
+   * Advances an ant to its next queued order or marks it idle
+   */
+  public advanceAntOrder(ant: AntEntity): boolean {
+    if (ant.orderQueue && ant.orderQueue.length > 0) {
+      const nextOrder = ant.orderQueue.shift()!;
+      this.executeAntOrder(ant, nextOrder);
+      return true;
+    }
+
+    // Check if the ant is back near base or near a worker to reset manual order flag
+    const isNearBase = this.isNearColonyBase(ant.x, ant.y, ant.team, 130);
+    const isNearWorker = this.ants.some(
+      (w) => w.caste === 'worker' && w.hp > 0 && (!ant.team || w.team === ant.team) && Math.hypot(w.x - ant.x, w.y - ant.y) <= 130
+    );
+    if (isNearBase || isNearWorker) {
+      ant.hasManualOrder = false;
+    }
+
+    ant.state = 'idle';
+    ant.commandMode = 'auto';
+    ant.targetPos = null;
+    ant.targetEntityId = null;
+    ant.targetTileKey = null;
+    ant.activeBuildId = null;
+    ant.patrolOrigin = null;
+    ant.patrolTarget = null;
+    ant.pathWaypoints = undefined;
+    ant.pathIndex = 0;
+    return false;
+  }
+
+  /**
+   * Main command dispatcher (handles direct commands and Shift order queueing)
+   */
+  public handleRightClick(worldX: number, worldY: number, isShift?: boolean) {
+    const selectedAnts = this.ants.filter((a) => a.selected);
+    if (selectedAnts.length === 0) return;
+
+    sound.playCommand();
+
+    const shiftHeld = Boolean(
+      isShift ?? (this.isShiftActive || this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight'))
+    );
+
+    // If shift is not held, clear existing order queues and cancel Queen pending builds
+    if (!shiftHeld) {
+      for (const ant of selectedAnts) {
+        ant.orderQueue = [];
+        if (ant.caste === 'queen' && (ant.activeBuildId || this.pendingBuilds.length > 0)) {
+          this.cancelQueenPendingBuilds(ant);
+        }
+      }
+    }
+
+    for (const ant of selectedAnts) {
+      ant.hasManualOrder = true;
+      ant.patrolTimer = 0;
+    }
+
+    // 1. Right click on Wall Block: Queen instant break (if enough energy) or workers dig!
+    const targetTile = this.getTileAtWorld(worldX, worldY);
+    if (targetTile && targetTile.blocked) {
+      const tileKey = `${targetTile.col},${targetTile.row}`;
+      const tileCenter = { x: targetTile.x + TILE_SIZE / 2, y: targetTile.y + TILE_SIZE / 2 };
+
+      // Check Queen direct instant break only if NOT shift queueing
+      const queen = selectedAnts.find((a) => a.caste === 'queen');
+      if (!shiftHeld && queen && (queen.energy || 0) >= 20) {
+        const dx = tileCenter.x - queen.x;
+        const dy = tileCenter.y - queen.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist <= queen.range + TILE_SIZE * 0.7) {
+          this.breakWallBlockInstantly(queen, targetTile);
+          return;
+        }
+      }
+
+      this.beacons.push({ x: tileCenter.x, y: tileCenter.y, type: 'rally', life: 1.0 });
+
+      for (const ant of selectedAnts) {
+        const order: AntOrder = {
+          type: 'dig',
+          targetTileKey: tileKey,
+          targetPos: tileCenter,
+          description: `Creuser mur (${targetTile.col}, ${targetTile.row})`,
+        };
+
+        const isBusy = ant.state !== 'idle' || ant.targetPos !== null || ant.targetTileKey !== null || ant.targetEntityId !== null || (ant.orderQueue && ant.orderQueue.length > 0);
+
+        if (shiftHeld && isBusy) {
+          ant.orderQueue = ant.orderQueue || [];
+          ant.orderQueue.push(order);
+        } else {
+          this.executeAntOrder(ant, order);
+        }
+      }
+      return;
+    }
+
+    // 2. Right click on Enemy
+    let clickedEnemy: EnemyEntity | null = null;
+    for (const enemy of this.enemies) {
+      const dx = enemy.x - worldX;
+      const dy = enemy.y - worldY;
+      if (dx * dx + dy * dy <= (enemy.radius + 15) * (enemy.radius + 15)) {
+        clickedEnemy = enemy;
+        break;
+      }
+    }
+
+    if (clickedEnemy) {
+      this.beacons.push({ x: clickedEnemy.x, y: clickedEnemy.y, type: 'attack', life: 1.0 });
+      for (const ant of selectedAnts) {
+        const order: AntOrder = {
+          type: 'attack',
+          targetEntityId: clickedEnemy.id,
+          targetPos: { x: clickedEnemy.x, y: clickedEnemy.y },
+          description: `Attaquer ${clickedEnemy.name}`,
+        };
+
+        const isBusy = ant.state !== 'idle' || ant.targetPos !== null || ant.targetTileKey !== null || ant.targetEntityId !== null || (ant.orderQueue && ant.orderQueue.length > 0);
+
+        if (shiftHeld && isBusy) {
+          ant.orderQueue = ant.orderQueue || [];
+          ant.orderQueue.push(order);
+        } else {
+          this.executeAntOrder(ant, order);
+        }
+      }
+      return;
+    }
+
+    // 3. Right click on Resource Node (Gather)
+    let clickedResource: ResourceNode | null = null;
+    for (const res of this.resources) {
+      const dx = res.x - worldX;
+      const dy = res.y - worldY;
+      if (dx * dx + dy * dy <= (res.radius + 15) * (res.radius + 15) && res.amount > 0) {
+        clickedResource = res;
+        break;
+      }
+    }
+
+    if (clickedResource) {
+      this.beacons.push({ x: clickedResource.x, y: clickedResource.y, type: 'gather', life: 1.0 });
+      for (const ant of selectedAnts) {
+        let order: AntOrder;
+        if (ant.caste === 'worker') {
+          order = {
+            type: 'gather',
+            targetEntityId: clickedResource.id,
+            targetPos: { x: clickedResource.x, y: clickedResource.y },
+            description: 'Récolter ressource',
+          };
+        } else {
+          const guardAngle = Math.random() * Math.PI * 2;
+          const guardDist = clickedResource.radius + 20 + Math.random() * 20;
+          const candX = clickedResource.x + Math.cos(guardAngle) * guardDist;
+          const candY = clickedResource.y + Math.sin(guardAngle) * guardDist;
+          order = {
+            type: 'move',
+            targetPos: getWalkableTarget(candX, candY, ant.radius, this.mapTiles),
+            description: 'Garder ressource',
+          };
+        }
+
+        const isBusy = ant.state !== 'idle' || ant.targetPos !== null || ant.targetTileKey !== null || ant.targetEntityId !== null || (ant.orderQueue && ant.orderQueue.length > 0);
+
+        if (shiftHeld && isBusy) {
+          ant.orderQueue = ant.orderQueue || [];
+          ant.orderQueue.push(order);
+        } else {
+          this.executeAntOrder(ant, order);
+        }
+      }
+      return;
+    }
+
+    // 4. Move / Disengage to Location (StarCraft Formation & Strict Disengage)
+    this.beacons.push({ x: worldX, y: worldY, type: 'gather', life: 0.9 });
+    const count = selectedAnts.length;
+    selectedAnts.forEach((ant, idx) => {
+      const destPos = this.computeFormationDestination(worldX, worldY, idx, count, ant.radius);
+
+      const order: AntOrder = {
+        type: 'move',
+        targetPos: destPos,
+        description: 'Déplacement / Dégager',
+      };
+
+      const isBusy = ant.state !== 'idle' || ant.targetPos !== null || ant.targetTileKey !== null || ant.targetEntityId !== null || (ant.orderQueue && ant.orderQueue.length > 0);
+
+      if (shiftHeld && isBusy) {
+        ant.orderQueue = ant.orderQueue || [];
+        ant.orderQueue.push(order);
+      } else {
+        this.executeAntOrder(ant, order);
+      }
+    });
+  }
+
+  public spawnParticleBurst(x: number, y: number, color: string, count: number = 8) {
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const speed = 40 + Math.random() * 90;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed,
+        life: 0.3 + Math.random() * 0.4,
+        maxLife: 0.7,
+        color,
+        size: 2 + Math.random() * 3,
+      });
+    }
+  }
+
+  // Game Loop
+  public start() {
+    if (this.isRunning) return;
+    this.isRunning = true;
+    this.isPaused = false;
+    this.lastTime = performance.now();
+    this.loop(this.lastTime);
+  }
+
+  public stop() {
+    this.isRunning = false;
+    if (this.animationFrameId !== null) {
+      cancelAnimationFrame(this.animationFrameId);
+      this.animationFrameId = null;
+    }
+  }
+
+  public setPaused(paused: boolean) {
+    this.isPaused = paused;
+    if (!paused) {
+      this.lastTime = performance.now();
+    }
+  }
+
+  private loop = (time: number) => {
+    if (!this.isRunning) return;
+
+    const rawDt = (time - this.lastTime) / 1000;
+    this.lastTime = time;
+    const dt = Math.min(rawDt, 0.05);
+
+    if (!this.isPaused) {
+      if (this.hitstopTimer > 0) {
+        this.hitstopTimer -= dt;
+      } else {
+        this.updateSimulation(dt);
+      }
+    }
+
+    this.render();
+    this.animationFrameId = requestAnimationFrame(this.loop);
+  };
+
+  private updateSimulation(dt: number) {
+    this.stats.elapsedTime += dt;
+
+    // Camera Panning (ZQSD / WASD, Arrow Keys & Edge Panning)
+    const panSpeed = 760 * dt / this.cameraZoom;
+    if (this.keysHeld.has('ArrowLeft') || this.keysHeld.has('KeyA')) this.cameraX -= panSpeed;
+    if (this.keysHeld.has('ArrowRight') || this.keysHeld.has('KeyD')) this.cameraX += panSpeed;
+    if (this.keysHeld.has('ArrowUp') || this.keysHeld.has('KeyW')) this.cameraY -= panSpeed;
+    if (this.keysHeld.has('ArrowDown') || this.keysHeld.has('KeyS')) this.cameraY += panSpeed;
+
+    // Desktop Edge Panning when mouse is close to viewport edges
+    if (!this.touchStartPos && this.mouseX > 0 && this.mouseY > 0 && this.mouseX < this.viewWidth && this.mouseY < this.viewHeight) {
+      const edge = 18;
+      if (this.mouseX < edge) this.cameraX -= panSpeed * 0.9;
+      else if (this.mouseX > this.viewWidth - edge) this.cameraX += panSpeed * 0.9;
+      if (this.mouseY < edge) this.cameraY -= panSpeed * 0.9;
+      else if (this.mouseY > this.viewHeight - edge) this.cameraY += panSpeed * 0.9;
+    }
+    this.clampCamera();
+
+    if (this.cameraShake > 0) {
+      this.cameraShake = Math.max(0, this.cameraShake - dt * 15);
+    }
+
+    // Queen Energy Regeneration: 1 every 3s base + upgrades for player Queen
+    const queen = this.ants.find((a) => a.caste === 'queen' && a.team === this.playerTeam) || this.ants.find((a) => a.caste === 'queen');
+    if (queen) {
+      const regenRate = calculateQueenEnergyRegen(this.upgrades);
+      queen.energy = Math.min(250, (queen.energy || 0) + regenRate * dt);
+    }
+
+    // P2P Multiplayer Sync (10 Hz lightweight state heartbeat)
+    if (this.roomId) {
+      this.peerSyncTimer += dt;
+      if (this.peerSyncTimer >= 0.1) {
+        this.peerSyncTimer = 0;
+        if (queen) {
+          multiplayer.sendPeerSync({
+            team: this.playerTeam,
+            queenPos: { x: Math.round(queen.x), y: Math.round(queen.y) },
+            queenHp: Math.round(queen.hp),
+            queenType: this.queenType,
+          });
+        }
+      }
+    }
+
+    // Infinite 5s Central Resource Spawner (max 20 points, 200 food each)
+    this.resourceSpawnTimer += dt;
+    if (this.resourceSpawnTimer >= 5.0) {
+      this.resourceSpawnTimer = 0;
+      this.spawnRandomCentralResource();
+    }
+
+    // Larvae Spawning
+    const incubationRate = 4.0 / (1 + (this.upgrades.incubationSpeedLevel || 0) * 0.35);
+    this.larvaSpawnTimer += dt;
+    if (this.larvaSpawnTimer >= incubationRate) {
+      this.larvaSpawnTimer = 0;
+      if (this.colonyResources.larvae < this.colonyResources.maxLarvae) {
+        this.colonyResources.larvae++;
+      }
+    }
+
+    // Game Mode Updates
+    if (this.gameMode === 'waves') {
+      this.updateWaveLogic(dt);
+    } else if (this.gameMode === 'ctf') {
+      this.updateCTFLogic(dt);
+    } else if (this.gameMode === 'pvp') {
+      // PvP Victory Check: if rival queen is dead -> Victory!
+      const anyRivalAlive = this.ants.some(
+        (a) => a.caste === 'queen' && a.team !== this.playerTeam && a.hp > 0
+      );
+      if (!anyRivalAlive) {
+        this.stop();
+        sound.playVictory();
+        this.callbacks.onVictory(this.generateFinalStats(true));
+        return;
+      }
+    }
+
+    // Classic RTS Fog of War update: active vision & permanent exploration
+    if (this.fogManager) {
+      this.fogManager.update(
+        this.getPlayerVisionSources(),
+        (ox, oy, r, rays) => this.getVisionPolygon(ox, oy, r, rays)
+      );
+    }
+
+    this.updateBuildings(dt);
+    this.updateAnts(dt);
+    this.updateEnemies(dt);
+    this.updateProjectiles(dt);
+
+    // Beacons decay
+    for (let i = this.beacons.length - 1; i >= 0; i--) {
+      this.beacons[i].life -= dt * 1.5;
+      if (this.beacons[i].life <= 0) {
+        this.beacons.splice(i, 1);
+      }
+    }
+
+    // Particles
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+      if (p.life <= 0) {
+        this.particles.splice(i, 1);
+      }
+    }
+
+    if (!queen || queen.hp <= 0) {
+      this.stop();
+      sound.playDefeat();
+      this.callbacks.onGameOver(this.generateFinalStats(false));
+      return;
+    }
+
+    this.uiSyncFrameCount++;
+    if (this.uiSyncFrameCount % 6 === 0) {
+      this.updateColonyPopulation();
+      this.callbacks.onStateUpdate({
+        resources: { ...this.colonyResources },
+        wave: {
+          ...this.wave,
+          enemyCount: this.enemies.length,
+          isEndlessMode: this.isEndlessMode,
+        },
+        selectedAnts: this.ants.filter((a) => a.selected),
+        selectedBuilding: this.selectedBuilding ? { ...this.selectedBuilding } : null,
+        buildings: [...this.buildings],
+        upgrades: { ...this.upgrades },
+        stats: { ...this.stats },
+        queenHp: queen.hp,
+        maxQueenHp: queen.maxHp,
+        queenEnergy: Math.round(queen.energy || 0),
+        maxQueenEnergy: 250,
+        stealthHarvesterCount: this.stealthHarvesterCount,
+        passiveHarvesterCount: this.passiveHarvesterCount,
+        touchMode: this.touchMode,
+        buildMode: this.buildMode,
+        gameMode: this.gameMode,
+        playerTeam: this.playerTeam,
+        ctfScores: { ...this.ctfState.scores },
+        flagCarrierTeam: this.ctfState.flagCarrierTeam,
+        pvpQueens: this.pvpQueens.map((q) => {
+          const found = this.ants.find((a) => a.id === q.id);
+          return {
+            ...q,
+            hp: found ? found.hp : 0,
+            isAlive: found ? found.hp > 0 : false,
+          };
+        }),
+        queenType: this.queenType,
+        commandCursor: this.commandCursor,
+        pendingBuildsCount: this.pendingBuilds.length,
+        controlGroups: this.getControlGroupCounts(),
+      });
+    }
+  }
+
+  private updateCTFLogic(dt: number) {
+    if (!this.ctfState.flagCarrierId) {
+      // Flag on the ground: check if any ant touches it (within 35px)
+      const flagX = this.ctfState.flagPos.x;
+      const flagY = this.ctfState.flagPos.y;
+
+      for (const ant of this.ants) {
+        if (ant.hp <= 0) continue;
+        // User strictly requested: "c'est les unités de combat pas la reine qui peut récupérer des drapeaux"
+        const isCombatUnit = ant.caste === 'soldier' || ant.caste === 'spitter' || ant.caste === 'titan' || ant.caste === 'temp_guard';
+        if (!isCombatUnit) continue;
+
+        const dx = ant.x - flagX;
+        const dy = ant.y - flagY;
+        if (dx * dx + dy * dy < 35 * 35) {
+          this.ctfState.flagCarrierId = ant.id;
+          this.ctfState.flagCarrierTeam = ant.team || this.playerTeam;
+          ant.hasFlag = true;
+          this.spawnParticleBurst(ant.x, ant.y, '#f59e0b', 12);
+          sound.playAlert();
+          if (this.roomId) {
+            multiplayer.sendCTFEvent({
+              action: 'pickup',
+              antId: ant.id,
+              team: this.ctfState.flagCarrierTeam,
+              pos: { x: ant.x, y: ant.y },
+            });
+          }
+          break;
+        }
+      }
+    } else {
+      // Flag is carried: find carrier
+      const carrier = this.ants.find((a) => a.id === this.ctfState.flagCarrierId);
+      if (!carrier || carrier.hp <= 0) {
+        // Carrier was killed or despawned: drop flag at last position
+        this.ctfState.flagPos = {
+          x: carrier ? carrier.x : this.ctfState.flagPos.x,
+          y: carrier ? carrier.y : this.ctfState.flagPos.y,
+        };
+        this.ctfState.flagCarrierId = null;
+        this.ctfState.flagCarrierTeam = null;
+        if (carrier) carrier.hasFlag = false;
+        sound.playCommand();
+      } else {
+        carrier.hasFlag = true;
+        this.ctfState.flagPos.x = carrier.x;
+        this.ctfState.flagPos.y = carrier.y;
+
+        // Carrier score check: "les unités de combat doit ramener le drapeau a la reine"
+        const carrierTeam = this.ctfState.flagCarrierTeam || carrier.team || this.playerTeam;
+        const teamQueen = this.ants.find((a) => a.caste === 'queen' && a.team === carrierTeam && a.hp > 0);
+
+        if (teamQueen) {
+          const hdx = carrier.x - teamQueen.x;
+          const hdy = carrier.y - teamQueen.y;
+
+          if (hdx * hdx + hdy * hdy < 80 * 80) {
+            // SCORE! Delivered to Queen!
+            this.ctfState.scores[carrierTeam] = (this.ctfState.scores[carrierTeam] || 0) + 1;
+            carrier.hasFlag = false;
+            this.ctfState.flagCarrierId = null;
+            this.ctfState.flagCarrierTeam = null;
+            this.ctfState.flagPos = { x: this.worldWidth / 2, y: this.worldHeight / 2 };
+            this.cameraShake = 6;
+            this.spawnParticleBurst(teamQueen.x, teamQueen.y, '#f59e0b', 30);
+            sound.playVictory();
+
+          if (this.roomId) {
+            multiplayer.sendCTFEvent({
+              action: 'score',
+              team: carrierTeam,
+              pos: { x: this.worldWidth / 2, y: this.worldHeight / 2 },
+            });
+          }
+
+          // Check win condition
+          if (this.ctfState.scores[carrierTeam] >= this.ctfState.scoreLimit) {
+            this.stop();
+            if (carrierTeam === this.playerTeam) {
+              this.callbacks.onVictory(this.generateFinalStats(true));
+            } else {
+              this.callbacks.onGameOver(this.generateFinalStats(false));
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+  private setupMultiplayerSync() {
+    if (!this.roomId) return;
+
+    const unbindAction = multiplayer.on('peer_action', (data: any) => {
+      if (data.action === 'queen_move') {
+        const remoteQueen = this.ants.find((a) => a.caste === 'queen' && a.team === data.team);
+        if (remoteQueen) {
+          remoteQueen.targetPos = data.targetPos;
+          remoteQueen.state = 'moving';
+        }
+      }
+    });
+
+    const unbindSync = multiplayer.on('peer_sync', (data: any) => {
+      if (data.senderId === multiplayer.myPlayerId) return;
+      const remoteQueen = this.ants.find((a) => a.caste === 'queen' && a.team === data.team);
+      if (remoteQueen && data.queenPos) {
+        // Smooth interpolation to avoid jerky teleports across P2P latency
+        const dist = Math.hypot(data.queenPos.x - remoteQueen.x, data.queenPos.y - remoteQueen.y);
+        if (dist > 180) {
+          remoteQueen.x = data.queenPos.x;
+          remoteQueen.y = data.queenPos.y;
+        } else {
+          remoteQueen.x += (data.queenPos.x - remoteQueen.x) * 0.45;
+          remoteQueen.y += (data.queenPos.y - remoteQueen.y) * 0.45;
+        }
+        if (data.queenHp !== undefined) remoteQueen.hp = data.queenHp;
+        if (data.queenType === 'fire' || data.queenType === 'standard') {
+          remoteQueen.queenType = data.queenType;
+        }
+      }
+    });
+
+    const unbindCTF = multiplayer.on('ctf_event', (data: any) => {
+      if (data.action === 'score') {
+        const teamKey = data.team as 'red' | 'blue' | 'green' | 'purple';
+        if (teamKey && this.ctfState.scores[teamKey] !== undefined) {
+          this.ctfState.scores[teamKey] = (this.ctfState.scores[teamKey] || 0) + 1;
+        }
+        this.ctfState.flagPos = { x: this.worldWidth / 2, y: this.worldHeight / 2 };
+        this.ctfState.flagCarrierId = null;
+        this.ctfState.flagCarrierTeam = null;
+        sound.playVictory();
+      } else if (data.action === 'pickup') {
+        this.ctfState.flagCarrierId = data.antId;
+        this.ctfState.flagCarrierTeam = data.team;
+      }
+    });
+
+    this.unbindPeerListeners = () => {
+      unbindAction();
+      unbindSync();
+      unbindCTF();
+    };
+  }
+
+  public enableEndlessMode() {
+    this.isEndlessMode = true;
+    this.wave.isEndlessMode = true;
+    this.wave.totalWaves = 999;
+  }
+
+  private updateBuildings(dt: number) {
+    const turretStats = calculateTurretStats(this.upgrades);
+
+    for (const b of this.buildings) {
+      b.spawnTimer += dt;
+
+      // Defense Nest: Spawns up to 3 temporary guards on walkable tiles around the nest
+      if (b.type === 'defense_nest') {
+        b.spawnedUnitIds = b.spawnedUnitIds.filter((id) => this.ants.some((a) => a.id === id));
+
+        if (b.spawnedUnitIds.length < 3 && b.spawnTimer >= b.spawnInterval) {
+          b.spawnTimer = 0;
+          // Pick a walkable (non-blocked) tile around 1 block distance so guards NEVER get stuck in walls
+          let spawnX = b.worldX;
+          let spawnY = b.worldY;
+          const baseAngle = Math.random() * Math.PI * 2;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const ang = baseAngle + (attempt * Math.PI) / 4;
+            const cx = b.worldX + Math.cos(ang) * 42;
+            const cy = b.worldY + Math.sin(ang) * 42;
+            if (isCircleWalkable(cx, cy, 10, this.mapTiles)) {
+              spawnX = cx;
+              spawnY = cy;
+              break;
+            }
+          }
+          const guard = this.createAnt(
+            'temp_guard',
+            spawnX,
+            spawnY,
+            { assignedBuildingId: b.id, isTemporary: true, tempLifetime: 35 }
+          );
+          this.ants.push(guard);
+          b.spawnedUnitIds.push(guard.id);
+          this.spawnParticleBurst(guard.x, guard.y, '#c084fc', 8);
+        }
+      }
+
+      // Harvester Building in Passive Siphon Mode: +2 food every 4s!
+      if (b.type === 'harvester' && b.mode === 'passive_siphon') {
+        b.passiveTimer = (b.passiveTimer || 0) + dt;
+        if (b.passiveTimer >= 4.0) {
+          b.passiveTimer = 0;
+          this.colonyResources.food += 2;
+          this.stats.foodGathered += 2;
+          this.spawnParticleBurst(b.worldX, b.worldY, '#22c55e', 4);
+        }
+      }
+
+      // Tourelle Défensive: Tir d'épines acérées (portée dynamique) et régénération passive
+      if (b.type === 'turret') {
+        b.turretRange = turretStats.range;
+        b.turretDamage = turretStats.damage;
+
+        // Auto-réparation si régénération améliorée
+        if (turretStats.regenPerSec > 0 && b.hp < b.maxHp) {
+          b.regenTimer = (b.regenTimer || 0) + dt;
+          if (b.regenTimer >= 1.0) {
+            b.regenTimer = 0;
+            b.hp = Math.min(b.maxHp, b.hp + turretStats.regenPerSec);
+          }
+        }
+
+        // Tir sur l'ennemi le plus proche dans la portée
+        b.turretAttackTimer = (b.turretAttackTimer || 0) + dt;
+        if (b.turretAttackTimer >= 0.8) {
+          let closestEnemy: EnemyEntity | null = null;
+          let closestDist = turretStats.range;
+
+          for (const enemy of this.enemies) {
+            const dx = enemy.x - b.worldX;
+            const dy = enemy.y - b.worldY;
+            const d = Math.sqrt(dx * dx + dy * dy);
+            if (d < closestDist) {
+              closestDist = d;
+              closestEnemy = enemy;
+            }
+          }
+
+          if (closestEnemy) {
+            b.turretAttackTimer = 0;
+            sound.playAcidSpit();
+            const angle = Math.atan2(closestEnemy.y - b.worldY, closestEnemy.x - b.worldX);
+            const spineSpeed = 440;
+            const spineLife = Math.max(0.85, (turretStats.range + 80) / spineSpeed);
+            this.projectiles.push({
+              id: `proj_turret_${Date.now()}_${Math.random()}`,
+              x: b.worldX,
+              y: b.worldY,
+              vx: Math.cos(angle) * spineSpeed,
+              vy: Math.sin(angle) * spineSpeed,
+              speed: spineSpeed,
+              damage: turretStats.damage,
+              isFriendly: true,
+              type: 'spine',
+              life: spineLife,
+              maxLife: spineLife,
+            });
+            this.spawnParticleBurst(b.worldX, b.worldY, '#38bdf8', 4);
+          }
+        }
+      }
+
+      // Épandeur de Mucus: Rayon 3.5 blocs & Entretien 2 Nourriture / 4s
+      if (b.type === 'mucus_spreader') {
+        b.upkeepTimer = (b.upkeepTimer || 0) + dt;
+        if (b.upkeepTimer >= 4.0) {
+          b.upkeepTimer = 0;
+          if (this.colonyResources.food >= 2) {
+            this.colonyResources.food -= 2;
+            b.isActive = true;
+
+            // Répand le mucus en cercle de 3.5 blocs
+            for (const tile of this.mapTiles) {
+              const dist = Math.hypot(tile.col - b.gridX, tile.row - b.gridY);
+              if (dist <= 3.5 && !tile.blocked) {
+                tile.hasMucus = true;
+              }
+            }
+            this.spawnParticleBurst(b.worldX, b.worldY, '#a855f7', 8);
+          } else {
+            b.isActive = false;
+          }
+        }
+      }
+
+      // Auto-replenishment for buildings producing permanent units:
+      // Harvester (Ouvrier), Soldier Chamber (Soldat), Spitter Den (Cracheur)
+      if (
+        b.type === 'harvester' ||
+        b.type === 'soldier_chamber' ||
+        b.type === 'spitter_den'
+      ) {
+        if (!(b.type === 'harvester' && b.mode === 'passive_siphon')) {
+          // Keep only living units
+          b.spawnedUnitIds = b.spawnedUnitIds.filter((id) =>
+            this.ants.some((a) => a.id === id && a.hp > 0)
+          );
+
+          const targetCapacity = b.targetUnitCapacity || 1;
+
+          // If unit count is below target capacity, start respawn countdown
+          if (b.spawnedUnitIds.length < targetCapacity) {
+            b.unitRespawnTimer = (b.unitRespawnTimer || 0) + dt;
+            const baseCooldown =
+              b.type === 'harvester'
+                ? 8.0
+                : b.type === 'soldier_chamber'
+                ? 8.0
+                : 10.0;
+            const respawnCooldown =
+              (b.type === 'soldier_chamber' || b.type === 'spitter_den')
+                ? calculateCombatRespawnTime(baseCooldown, this.upgrades.combatProductionSpeedLevel)
+                : baseCooldown;
+
+            if (b.unitRespawnTimer >= respawnCooldown) {
+              b.unitRespawnTimer = 0;
+              if (this.colonyResources.population < this.colonyResources.maxPopulation) {
+                const caste: AntCaste =
+                  b.type === 'harvester'
+                    ? 'worker'
+                    : b.type === 'soldier_chamber'
+                    ? 'soldier'
+                    : 'spitter';
+
+                const isCloaked = b.type === 'harvester' && b.mode === 'stealth_worker';
+                const newUnit = this.createAnt(
+                  caste,
+                  b.worldX + (Math.random() - 0.5) * 24,
+                  b.worldY + (Math.random() - 0.5) * 24,
+                  { assignedBuildingId: b.id, isCloaked }
+                );
+                this.ants.push(newUnit);
+                b.spawnedUnitIds.push(newUnit.id);
+                this.updateColonyPopulation();
+                sound.playHatch();
+                const color =
+                  caste === 'worker'
+                    ? '#34d399'
+                    : caste === 'soldier'
+                    ? '#f87171'
+                    : '#a3e635';
+                this.spawnParticleBurst(b.worldX, b.worldY, color, 14);
+              }
+            }
+          } else {
+            b.unitRespawnTimer = 0;
+          }
+        }
+      }
+
+      // Titan Chamber: Produces Titan ONLY when purchased by the player (200 N); pop slot is reserved while incubating
+      if (b.type === 'titan_chamber') {
+        if (b.isProducingTitan && b.titanProductionTimer !== undefined) {
+          b.titanProductionTimer -= dt;
+          if (b.titanProductionTimer <= 0) {
+            b.isProducingTitan = false;
+            b.titanProductionTimer = 0;
+            const titan = this.createAnt('titan', b.worldX, b.worldY + 15, {
+              assignedBuildingId: b.id,
+            });
+            this.ants.push(titan);
+            b.spawnedUnitIds.push(titan.id);
+            this.updateColonyPopulation();
+            this.stats.antsHatched++;
+            sound.playHatch();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#818cf8', 25);
+            this.syncUIState();
+          }
+        }
+      }
+    }
+  }
+
+  private updateWaveLogic(dt: number) {
+    if (!this.wave.isWaveActive) {
+      this.wave.timeRemaining -= dt;
+      if (this.wave.timeRemaining <= 10 && !this.wave.incomingWarning) {
+        this.wave.incomingWarning = true;
+        sound.playAlert();
+      }
+
+      if (this.wave.timeRemaining <= 0) {
+        this.wave.isWaveActive = true;
+        this.wave.incomingWarning = false;
+        this.spawnWave(this.wave.waveNumber);
+      }
+    } else {
+      if (this.enemies.length === 0) {
+        this.wave.isWaveActive = false;
+        this.stats.wavesCleared++;
+        sound.playVictory();
+
+        if (this.wave.waveNumber >= this.wave.totalWaves && !this.isEndlessMode) {
+          this.stop();
+          this.callbacks.onVictory(this.generateFinalStats(true));
+          return;
+        }
+
+        this.wave.waveNumber++;
+        this.wave.waveDuration = this.isEndlessMode
+          ? Math.max(25, 45 - Math.min(20, this.wave.waveNumber))
+          : Math.max(30, 48 - this.wave.waveNumber * 2);
+        this.wave.timeRemaining = this.wave.waveDuration;
+      }
+    }
+  }
+
+  public generateFinalStats(isVictory: boolean): RunStats {
+    const finalStats: RunStats = { ...this.stats };
+
+    // Calculate player's score
+    const playerScore =
+      (isVictory ? 500 : 0) +
+      finalStats.enemiesDefeated * 25 +
+      finalStats.antsHatched * 15 +
+      finalStats.foodGathered * 2 +
+      finalStats.buildingsConstructed * 40 +
+      finalStats.wavesCleared * 100;
+
+    finalStats.score = playerScore;
+
+    const entries: PlayerLeaderboardEntry[] = [];
+
+    // 1. Joueur
+    entries.push({
+      rank: 1,
+      pseudo: this.playerPseudo || 'Ma Colonie',
+      team: this.playerTeam,
+      isPlayer: true,
+      isWinner: isVictory,
+      buildingsConstructed: finalStats.buildingsConstructed,
+      economyGathered: finalStats.foodGathered,
+      unitsProduced: finalStats.antsHatched,
+      enemiesDefeated: finalStats.enemiesDefeated,
+      score: playerScore,
+    });
+
+    // 2. Si PvP ou CTF, adversaires ou co-joueurs
+    if (this.gameMode === 'pvp' || this.gameMode === 'ctf') {
+      for (const q of this.pvpQueens) {
+        if (q.team === this.playerTeam) continue;
+        const rivalBuildings = Math.max(1, Math.round(finalStats.buildingsConstructed * (isVictory ? 0.7 : 1.25)));
+        const rivalFood = Math.max(70, Math.round(finalStats.foodGathered * (isVictory ? 0.75 : 1.3)));
+        const rivalUnits = Math.max(3, Math.round(finalStats.antsHatched * (isVictory ? 0.65 : 1.2)));
+        const rivalKills = Math.max(0, Math.round(finalStats.enemiesDefeated * (isVictory ? 0.5 : 1.1)));
+        const rivalScore =
+          (!isVictory ? 500 : 0) +
+          rivalKills * 25 +
+          rivalUnits * 15 +
+          rivalFood * 2 +
+          rivalBuildings * 40;
+
+        entries.push({
+          rank: 2,
+          pseudo: q.name || `Colonie ${q.team.toUpperCase()}`,
+          team: q.team,
+          isPlayer: false,
+          isWinner: !isVictory,
+          buildingsConstructed: rivalBuildings,
+          economyGathered: rivalFood,
+          unitsProduced: rivalUnits,
+          enemiesDefeated: rivalKills,
+          score: rivalScore,
+        });
+      }
+    } else {
+      // Mode Vagues / Survie Solo : Horde rivale insectoïde
+      const hordeScore = finalStats.wavesCleared * 120 + finalStats.enemiesDefeated * 12;
+      entries.push({
+        rank: 2,
+        pseudo: 'Horde Insectoïde',
+        team: 'blue',
+        isPlayer: false,
+        isWinner: !isVictory,
+        buildingsConstructed: 0,
+        economyGathered: Math.round(finalStats.foodGathered * 0.4),
+        unitsProduced: finalStats.enemiesDefeated + 4,
+        enemiesDefeated: Math.max(0, finalStats.antsHatched - this.ants.filter((a) => a.hp > 0).length),
+        score: hordeScore,
+      });
+    }
+
+    // Trier les entrées : gagnants en premier, puis meilleur score
+    entries.sort((a, b) => {
+      if (a.isWinner !== b.isWinner) {
+        return a.isWinner ? -1 : 1;
+      }
+      return b.score - a.score;
+    });
+
+    entries.forEach((e, idx) => {
+      e.rank = idx + 1;
+    });
+
+    finalStats.leaderboard = entries;
+    this.stats = finalStats;
+    return finalStats;
+  }
+
+  private spawnWave(waveNum: number) {
+    const spawns = generateWaveEnemies(waveNum);
+    sound.playAlert();
+    this.cameraShake = 5;
+
+    for (const group of spawns) {
+      for (let i = 0; i < group.count; i++) {
+        // Enemies spawn around the perimeter of the central open zone or corners
+        const spawnX = this.centerMinCol * TILE_SIZE + Math.random() * (this.centerMaxCol - this.centerMinCol) * TILE_SIZE;
+        const spawnY = Math.random() < 0.5 ? this.centerMinRow * TILE_SIZE + 10 : this.centerMaxRow * TILE_SIZE - 10;
+
+        const config = ENEMY_CONFIGS[group.type];
+        const enemy: EnemyEntity = {
+          id: `enemy_${group.type}_${Date.now()}_${i}_${Math.random().toString(36).substring(2, 5)}`,
+          type: group.type,
+          name: config.name,
+          x: spawnX,
+          y: spawnY,
+          vx: 0,
+          vy: 0,
+          radius: config.radius,
+          angle: 0,
+          speed: config.speed,
+          maxHp: config.maxHp,
+          hp: config.maxHp,
+          damage: config.damage,
+          range: config.range,
+          attackCooldown: config.attackCooldown,
+          lastAttackTime: 0,
+          targetPos: null,
+          targetAntId: null,
+          targetBuildingId: null,
+          spottedTargetType: null,
+          visionRange: config.visionRange || 240,
+          telegraphTimer: 0,
+          isTelegraphing: false,
+          hitFlashTimer: 0,
+          bountyFood: config.bountyFood,
+          armor: config.armor,
+          fogTarget: new DynamicFogTarget(spawnX, spawnY),
+        };
+
+        this.enemies.push(enemy);
+      }
+    }
+  }
+
+  private updateAnts(dt: number) {
+    const queen = this.ants.find((a) => a.caste === 'queen');
+
+    for (let i = this.ants.length - 1; i >= 0; i--) {
+      const ant = this.ants[i];
+
+      if (ant.hitFlashTimer > 0) ant.hitFlashTimer -= dt;
+
+      if (ant.isTemporary && ant.tempLifetime !== undefined) {
+        ant.tempLifetime -= dt;
+        if (ant.tempLifetime <= 0) {
+          ant.hp = 0;
+        }
+      }
+
+      if (ant.hp <= 0 && ant.caste !== 'queen') {
+        this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+        this.ants.splice(i, 1);
+        continue;
+      }
+
+      const speed = calculateAntSpeed(ant.caste, this.upgrades);
+
+      // Queen Passive Vitality Regeneration
+      if (ant.caste === 'queen' && this.upgrades.queenRegenLevel > 0) {
+        ant.hp = Math.min(ant.maxHp, ant.hp + this.upgrades.queenRegenLevel * 4 * dt);
+      }
+
+      // Queen Active Construction Order: move straight to blueprint and build on arrival (never distracted by auto-aggro)
+      if (ant.caste === 'queen' && ant.activeBuildId) {
+        const pending = this.pendingBuilds.find((pb) => pb.id === ant.activeBuildId);
+        if (!pending) {
+          ant.activeBuildId = null;
+          this.advanceAntOrder(ant);
+          continue;
+        }
+
+        const cfg = BUILDING_CONFIGS[pending.type];
+        const buildReach = ant.radius + (cfg?.radius || 24) + TILE_SIZE * 0.75;
+        const distToSite = Math.hypot(pending.worldX - ant.x, pending.worldY - ant.y);
+
+        if (distToSite <= buildReach) {
+          ant.activeBuildId = null;
+          ant.targetPos = null;
+          ant.state = 'idle';
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          this.completePendingBuild(pending.id);
+          this.advanceAntOrder(ant);
+        } else {
+          const dest = ant.targetPos || { x: pending.worldX, y: pending.worldY };
+          const nav = navigateUnitWithAvoidance(ant, dest, speed * dt, dt, this.mapTiles, Math.max(18, buildReach * 0.8));
+          ant.state = 'moving';
+          if (nav.moved) {
+            ant.legPhase += dt * 16;
+          }
+          if (nav.arrived || Math.hypot(pending.worldX - ant.x, pending.worldY - ant.y) <= buildReach) {
+            ant.activeBuildId = null;
+            ant.targetPos = null;
+            ant.state = 'idle';
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+            this.completePendingBuild(pending.id);
+            this.advanceAntOrder(ant);
+          }
+        }
+        continue;
+      }
+
+      const isPlayerManualControl =
+        ant.commandMode === 'move' ||
+        ant.commandMode === 'hold' ||
+        ant.commandMode === 'patrol' ||
+        ant.commandMode === 'attack_move' ||
+        ant.commandMode === 'attack_target';
+
+      // Temporary Guard Behavior: autonomous defense when not overridden by player micro/disengage order
+      if (ant.caste === 'temp_guard' && !isPlayerManualControl && !ant.hasManualOrder) {
+        ant.carryingAmount = 0;
+        ant.carryingType = null;
+        ant.targetTileKey = null;
+
+        // Auto target enemies within 400px
+        let closestEnemy: EnemyEntity | null = null;
+        let closestDist = 400;
+        for (const enemy of this.enemies) {
+          const dx = enemy.x - ant.x;
+          const dy = enemy.y - ant.y;
+          const d = Math.sqrt(dx * dx + dy * dy);
+          if (d < closestDist) {
+            closestDist = d;
+            closestEnemy = enemy;
+          }
+        }
+
+        if (closestEnemy) {
+          const dx = closestEnemy.x - ant.x;
+          const dy = closestEnemy.y - ant.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          ant.angle = Math.atan2(dy, dx);
+          if (dist > ant.range) {
+            this.moveAntAvoidingWalls(ant, speed * dt);
+            ant.legPhase += dt * 18;
+          } else {
+            const now = performance.now() / 1000;
+            if (now - ant.lastAttackTime >= ant.attackCooldown) {
+              ant.lastAttackTime = now;
+              sound.playBite();
+              closestEnemy.hp -= Math.max(1, ant.damage - closestEnemy.armor);
+              closestEnemy.hitFlashTimer = 0.08;
+              this.spawnParticleBurst(closestEnemy.x, closestEnemy.y, '#c084fc', 4);
+            }
+          }
+        } else {
+          // Patrol within 1 block of parent defense building
+          const home = this.buildings.find((b) => b.id === ant.assignedBuildingId);
+          if (home) {
+            const dx = home.worldX - ant.x;
+            const dy = home.worldY - ant.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist > 50) {
+              ant.angle = Math.atan2(dy, dx);
+              this.moveAntAvoidingWalls(ant, speed * dt);
+              ant.legPhase += dt * 14;
+            }
+          }
+        }
+        continue;
+      }
+
+      // Harvester Worker Behavior: ONLY workers assigned to harvesters harvest food automatically
+      // When commanded manually by the player (e.g. Move / Disengage out of danger), obey player control first!
+      if (ant.caste === 'worker' && ant.assignedBuildingId) {
+        const homeBuilding = this.buildings.find((b) => b.id === ant.assignedBuildingId);
+        if (!homeBuilding || homeBuilding.mode === 'passive_siphon') {
+          // If building destroyed or in passive mode, worker is recalled
+          this.ants.splice(i, 1);
+          continue;
+        }
+
+        // Cloaked status only when building is in stealth_worker mode!
+        ant.isCloaked = homeBuilding.mode === 'stealth_worker';
+
+        if (!isPlayerManualControl && !ant.hasManualOrder) {
+          if (ant.carryingAmount > 0) {
+            // Return to the NEAREST Forager Nest (nid d'ouvrier le plus proche)
+            const targetNest = this.getNearestForagerNest(ant.x, ant.y, ant.team) || homeBuilding;
+            const targetPos = { x: targetNest.worldX, y: targetNest.worldY };
+            const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, targetNest.radius + 10);
+            if (nav.moved) {
+              ant.legPhase += dt * 14;
+            }
+            if (nav.arrived) {
+              // Deposit (boosted by workerHarvestSpeedLevel extraction efficiency)
+              const deposited = calculateWorkerHarvestYield(ant.carryingAmount, this.upgrades);
+              this.colonyResources.food += deposited;
+              this.stats.foodGathered += deposited;
+              sound.playGather();
+              this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
+              ant.carryingAmount = 0;
+              ant.carryingType = null;
+              ant.pathWaypoints = undefined;
+              ant.pathIndex = 0;
+            }
+          } else {
+            // Search closest active food node in central zone
+            let closestRes: ResourceNode | null = null;
+            let closestDist = Infinity;
+            for (const res of this.resources) {
+              if (res.amount > 0) {
+                const dx = res.x - ant.x;
+                const dy = res.y - ant.y;
+                const d = Math.sqrt(dx * dx + dy * dy);
+                if (d < closestDist) {
+                  closestDist = d;
+                  closestRes = res;
+                }
+              }
+            }
+
+            if (closestRes) {
+              const targetPos = { x: closestRes.x, y: closestRes.y };
+              const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, closestRes.radius + 8);
+              if (nav.moved) {
+                ant.legPhase += dt * 14;
+              }
+              if (nav.arrived) {
+                // Harvest: Max 10 food per trip as requested!
+                const harvestAmt = Math.min(closestRes.amount, WORKER_MAX_CARRY_CAPACITY);
+                closestRes.amount -= harvestAmt;
+                ant.carryingType = 'food';
+                ant.carryingAmount = harvestAmt;
+                ant.pathWaypoints = undefined;
+                ant.pathIndex = 0;
+                sound.playGather();
+
+                if (closestRes.amount <= 0) {
+                  this.resources = this.resources.filter((r) => r.id !== closestRes!.id);
+                }
+              }
+            }
+          }
+          continue;
+        }
+      }
+
+      // Any worker carrying harvest without an assigned active nest returns to the nearest Forager Nest (or Queen)
+      // unless actively executing a manual disengage/move order
+      if (ant.caste === 'worker' && ant.carryingAmount > 0 && !isPlayerManualControl && !ant.hasManualOrder) {
+        const nearestNest = this.getNearestForagerNest(ant.x, ant.y, ant.team);
+        const targetPos = nearestNest
+          ? { x: nearestNest.worldX, y: nearestNest.worldY }
+          : (() => {
+              const queen = this.ants.find((a) => a.caste === 'queen' && (!ant.team || a.team === ant.team));
+              return queen ? { x: queen.x, y: queen.y } : null;
+            })();
+
+        if (targetPos) {
+          const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, 28);
+          if (nav.moved) {
+            ant.legPhase += dt * 14;
+          }
+          if (nav.arrived) {
+            this.colonyResources.food += ant.carryingAmount;
+            this.stats.foodGathered += ant.carryingAmount;
+            sound.playGather();
+            this.spawnParticleBurst(targetPos.x, targetPos.y, '#10b981', 8);
+            ant.carryingAmount = 0;
+            ant.carryingType = null;
+            ant.state = 'idle';
+            ant.targetPos = null;
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+          }
+          continue;
+        }
+      }
+
+      // Military units assigned to combat buildings (soldier, spitter, titan)
+      // They NEVER harvest or carry resources!
+      if (ant.caste !== 'worker') {
+        ant.carryingAmount = 0;
+        ant.carryingType = null;
+
+        // Decrement autonomous patrol timer
+        if (ant.patrolTimer && ant.patrolTimer > 0) {
+          ant.patrolTimer -= dt;
+        }
+
+        // Autonomous Soldier Escort & Base Patrol system
+        // Only active when unit is NOT executing a manual order, combat, or queued order
+        if (
+          ant.caste === 'soldier' &&
+          !ant.hasManualOrder &&
+          !isPlayerManualControl &&
+          !ant.targetEntityId &&
+          (!ant.orderQueue || ant.orderQueue.length === 0)
+        ) {
+          // Check for active surface workers (not cloaked / not underground)
+          const activeSurfaceWorkers = this.ants.filter(
+            (w) => w.caste === 'worker' && w.hp > 0 && (!ant.team || w.team === ant.team) && !w.isCloaked
+          );
+
+          if (activeSurfaceWorkers.length > 0) {
+            // Workers are on the surface: soldier escorts closest worker to protect them!
+            let closestWorker: AntEntity | null = null;
+            let minWorkerDist = Infinity;
+            for (const worker of activeSurfaceWorkers) {
+              const d = Math.hypot(worker.x - ant.x, worker.y - ant.y);
+              if (d < minWorkerDist) {
+                minWorkerDist = d;
+                closestWorker = worker;
+              }
+            }
+
+            if (closestWorker) {
+              // If far from worker (> 110px) or idle with expired patrol timer
+              if (minWorkerDist > 110 || (!ant.targetPos && (ant.patrolTimer || 0) <= 0)) {
+                const angle = Math.random() * Math.PI * 2;
+                const escortDist = 45 + Math.random() * 35; // 45 to 80px perimeter around worker
+                const candX = closestWorker.x + Math.cos(angle) * escortDist;
+                const candY = closestWorker.y + Math.sin(angle) * escortDist;
+                ant.targetPos = getWalkableTarget(candX, candY, ant.radius, this.mapTiles);
+                ant.state = 'moving';
+                ant.patrolTimer = 2.0 + Math.random() * 2.0; // 2-4 seconds patrol cycle
+              }
+            }
+          } else {
+            // No surface workers (workers underground / invisible or none exist):
+            // Soldiers stay in the colony base and patrol inside the base
+            const baseAnchor = (ant.assignedBuildingId && this.buildings.find((b) => b.id === ant.assignedBuildingId && b.hp > 0))
+              ? { x: this.buildings.find((b) => b.id === ant.assignedBuildingId)!.worldX, y: this.buildings.find((b) => b.id === ant.assignedBuildingId)!.worldY }
+              : this.getColonyBaseAnchor(ant.team);
+
+            if (baseAnchor) {
+              const distToBase = Math.hypot(baseAnchor.x - ant.x, baseAnchor.y - ant.y);
+              // If outside base perimeter (> 95px) or idle with expired patrol timer
+              if (distToBase > 95 || (!ant.targetPos && (ant.patrolTimer || 0) <= 0)) {
+                const angle = Math.random() * Math.PI * 2;
+                const patrolRadius = 20 + Math.random() * 55; // 20 to 75px inside base
+                const candX = baseAnchor.x + Math.cos(angle) * patrolRadius;
+                const candY = baseAnchor.y + Math.sin(angle) * patrolRadius;
+                ant.targetPos = getWalkableTarget(candX, candY, ant.radius, this.mapTiles);
+                ant.state = 'moving';
+                ant.patrolTimer = 2.5 + Math.random() * 2.5; // 2.5-5 seconds
+              }
+            }
+          }
+        }
+      }
+
+      // Breaking burrow walls (The Queen Instant Break or Worker Digging)
+      if (ant.targetTileKey) {
+        const [tc, tr] = ant.targetTileKey.split(',').map(Number);
+        const tile = this.getTile(tc, tr);
+
+        if (!tile || !tile.blocked) {
+          ant.targetTileKey = null;
+          ant.state = 'idle';
+          this.advanceAntOrder(ant);
+        } else {
+          const tileCenterX = tile.x + TILE_SIZE / 2;
+          const tileCenterY = tile.y + TILE_SIZE / 2;
+          const dx = tileCenterX - ant.x;
+          const dy = tileCenterY - ant.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+
+          if (dist > ant.range + TILE_SIZE * 0.4) {
+            ant.angle = Math.atan2(dy, dx);
+            this.moveAntAvoidingWalls(ant, speed * dt);
+            ant.legPhase += dt * 16;
+          } else {
+            // In range: Check if Queen has 20 energy for instant 1-hit smash!
+            if (ant.caste === 'queen' && (ant.energy || 0) >= 20) {
+              this.breakWallBlockInstantly(ant, tile);
+              ant.targetTileKey = null;
+              ant.state = 'idle';
+              this.advanceAntOrder(ant);
+            } else {
+              // Regular continuous digging
+              ant.state = 'digging';
+              ant.angle = Math.atan2(dy, dx);
+              const digPower = (calculateAntDamage(ant.caste, this.upgrades) + this.upgrades.diggingSpeedLevel * 8) * dt;
+              tile.hp -= digPower;
+
+              if (Math.random() < 0.25) {
+                sound.playDig();
+                this.spawnParticleBurst(tileCenterX, tileCenterY, '#78350f', 3);
+              }
+
+              if (tile.hp <= 0) {
+                tile.blocked = false;
+                tile.hasMucus = true;
+                tile.type = 'cleared';
+                this.stats.dirtExcavated++;
+                this.stats.score += 20;
+
+                sound.playDig();
+                this.spawnParticleBurst(tileCenterX, tileCenterY, '#c084fc', 12);
+                ant.targetTileKey = null;
+                ant.state = 'idle';
+                this.advanceAntOrder(ant);
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // Attacking enemies (or rival team ants in PvP / CTF)
+      // STRICT DISENGAGE RULE (StarCraft II): when unit has an active 'move' command,
+      // it NEVER gets sucked back into combat until it reaches its destination!
+      const isStrictDisengageMove = ant.commandMode === 'move' && Boolean(ant.targetPos);
+      const isHoldPosition = ant.commandMode === 'hold';
+      const isAttackOrPatrolMove = ant.commandMode === 'attack_move' || ant.commandMode === 'patrol';
+
+      let targetEnemy: EnemyEntity | null = null;
+      let targetRivalAnt: AntEntity | null = null;
+
+      if (!isStrictDisengageMove) {
+        if (ant.targetEntityId) {
+          targetEnemy = this.enemies.find((e) => e.id === ant.targetEntityId) || null;
+          if (!targetEnemy && (this.gameMode === 'pvp' || this.gameMode === 'ctf')) {
+            targetRivalAnt = this.ants.find((a) => a.id === ant.targetEntityId && a.team !== ant.team && a.hp > 0) || null;
+          }
+          if (!targetEnemy && !targetRivalAnt) {
+            ant.targetEntityId = null;
+            // On Attack-Move or Patrol, keep walking toward destination instead of cancelling the march!
+            if (!isAttackOrPatrolMove && !isHoldPosition) {
+              this.advanceAntOrder(ant);
+            }
+          } else if (isHoldPosition) {
+            const ct = targetEnemy || targetRivalAnt;
+            if (ct && Math.hypot(ct.x - ant.x, ct.y - ant.y) > ant.range + 6) {
+              targetEnemy = null;
+              targetRivalAnt = null;
+              ant.targetEntityId = null;
+            }
+          }
+        }
+
+        if (!targetEnemy && !targetRivalAnt && ant.caste !== 'worker') {
+          let closestDist = isHoldPosition
+            ? ant.range + 6
+            : isAttackOrPatrolMove
+              ? Math.max(240, ant.range + 40)
+              : ant.caste === 'spitter'
+                ? 220
+                : 170;
+          for (const enemy of this.enemies) {
+            const dx = enemy.x - ant.x;
+            const dy = enemy.y - ant.y;
+            const d = Math.sqrt(dx * dx + dy * dy);
+            if (d < closestDist) {
+              closestDist = d;
+              targetEnemy = enemy;
+              ant.targetEntityId = enemy.id;
+            }
+          }
+
+          // Also detect rival colony ants if no creature enemy is nearby
+          if (!targetEnemy && (this.gameMode === 'pvp' || this.gameMode === 'ctf')) {
+            for (const rival of this.ants) {
+              if (rival.id === ant.id || rival.team === ant.team || rival.hp <= 0) continue;
+              const dx = rival.x - ant.x;
+              const dy = rival.y - ant.y;
+              const d = Math.sqrt(dx * dx + dy * dy);
+              if (d < closestDist) {
+                closestDist = d;
+                targetRivalAnt = rival;
+                ant.targetEntityId = rival.id;
+              }
+            }
+          }
+        }
+      } else {
+        // Actively disengaging: make sure no stale combat target remains attached
+        ant.targetEntityId = null;
+      }
+
+      const combatTarget = targetEnemy || targetRivalAnt;
+      if (combatTarget) {
+        const dx = combatTarget.x - ant.x;
+        const dy = combatTarget.y - ant.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        ant.angle = Math.atan2(dy, dx);
+
+        if (dist > ant.range) {
+          if (isHoldPosition) {
+            // Hold Position units NEVER break formation to chase enemies out of weapon range
+            ant.vx = 0;
+            ant.vy = 0;
+          } else {
+            const nav = navigateUnitWithAvoidance(
+              ant,
+              { x: combatTarget.x, y: combatTarget.y },
+              speed * dt,
+              dt,
+              this.mapTiles,
+              Math.max(12, ant.range * 0.8)
+            );
+            if (nav.moved) {
+              ant.legPhase += dt * 18;
+            }
+          }
+        } else {
+          const now = performance.now() / 1000;
+          if (now - ant.lastAttackTime >= ant.attackCooldown) {
+            ant.lastAttackTime = now;
+            const dmg = calculateAntDamage(ant.caste, this.upgrades);
+
+            const isFireMode = this.queenType === 'fire' || ant.queenType === 'fire';
+
+            if (ant.caste === 'spitter') {
+              sound.playAcidSpit();
+              const spitterSpeed = 360;
+              const spitterLife = Math.max(0.75, (ant.range + 70) / spitterSpeed);
+              this.projectiles.push({
+                id: `proj_${Date.now()}_${Math.random()}`,
+                x: ant.x,
+                y: ant.y,
+                vx: Math.cos(ant.angle) * spitterSpeed,
+                vy: Math.sin(ant.angle) * spitterSpeed,
+                speed: spitterSpeed,
+                damage: dmg,
+                isFriendly: ant.team === this.playerTeam,
+                type: isFireMode ? 'fire' : 'acid',
+                life: spitterLife,
+                maxLife: spitterLife,
+              });
+              this.spawnParticleBurst(ant.x, ant.y, isFireMode ? '#f97316' : '#a3e635', 6);
+            } else if (ant.caste === 'titan' && isFireMode) {
+              // TITAN CRACHEUR PYROMANE (Fire Queen Ranged Titan — balanced single scaling)
+              sound.playAcidSpit();
+              this.cameraShake = 3;
+              const meteorSpeed = 380;
+              const meteorLife = Math.max(0.9, (ant.range + 80) / meteorSpeed);
+              this.projectiles.push({
+                id: `proj_titan_meteor_${Date.now()}_${Math.random()}`,
+                x: ant.x,
+                y: ant.y,
+                vx: Math.cos(ant.angle) * meteorSpeed,
+                vy: Math.sin(ant.angle) * meteorSpeed,
+                speed: meteorSpeed,
+                damage: calculateFireTitanDamage(this.upgrades),
+                isFriendly: ant.team === this.playerTeam,
+                type: 'fire_meteor',
+                life: meteorLife,
+                maxLife: meteorLife,
+              });
+              this.spawnParticleBurst(ant.x, ant.y, '#ea580c', 12);
+            } else {
+              sound.playBite();
+              const armor = 'armor' in combatTarget ? (combatTarget.armor || 0) : 0;
+              // Standard Melee Titan crushes through 30% of enemy armor
+              const effectiveArmor = ant.caste === 'titan' ? Math.floor(armor * 0.7) : armor;
+              const effectiveDmg = Math.max(1, dmg - effectiveArmor);
+              combatTarget.hp -= effectiveDmg;
+              combatTarget.hitFlashTimer = 0.08;
+              this.spawnParticleBurst(combatTarget.x, combatTarget.y, isFireMode ? '#f97316' : '#eab308', 5);
+
+              if (ant.caste === 'titan') {
+                this.cameraShake = 2;
+                this.enemies.forEach((other) => {
+                  if (other.id !== combatTarget.id) {
+                    const odx = other.x - ant.x;
+                    const ody = other.y - ant.y;
+                    if (odx * odx + ody * ody < 75 * 75) {
+                      other.hp -= Math.round(effectiveDmg * 0.45);
+                      other.hitFlashTimer = 0.08;
+                    }
+                  }
+                });
+              }
+            }
+          }
+        }
+        continue;
+      }
+
+      // Moving to target position with dynamic A* pathfinding and obstacle avoidance
+      if (ant.targetPos) {
+        const nav = navigateUnitWithAvoidance(ant, ant.targetPos, speed * dt, dt, this.mapTiles, 10);
+        if (nav.moved) {
+          ant.legPhase += dt * 14;
+        }
+        if (nav.arrived) {
+          // StarCraft II Patrol loop: swap origin & destination seamlessly on arrival!
+          if (ant.commandMode === 'patrol' && ant.patrolOrigin && ant.patrolTarget) {
+            const prevOrigin = ant.patrolOrigin;
+            ant.patrolOrigin = ant.patrolTarget;
+            ant.patrolTarget = prevOrigin;
+            ant.targetPos = { ...ant.patrolTarget };
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+            ant.state = 'moving';
+            continue;
+          }
+
+          ant.targetPos = null;
+          ant.state = 'idle';
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+
+          // Check if arrival completes a deposit at a Forager Nest or Queen
+          if (ant.caste === 'worker' && ant.carryingAmount > 0) {
+            const nearestNest = this.getNearestForagerNest(ant.x, ant.y, ant.team);
+            const queen = this.ants.find((a) => a.caste === 'queen' && (!ant.team || a.team === ant.team));
+            const isNearNest = nearestNest && Math.hypot(nearestNest.worldX - ant.x, nearestNest.worldY - ant.y) <= nearestNest.radius + 30;
+            const isNearQueen = queen && Math.hypot(queen.x - ant.x, queen.y - ant.y) <= queen.radius + 30;
+            if (isNearNest || isNearQueen) {
+              const deposited = calculateWorkerHarvestYield(ant.carryingAmount, this.upgrades);
+              this.colonyResources.food += deposited;
+              this.stats.foodGathered += deposited;
+              sound.playGather();
+              this.spawnParticleBurst(ant.x, ant.y, '#10b981', 8);
+              ant.carryingAmount = 0;
+              ant.carryingType = null;
+            }
+          }
+
+          // Check if arrival completes a direct worker harvest command
+          if (ant.targetEntityId && ant.caste === 'worker') {
+            const res = this.resources.find((r) => r.id === ant.targetEntityId);
+            if (res && res.amount > 0) {
+              const harvestAmt = Math.min(res.amount, WORKER_MAX_CARRY_CAPACITY);
+              res.amount -= harvestAmt;
+              ant.carryingType = 'food';
+              ant.carryingAmount = harvestAmt;
+              sound.playGather();
+              if (res.amount <= 0) {
+                this.resources = this.resources.filter((r) => r.id !== res.id);
+              }
+              // Automatically route to the nearest Forager Nest to deposit
+              const nearestNest = this.getNearestForagerNest(ant.x, ant.y, ant.team);
+              if (nearestNest) {
+                ant.targetPos = { x: nearestNest.worldX, y: nearestNest.worldY };
+                ant.state = 'moving';
+              }
+            }
+          }
+
+          ant.targetEntityId = null;
+          this.advanceAntOrder(ant);
+        }
+      }
+    }
+
+    // Horde crowd separation pass: prevent units from stacking on top of each other
+    // Cloaked (burrowed / enfoui) workers AND the Queen have ZERO collision!
+    const antCount = this.ants.length;
+    for (let i = 0; i < antCount; i++) {
+      const a1 = this.ants[i];
+      if (a1.hp <= 0 || a1.isCloaked || a1.caste === 'queen') continue;
+
+      for (let j = i + 1; j < antCount; j++) {
+        const a2 = this.ants[j];
+        if (a2.hp <= 0 || a2.isCloaked || a2.caste === 'queen') continue;
+
+        const dx = a2.x - a1.x;
+        const dy = a2.y - a1.y;
+        const distSq = dx * dx + dy * dy;
+        const minDistance = a1.radius + a2.radius + 1;
+
+        if (distSq < minDistance * minDistance && distSq > 0.001) {
+          const dist = Math.sqrt(distSq);
+          const overlap = (minDistance - dist) * 0.5;
+          const nx = dx / dist;
+          const ny = dy / dist;
+
+          if (a1.commandMode !== 'hold') {
+            const p1x = a1.x - nx * overlap * 0.35;
+            const p1y = a1.y - ny * overlap * 0.35;
+            if (isCircleWalkable(p1x, p1y, a1.radius, this.mapTiles, 1)) {
+              a1.x = p1x;
+              a1.y = p1y;
+            }
+          }
+
+          if (a2.commandMode !== 'hold') {
+            const p2x = a2.x + nx * overlap * 0.35;
+            const p2y = a2.y + ny * overlap * 0.35;
+            if (isCircleWalkable(p2x, p2y, a2.radius, this.mapTiles, 1)) {
+              a2.x = p2x;
+              a2.y = p2y;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private moveAntAvoidingWalls(ant: AntEntity, step: number) {
+    const contour = calculateContourStep(ant.x, ant.y, ant.angle, step, ant.radius, this.mapTiles);
+    if (contour.moved) {
+      ant.x = contour.x;
+      ant.y = contour.y;
+      ant.angle = contour.angle;
+    }
+  }
+
+  private updateEnemies(dt: number) {
+    const queen = this.ants.find((a) => a.caste === 'queen');
+
+    for (let i = this.enemies.length - 1; i >= 0; i--) {
+      const enemy = this.enemies[i];
+
+      if (enemy.hitFlashTimer > 0) enemy.hitFlashTimer -= dt;
+
+      // Dynamic FogTarget update for culling
+      if (this.fogManager) {
+        if (!enemy.fogTarget) {
+          enemy.fogTarget = new DynamicFogTarget(enemy.x, enemy.y);
+        }
+        enemy.fogTarget.setPosition(enemy.x, enemy.y);
+        enemy.fogTarget.updateFogVisibility(this.fogManager);
+      }
+
+      if (enemy.hp <= 0) {
+        const isBoss = enemy.type === 'mantis_boss' || enemy.type === 'termite_queen' || enemy.type === 'beetle_boss';
+        sound.playDeath(isBoss);
+        this.cameraShake = isBoss ? 8 : 3;
+        this.hitstopTimer = isBoss ? 0.06 : 0.02;
+
+        this.spawnParticleBurst(enemy.x, enemy.y, '#84cc16', isBoss ? 30 : 12);
+        this.colonyResources.food += enemy.bountyFood;
+        this.stats.foodGathered += enemy.bountyFood;
+        this.stats.enemiesDefeated++;
+        this.stats.score += isBoss ? 800 : 150;
+
+        this.enemies.splice(i, 1);
+        continue;
+      }
+
+      // Check Slow Mucus Aura from Defense Nests
+      let isSlowed = false;
+      for (const b of this.buildings) {
+        if (b.type === 'defense_nest' && b.hasSlowUpgrade) {
+          const dx = b.worldX - enemy.x;
+          const dy = b.worldY - enemy.y;
+          if (dx * dx + dy * dy <= b.slowRadius * b.slowRadius) {
+            isSlowed = true;
+            break;
+          }
+        }
+      }
+
+      const effectiveSpeed = calculateEnemyEffectiveSpeed(enemy.speed, isSlowed);
+      const visionR = enemy.visionRange || 240;
+
+      // Target selection: Defend against attacking ant, or scan field of vision (Champ de Vision) for ants & buildings
+      let targetEntity: { x: number; y: number; hp: number } | null = null;
+      let targetBuilding: BuildingEntity | null = null;
+      let targetAnt: AntEntity | null = null;
+      let targetRadius = 14;
+
+      // 1. Defend against attacking ant (ignore cloaked workers!)
+      if (enemy.targetAntId) {
+        const ant = this.ants.find((a) => a.id === enemy.targetAntId && !a.isCloaked && a.hp > 0);
+        if (ant) {
+          targetEntity = ant;
+          targetAnt = ant;
+          targetRadius = ant.radius;
+          enemy.spottedTargetType = 'ant';
+        } else {
+          enemy.targetAntId = null;
+        }
+      }
+
+      // 2. Scan field of vision (Champ de Vision) with Line of Sight for closest ant or building
+      if (!targetEntity) {
+        let closestDist = visionR;
+
+        // Check uncloaked friendly ants in vision
+        for (const ant of this.ants) {
+          if (ant.isCloaked || ant.hp <= 0) continue;
+          const d = Math.hypot(ant.x - enemy.x, ant.y - enemy.y);
+          if (d < closestDist && hasLineOfSight(enemy.x, enemy.y, ant.x, ant.y, this.mapTiles)) {
+            closestDist = d;
+            targetEntity = ant;
+            targetAnt = ant;
+            targetBuilding = null;
+            targetRadius = ant.radius;
+            enemy.targetAntId = ant.id;
+            enemy.targetBuildingId = null;
+            enemy.spottedTargetType = 'ant';
+          }
+        }
+
+        // Check buildings in field of vision ("les unités ennemi doive pouvoir casser les bâtiments si il son dans leurs chants de Vision")
+        for (const b of this.buildings) {
+          if (b.hp <= 0) continue;
+          const d = Math.hypot(b.worldX - enemy.x, b.worldY - enemy.y);
+          if (d < closestDist && hasLineOfSight(enemy.x, enemy.y, b.worldX, b.worldY, this.mapTiles)) {
+            closestDist = d;
+            targetEntity = { x: b.worldX, y: b.worldY, hp: b.hp };
+            targetBuilding = b;
+            targetAnt = null;
+            targetRadius = b.radius || 20;
+            enemy.targetAntId = null;
+            enemy.targetBuildingId = b.id;
+            enemy.spottedTargetType = 'building';
+          }
+        }
+      }
+
+      // 3. Otherwise seek Queen or central objective
+      if (!targetEntity) {
+        if (queen && queen.hp > 0) {
+          targetEntity = queen;
+          targetAnt = queen;
+          targetRadius = queen.radius;
+        } else {
+          targetEntity = { x: this.worldWidth / 2, y: this.worldHeight / 2, hp: 100 };
+          targetRadius = 15;
+        }
+        enemy.spottedTargetType = null;
+      }
+
+      const dx = targetEntity.x - enemy.x;
+      const dy = targetEntity.y - enemy.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const effectiveAttackRange = enemy.range + targetRadius * 0.75;
+
+      if (dist > effectiveAttackRange) {
+        // AI Contouring around walls using A* pathfinding and tangential steering!
+        if (!enemy.pathTimer) enemy.pathTimer = 0;
+        enemy.pathTimer -= dt;
+
+        if (enemy.pathTimer <= 0 || !enemy.pathWaypoints || enemy.pathWaypoints.length === 0) {
+          enemy.pathWaypoints = findAStarPath(enemy.x, enemy.y, targetEntity.x, targetEntity.y, this.mapTiles);
+          enemy.pathTimer = 0.35 + Math.random() * 0.15;
+        }
+
+        // Steer towards next waypoint
+        let moveTarget: { x: number; y: number } = targetEntity;
+        if (enemy.pathWaypoints && enemy.pathWaypoints.length > 0) {
+          const wp = enemy.pathWaypoints[0];
+          const wDistSq = (wp.x - enemy.x) * (wp.x - enemy.x) + (wp.y - enemy.y) * (wp.y - enemy.y);
+          if (wDistSq < 400) { // within 20px
+            enemy.pathWaypoints.shift();
+          }
+          if (enemy.pathWaypoints.length > 0) {
+            moveTarget = enemy.pathWaypoints[0];
+          }
+        }
+
+        const moveDx = moveTarget.x - enemy.x;
+        const moveDy = moveTarget.y - enemy.y;
+        const desiredAngle = Math.atan2(moveDy, moveDx);
+
+        const stepResult = calculateContourStep(
+          enemy.x,
+          enemy.y,
+          desiredAngle,
+          effectiveSpeed * dt,
+          enemy.radius,
+          this.mapTiles
+        );
+
+        enemy.x = stepResult.x;
+        enemy.y = stepResult.y;
+        enemy.angle = stepResult.angle;
+      } else {
+        // Attack Target (Ant or Building)
+        if (enemy.type === 'spitter_bug') {
+          if (!enemy.shootCooldownTimer) enemy.shootCooldownTimer = 0;
+          enemy.shootCooldownTimer -= dt;
+          if (enemy.shootCooldownTimer <= 0) {
+            enemy.shootCooldownTimer = enemy.attackCooldown;
+            sound.playAcidSpit();
+            const angle = Math.atan2(targetEntity.y - enemy.y, targetEntity.x - enemy.x);
+            this.projectiles.push({
+              id: `proj_enemy_${Date.now()}_${Math.random()}`,
+              x: enemy.x,
+              y: enemy.y,
+              vx: Math.cos(angle) * 260,
+              vy: Math.sin(angle) * 260,
+              speed: 260,
+              damage: enemy.damage,
+              isFriendly: false,
+              type: 'acid',
+              life: 0.8,
+              maxLife: 0.8,
+            });
+            this.spawnParticleBurst(enemy.x, enemy.y, '#a3e635', 6);
+          }
+        } else {
+          const now = performance.now() / 1000;
+          if (!enemy.isTelegraphing && now - enemy.lastAttackTime >= enemy.attackCooldown) {
+            enemy.isTelegraphing = true;
+            enemy.telegraphTimer = 0.35;
+          }
+
+          if (enemy.isTelegraphing) {
+            enemy.telegraphTimer -= dt;
+            if (enemy.telegraphTimer <= 0) {
+              enemy.isTelegraphing = false;
+              enemy.lastAttackTime = now;
+
+              sound.playBite();
+              if (targetBuilding) {
+                // Break / damage the building!
+                targetBuilding.hp -= enemy.damage;
+                this.spawnParticleBurst(targetBuilding.worldX, targetBuilding.worldY, '#ef4444', 8);
+                if (targetBuilding.hp <= 0) {
+                  this.destroyBuilding(targetBuilding);
+                  enemy.targetBuildingId = null;
+                  enemy.spottedTargetType = null;
+                }
+              } else if (targetAnt) {
+                const caste = targetAnt.caste || 'worker';
+                const reducedDmg = calculateIncomingDamage(enemy.damage, caste, this.upgrades);
+                targetAnt.hp -= reducedDmg;
+                this.spawnParticleBurst(targetAnt.x, targetAnt.y, '#ef4444', 6);
+
+                if (targetAnt === queen) {
+                  this.cameraShake = 6;
+                  sound.playAlert();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private updateProjectiles(dt: number) {
+    const queen = this.ants.find((a) => a.caste === 'queen');
+
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const p = this.projectiles[i];
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.life -= dt;
+
+      let hit = false;
+      if (p.isFriendly) {
+        for (const enemy of this.enemies) {
+          const dx = enemy.x - p.x;
+          const dy = enemy.y - p.y;
+          if (dx * dx + dy * dy <= (enemy.radius + 6) * (enemy.radius + 6)) {
+            hit = true;
+            const mitigatedDmg = calculateProjectileDamageAfterArmor(p.damage, enemy.armor || 0);
+            enemy.hp -= mitigatedDmg;
+            enemy.hitFlashTimer = 0.08;
+
+            if (p.type === 'fire_meteor') {
+              // Titan Cracheur Pyromane explosive area blast (balanced 80px @ 35%)
+              this.cameraShake = 4;
+              sound.playDig();
+              this.spawnParticleBurst(enemy.x, enemy.y, '#ea580c', 16);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#fbbf24', 10);
+              this.enemies.forEach((other) => {
+                if (other.id !== enemy.id) {
+                  const odx = other.x - enemy.x;
+                  const ody = other.y - enemy.y;
+                  if (odx * odx + ody * ody < 80 * 80) {
+                    const splashDmg = calculateProjectileDamageAfterArmor(Math.round(p.damage * 0.35), other.armor || 0);
+                    other.hp -= splashDmg;
+                    other.hitFlashTimer = 0.08;
+                  }
+                }
+              });
+            } else if (p.type === 'fire') {
+              this.spawnParticleBurst(enemy.x, enemy.y, '#f97316', 8);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#fbbf24', 5);
+            } else {
+              this.spawnParticleBurst(enemy.x, enemy.y, p.type === 'spine' ? '#38bdf8' : '#84cc16', 6);
+            }
+            break;
+          }
+        }
+      } else {
+        // Enemy projectile: hits friendly ants or buildings! (Burrowed ants have zero collision)
+        for (const ant of this.ants) {
+          if (ant.hp <= 0 || ant.isCloaked) continue;
+          const dx = ant.x - p.x;
+          const dy = ant.y - p.y;
+          if (dx * dx + dy * dy <= (ant.radius + 6) * (ant.radius + 6)) {
+            hit = true;
+            const reducedDmg = calculateIncomingDamage(p.damage, ant.caste, this.upgrades);
+            ant.hp -= reducedDmg;
+            ant.hitFlashTimer = 0.08;
+            this.spawnParticleBurst(ant.x, ant.y, '#ef4444', 6);
+            if (ant === queen) {
+              this.cameraShake = 5;
+              sound.playAlert();
+            }
+            break;
+          }
+        }
+
+        if (!hit) {
+          for (const b of this.buildings) {
+            if (b.hp <= 0) continue;
+            const dx = b.worldX - p.x;
+            const dy = b.worldY - p.y;
+            if (dx * dx + dy * dy <= (b.radius + 6) * (b.radius + 6)) {
+              hit = true;
+              b.hp -= p.damage;
+              this.spawnParticleBurst(b.worldX, b.worldY, '#ef4444', 6);
+              if (b.hp <= 0) {
+                this.destroyBuilding(b);
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      if (hit || p.life <= 0) {
+        this.projectiles.splice(i, 1);
+      }
+    }
+  }
+
+  // Canvas Rendering
+  private getRenderState(): RenderContextState {
+    return {
+      time: typeof performance !== 'undefined' ? performance.now() * 0.001 : Date.now() * 0.001,
+      cameraX: this.cameraX,
+      cameraY: this.cameraY,
+      cameraZoom: this.cameraZoom,
+      viewWidth: this.viewWidth,
+      viewHeight: this.viewHeight,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      queenType: this.queenType,
+      selectedBuildingId: this.selectedBuilding?.id ?? null,
+    };
+  }
+
+  private render() {
+    const ctx = this.ctx;
+    const cw = this.viewWidth;
+    const ch = this.viewHeight;
+    const renderState = this.getRenderState();
+
+    ctx.save();
+    ctx.fillStyle = '#070504';
+    ctx.fillRect(0, 0, cw, ch);
+
+    let shakeX = 0;
+    let shakeY = 0;
+    if (this.cameraShake > 0) {
+      shakeX = (Math.random() - 0.5) * this.cameraShake * 4;
+      shakeY = (Math.random() - 0.5) * this.cameraShake * 4;
+    }
+
+    ctx.translate(shakeX, shakeY);
+    ctx.scale(this.cameraZoom, this.cameraZoom);
+    ctx.translate(-this.cameraX, -this.cameraY);
+
+    // 1. Render High-Craft Map Tiles (Pre-baked textures, 3D walls, AO cast shadows)
+    this.renderTiles(ctx, renderState);
+
+    // 2. Render Dynamic Central Resources
+    this.renderResources(ctx, renderState);
+
+    // 2.5 Render Sacred CTF Flag
+    if (this.gameMode === 'ctf') {
+      this.renderCTFFlag(ctx);
+    }
+
+    // 3. Render Sculpted Colony Buildings
+    this.renderBuildings(ctx, renderState);
+
+    // 3.5 Render Pending Queen Construction Blueprints
+    if (this.pendingBuilds.length > 0) {
+      this.renderPendingBuilds(ctx);
+    }
+
+    // 4. Render Beacons
+    this.renderBeacons(ctx);
+
+    // 5. Render Articulated Ants
+    this.renderAnts(ctx, renderState);
+
+    // 5.5 Render Shift-queued Waypoint Paths
+    this.renderWaypoints(ctx);
+
+    // 6. Render Distinct Predator Enemies
+    this.renderEnemies(ctx, renderState);
+
+    // 7. Render Projectiles & Particles
+    this.renderProjectiles(ctx);
+    this.renderParticles(ctx);
+
+    // 7.25. Additive Bioluminescent & Volcanic Lighting Pass
+    this.gfx.renderDynamicLighting(ctx, this.ants, this.buildings, renderState);
+
+    // 7.5. Dynamic Subterranean Fog of War
+    if (this.isFogOfWarEnabled) {
+      this.renderFogOfWar(ctx);
+    }
+
+    // 8. Building Placement Ghost
+    if (this.buildMode) {
+      this.renderBuildGhost(ctx);
+    }
+
+    // 9. Box Selection Marquee
+    if (this.isMouseDownLeft && this.boxSelectStart) {
+      const currentWorld = this.screenToWorld(this.mouseX, this.mouseY);
+      const minX = Math.min(this.boxSelectStart.x, currentWorld.x);
+      const minY = Math.min(this.boxSelectStart.y, currentWorld.y);
+      const width = Math.abs(currentWorld.x - this.boxSelectStart.x);
+      const height = Math.abs(currentWorld.y - this.boxSelectStart.y);
+
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.5 / this.cameraZoom;
+      ctx.strokeRect(minX, minY, width, height);
+
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+      ctx.fillRect(minX, minY, width, height);
+    }
+
+    ctx.restore();
+
+    // 10. Screen-Space Atmospheric Cavern Spores & Cinematic Edge Vignette
+    this.gfx.renderAtmosphereOverlay(ctx, renderState);
+  }
+
+  private renderCTFFlag(ctx: CanvasRenderingContext2D) {
+    const { flagPos, flagCarrierId, flagCarrierTeam } = this.ctfState;
+
+    ctx.save();
+    ctx.translate(flagPos.x, flagPos.y);
+
+    if (!flagCarrierId) {
+      // Flag on ground in center zone: pulsating aura and golden relic banner
+      const pulse = 1 + Math.sin(Date.now() / 200) * 0.15;
+
+      // Outer golden beacon ring
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(0, 0, 28 * pulse, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.2)';
+      ctx.fill();
+
+      // Flag pole
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(0, 8);
+      ctx.lineTo(0, -32);
+      ctx.stroke();
+
+      // Golden Silk Banner
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.moveTo(0, -32);
+      ctx.lineTo(24, -24);
+      ctx.lineTo(0, -16);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = '#fef08a';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Relic crown emblem
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('👑 RELIQUE SACRÉE', 0, -40);
+    } else {
+      // Flag being carried: glowing vertical shaft
+      ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, -10);
+      ctx.lineTo(0, -42);
+      ctx.stroke();
+
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.moveTo(0, -42);
+      ctx.lineTo(18, -36);
+      ctx.lineTo(0, -30);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#fde047';
+      ctx.font = 'bold 9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`🚩 PORTEUR (${flagCarrierTeam?.toUpperCase()})`, 0, -48);
+    }
+
+    ctx.restore();
+
+    // Delivery beacon: combat unit must bring flag to their team's Queen
+    if (flagCarrierId && flagCarrierTeam) {
+      const teamQueen = this.ants.find((a) => a.caste === 'queen' && a.team === flagCarrierTeam && a.hp > 0);
+      if (teamQueen) {
+        ctx.save();
+        const pulse = 1 + Math.sin(Date.now() / 150) * 0.12;
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.arc(teamQueen.x, teamQueen.y, 75 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = 'rgba(245, 158, 11, 0.14)';
+        ctx.fill();
+
+        ctx.fillStyle = '#fef08a';
+        ctx.font = 'bold 11px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText('👑 APPORTEZ LE DRAPEAU À LA REINE !', teamQueen.x, teamQueen.y - 82);
+        ctx.restore();
+      }
+    }
+  }
+
+  private renderTiles(ctx: CanvasRenderingContext2D, state: RenderContextState) {
+    this.gfx.renderTiles(ctx, this.mapTiles, (c, r) => this.getTile(c, r), state);
+  }
+
+  private renderResources(ctx: CanvasRenderingContext2D, state: RenderContextState) {
+    this.gfx.renderResources(ctx, this.resources, state);
+  }
+
+  private renderBuildings(ctx: CanvasRenderingContext2D, state: RenderContextState) {
+    this.gfx.renderBuildings(ctx, this.buildings, state);
+  }
+
+  private renderBuildGhost(ctx: CanvasRenderingContext2D) {
+    if (!this.buildMode) return;
+    const config = BUILDING_CONFIGS[this.buildMode];
+    if (!config) return;
+
+    const worldPos = this.screenToWorld(this.mouseX, this.mouseY);
+    const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
+    if (!tile) return;
+
+    const col = tile.col;
+    const row = tile.row;
+
+    const check = canPlaceBuildingOnGrid(
+      this.buildMode,
+      col,
+      row,
+      this.colonyResources,
+      (c, r) => this.getTile(c, r),
+      this.buildings
+    );
+
+    const isValid = check.canPlace;
+    const { tileWidth, tileHeight } = config;
+
+    ctx.save();
+
+    for (let r = 0; r < tileHeight; r++) {
+      for (let c = 0; c < tileWidth; c++) {
+        const tx = (col + c) * TILE_SIZE;
+        const ty = (row + r) * TILE_SIZE;
+
+        ctx.fillStyle = isValid ? 'rgba(34, 197, 94, 0.35)' : 'rgba(239, 68, 68, 0.35)';
+        ctx.fillRect(tx, ty, TILE_SIZE, TILE_SIZE);
+        ctx.strokeStyle = isValid ? '#22c55e' : '#ef4444';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(tx, ty, TILE_SIZE, TILE_SIZE);
+      }
+    }
+
+    // Footprint center
+    const centerX = (col + tileWidth / 2) * TILE_SIZE;
+    const centerY = (row + tileHeight / 2) * TILE_SIZE;
+
+    ctx.strokeStyle = isValid ? '#22c55e' : '#ef4444';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, config.radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // If Mucus Spreader: visualize 3-block radius circle
+    if (this.buildMode === 'mucus_spreader') {
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.6)';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, 3.2 * TILE_SIZE, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(192, 132, 252, 0.1)';
+      ctx.fill();
+    }
+
+    ctx.restore();
+  }
+
+  /**
+   * Renders queued Queen construction blueprints & dashed construction paths
+   */
+  private renderPendingBuilds(ctx: CanvasRenderingContext2D) {
+    const queen = this.getPlayerQueen();
+    const pulse = 0.5 + 0.5 * Math.sin(Date.now() / 180);
+
+    ctx.save();
+    let prevX = queen ? queen.x : null;
+    let prevY = queen ? queen.y : null;
+
+    for (let i = 0; i < this.pendingBuilds.length; i++) {
+      const pb = this.pendingBuilds[i];
+      const cfg = BUILDING_CONFIGS[pb.type];
+      const bx = pb.col * TILE_SIZE;
+      const by = pb.row * TILE_SIZE;
+      const bw = pb.tileWidth * TILE_SIZE;
+      const bh = pb.tileHeight * TILE_SIZE;
+
+      // Dashed path from Queen (or previous blueprint) to site
+      if (prevX !== null && prevY !== null) {
+        ctx.strokeStyle = `rgba(251, 191, 36, ${0.55 + pulse * 0.35})`;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(pb.worldX, pb.worldY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      prevX = pb.worldX;
+      prevY = pb.worldY;
+
+      // Holographic footprint tiles
+      ctx.fillStyle = `rgba(245, 158, 11, ${0.18 + pulse * 0.12})`;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(bx + 1, by + 1, bw - 2, bh - 2);
+      ctx.setLineDash([]);
+
+      // Blueprint center marker + label
+      ctx.beginPath();
+      ctx.arc(pb.worldX, pb.worldY, (cfg?.radius || 22) * (0.88 + pulse * 0.08), 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(253, 224, 71, 0.75)';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = '#fef08a';
+      ctx.font = 'bold 10px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(cfg?.name || pb.type, pb.worldX, pb.worldY - 6);
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '9px monospace';
+      ctx.fillText(`Reine en route #${i + 1}`, pb.worldX, pb.worldY + 7);
+    }
+
+    ctx.restore();
+  }
+
+  private renderBeacons(ctx: CanvasRenderingContext2D) {
+    for (const b of this.beacons) {
+      ctx.save();
+      const color = b.type === 'attack' ? '#ef4444' : b.type === 'gather' ? '#10b981' : '#38bdf8';
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.globalAlpha = Math.max(0, b.life);
+
+      const r = (1 - b.life) * 34 + 4;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Inner StarCraft directional pulse ring
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, Math.max(2, r * 0.45), 0, Math.PI * 2);
+      ctx.stroke();
+
+      if (b.type === 'attack') {
+        const s = 6;
+        ctx.beginPath();
+        ctx.moveTo(b.x - s, b.y);
+        ctx.lineTo(b.x + s, b.y);
+        ctx.moveTo(b.x, b.y - s);
+        ctx.lineTo(b.x, b.y + s);
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Renders visual waypoint trails, Hold shields, Patrol loops, and markers for selected ants
+   */
+  private renderWaypoints(ctx: CanvasRenderingContext2D) {
+    const selectedAnts = this.ants.filter((a) => a.selected && a.hp > 0);
+    if (selectedAnts.length === 0) return;
+
+    for (const ant of selectedAnts) {
+      // Hold Position amber tactical ring around unit
+      if (ant.commandMode === 'hold') {
+        ctx.save();
+        ctx.strokeStyle = '#f59e0b';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([3, 2]);
+        ctx.beginPath();
+        ctx.arc(ant.x, ant.y, ant.radius + 7, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      const queue = ant.orderQueue || [];
+      const hasCurrent = Boolean(ant.targetPos || ant.targetTileKey || ant.targetEntityId);
+      if (!hasCurrent && queue.length === 0) continue;
+
+      ctx.save();
+
+      // Collect ordered sequence of waypoints for this ant
+      const waypoints: Array<{ x: number; y: number; type: string; label: string }> = [];
+
+      // Current active target
+      if (ant.targetTileKey) {
+        const [tc, tr] = ant.targetTileKey.split(',').map(Number);
+        const tile = this.getTile(tc, tr);
+        if (tile) {
+          waypoints.push({ x: tile.x + TILE_SIZE / 2, y: tile.y + TILE_SIZE / 2, type: 'dig', label: '1' });
+        }
+      } else if (ant.targetEntityId) {
+        const enemy = this.enemies.find((e) => e.id === ant.targetEntityId);
+        const res = this.resources.find((r) => r.id === ant.targetEntityId);
+        if (enemy) {
+          waypoints.push({ x: enemy.x, y: enemy.y, type: 'attack', label: '1' });
+        } else if (res) {
+          waypoints.push({ x: res.x, y: res.y, type: 'gather', label: '1' });
+        }
+      } else if (ant.targetPos) {
+        const wpType =
+          ant.commandMode === 'attack_move'
+            ? 'attack'
+            : ant.commandMode === 'patrol'
+              ? 'gather'
+              : ant.commandMode === 'build'
+                ? 'dig'
+                : 'move';
+        waypoints.push({ x: ant.targetPos.x, y: ant.targetPos.y, type: wpType, label: '1' });
+      }
+
+      // Queued orders
+      queue.forEach((order) => {
+        const stepNum = (waypoints.length + 1).toString();
+        if (order.targetTileKey) {
+          const [tc, tr] = order.targetTileKey.split(',').map(Number);
+          const tile = this.getTile(tc, tr);
+          if (tile) {
+            waypoints.push({ x: tile.x + TILE_SIZE / 2, y: tile.y + TILE_SIZE / 2, type: order.type, label: stepNum });
+          }
+        } else if (order.targetEntityId) {
+          const enemy = this.enemies.find((e) => e.id === order.targetEntityId);
+          const res = this.resources.find((r) => r.id === order.targetEntityId);
+          if (enemy) {
+            waypoints.push({ x: enemy.x, y: enemy.y, type: order.type, label: stepNum });
+          } else if (res) {
+            waypoints.push({ x: res.x, y: res.y, type: order.type, label: stepNum });
+          } else if (order.targetPos) {
+            waypoints.push({ x: order.targetPos.x, y: order.targetPos.y, type: order.type, label: stepNum });
+          }
+        } else if (order.targetPos) {
+          waypoints.push({ x: order.targetPos.x, y: order.targetPos.y, type: order.type, label: stepNum });
+        }
+      });
+
+      if (waypoints.length === 0) {
+        ctx.restore();
+        continue;
+      }
+
+      // Draw dashed paths between consecutive waypoints starting from ant position
+      let prevX = ant.x;
+      let prevY = ant.y;
+
+      for (let i = 0; i < waypoints.length; i++) {
+        const wp = waypoints[i];
+        const isQueued = i > 0;
+
+        let strokeColor = '#10b981'; // Green move
+        if (wp.type === 'attack') strokeColor = '#ef4444'; // Red attack
+        else if (wp.type === 'dig') strokeColor = '#f59e0b'; // Amber dig
+        else if (wp.type === 'gather') strokeColor = '#06b6d4'; // Cyan gather
+
+        // Dashed line
+        ctx.beginPath();
+        ctx.setLineDash(isQueued ? [6, 4] : [4, 4]);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = isQueued ? 2 / this.cameraZoom : 2.5 / this.cameraZoom;
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(wp.x, wp.y);
+        ctx.stroke();
+
+        // Marker at waypoint
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.arc(wp.x, wp.y, 6 / this.cameraZoom, 0, Math.PI * 2);
+        ctx.fillStyle = strokeColor;
+        ctx.fill();
+        ctx.lineWidth = 1.5 / this.cameraZoom;
+        ctx.strokeStyle = '#000000';
+        ctx.stroke();
+
+        // Step number badge if multiple waypoints
+        if (waypoints.length > 1) {
+          ctx.font = `bold ${Math.round(10 / this.cameraZoom)}px monospace`;
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(wp.label, wp.x, wp.y - 12 / this.cameraZoom);
+        }
+
+        prevX = wp.x;
+        prevY = wp.y;
+      }
+
+      ctx.restore();
+    }
+  }
+
+  private renderAnts(ctx: CanvasRenderingContext2D, state: RenderContextState) {
+    this.gfx.renderAnts(ctx, this.ants, state);
+  }
+
+  /**
+   * Computes a 360-degree circular field of vision polygon around an entity,
+   * where rays stop at the first solid block/wall encountered.
+   */
+  public getVisionPolygon(
+    originX: number,
+    originY: number,
+    maxRadius: number,
+    rayCount: number = 64
+  ): Array<{ x: number; y: number }> {
+    const points: Array<{ x: number; y: number }> = [];
+    const stepSize = 8; // 8px fine step along ray
+
+    for (let i = 0; i < rayCount; i++) {
+      const angle = (i * 2 * Math.PI) / rayCount;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+
+      let hitX = originX + cosA * maxRadius;
+      let hitY = originY + sinA * maxRadius;
+
+      // Cast ray outwards from originX, originY up to maxRadius
+      for (let dist = stepSize; dist <= maxRadius; dist += stepSize) {
+        const checkX = originX + cosA * dist;
+        const checkY = originY + sinA * dist;
+
+        const tile = this.getTileAtWorld(checkX, checkY);
+        if (!tile || tile.blocked) {
+          hitX = checkX;
+          hitY = checkY;
+          break;
+        }
+      }
+
+      points.push({ x: hitX, y: hitY });
+    }
+
+    return points;
+  }
+
+  /**
+   * Retrieves all active vision sources belonging to the player's colony.
+   * Queen, friendly ants, and friendly buildings project fields of vision.
+   */
+  public getPlayerVisionSources(): Array<{ x: number; y: number; radius: number }> {
+    const sources: Array<{ x: number; y: number; radius: number }> = [];
+
+    // 1. Friendly ants & Queen
+    for (const ant of this.ants) {
+      if (ant.hp <= 0) continue;
+      if (ant.team && ant.team !== this.playerTeam) continue;
+
+      let radius = 220;
+      if (ant.caste === 'queen') radius = 300;
+      else if (ant.caste === 'worker') radius = 200;
+      else if (ant.caste === 'soldier') radius = 260;
+      else if (ant.caste === 'spitter') radius = 280;
+      else if (ant.caste === 'titan') radius = 320;
+      else if (ant.caste === 'temp_guard') radius = 240;
+
+      sources.push({ x: ant.x, y: ant.y, radius });
+    }
+
+    // 2. Friendly buildings
+    for (const b of this.buildings) {
+      if (b.hp <= 0) continue;
+      if (b.team && b.team !== this.playerTeam) continue;
+
+      let radius = 200;
+      if (b.type === 'turret') radius = 300;
+      else if (b.type === 'defense_nest') radius = 250;
+
+      sources.push({ x: b.worldX, y: b.worldY, radius });
+    }
+
+    return sources;
+  }
+
+  /**
+   * Checks if there is an unobstructed line of sight between two points,
+   * testing whether intermediate cavern wall/obstacle blocks sight.
+   */
+  public hasVisionLineOfSight(x1: number, y1: number, x2: number, y2: number): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 12) return true;
+
+    const stepSize = 12;
+    const steps = Math.floor(dist / stepSize);
+    const cosA = dx / dist;
+    const sinA = dy / dist;
+
+    // Check intermediate points (exclude the endpoints to prevent edge false positives)
+    for (let i = 1; i < steps; i++) {
+      const checkX = x1 + cosA * (i * stepSize);
+      const checkY = y1 + sinA * (i * stepSize);
+      const tile = this.getTileAtWorld(checkX, checkY);
+      if (!tile || tile.blocked) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
+   * Tests whether a specific world coordinate is currently revealed within the player's active field of vision.
+   */
+  public isPositionRevealedToPlayer(worldX: number, worldY: number): boolean {
+    if (!this.fogManager || !this.fogManager.isEnabled) return true;
+    return this.fogManager.isPositionInActiveVision(worldX, worldY);
+  }
+
+  /**
+   * Renders the classic RTS 3-state Fog of War (brouillard de guerre):
+   * 1. Terra Incognita (Unexplored): 100% black pitch darkness (#000000)
+   * 2. In Shadow (Explored): 58% dark static shadow veil (terrain and static elements visible)
+   * 3. Active Vision: 0% opacity (full vibrant lighting and all dynamic units visible)
+   */
+  public renderFogOfWar(ctx: CanvasRenderingContext2D) {
+    if (!this.fogManager || !this.fogManager.isEnabled) return;
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    this.fogManager.renderViewportFog(
+      ctx,
+      this.canvas.width,
+      this.canvas.height,
+      this.viewWidth,
+      this.viewHeight,
+      this.cameraX,
+      this.cameraY,
+      this.cameraZoom,
+      dpr,
+      this.cameraShake,
+      (ox, oy, r, rays) => this.getVisionPolygon(ox, oy, r, rays)
+    );
+  }
+
+  private renderEnemies(ctx: CanvasRenderingContext2D, state: RenderContextState) {
+    for (const enemy of this.enemies) {
+      // Dynamic Entity Culling via FogTarget component (Renderer.enabled = false if not in active vision)
+      if (this.fogManager && this.fogManager.isEnabled) {
+        if (!enemy.fogTarget) {
+          enemy.fogTarget = new DynamicFogTarget(enemy.x, enemy.y);
+        }
+        enemy.fogTarget.setPosition(enemy.x, enemy.y);
+        if (!enemy.fogTarget.updateFogVisibility(this.fogManager)) {
+          continue; // CULLED: Invisible in unexplored (Terra Incognita) or static shadow fog
+        }
+      }
+      // 1. Render Field of Vision (Champ de Vision: 360° circle stopping at blocks)
+      const visionR = enemy.visionRange || 240;
+      const hasSpottedBuilding = Boolean(enemy.targetBuildingId);
+
+      const visionPoly = this.getVisionPolygon(enemy.x, enemy.y, visionR, 64);
+      if (visionPoly.length > 2) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(visionPoly[0].x, visionPoly[0].y);
+        for (let i = 1; i < visionPoly.length; i++) {
+          ctx.lineTo(visionPoly[i].x, visionPoly[i].y);
+        }
+        ctx.closePath();
+
+        // Atmospheric fill: red alert when targeting a building, subtle amber pulse otherwise
+        ctx.fillStyle = hasSpottedBuilding
+          ? 'rgba(239, 68, 68, 0.09)'
+          : 'rgba(245, 158, 11, 0.035)';
+        ctx.fill();
+
+        // Perimeter line stopping at blocks
+        ctx.strokeStyle = hasSpottedBuilding
+          ? 'rgba(239, 68, 68, 0.45)'
+          : 'rgba(245, 158, 11, 0.16)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+
+      // Threat line towards targeted building
+      if (hasSpottedBuilding) {
+        const b = this.buildings.find((bld) => bld.id === enemy.targetBuildingId);
+        if (b) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(239, 68, 68, 0.45)';
+          ctx.lineWidth = 1.5;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(enemy.x, enemy.y);
+          ctx.lineTo(b.worldX, b.worldY);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+      }
+
+      // 2. Sculpted Anatomically Distinct Predator Body
+      ctx.save();
+      ctx.translate(enemy.x, enemy.y);
+      this.gfx.renderEnemyBody(ctx, enemy, state.time);
+      ctx.restore();
+
+      // 3. Crisp Health Bar with Dark Backing Frame
+      const hpPercent = Math.max(0, enemy.hp / enemy.maxHp);
+      const isBoss =
+        enemy.type === 'beetle_boss' || enemy.type === 'mantis_boss' || enemy.type === 'termite_queen';
+      const barW = Math.max(isBoss ? 48 : 28, enemy.radius * 2.1);
+      const barH = isBoss ? 5 : 4;
+      const barY = enemy.y - enemy.radius - 11;
+
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.78)';
+      ctx.fillRect(enemy.x - barW / 2 - 1, barY - 1, barW + 2, barH + 2);
+      ctx.fillStyle = isBoss ? '#f97316' : '#ef4444';
+      ctx.fillRect(enemy.x - barW / 2, barY, barW * hpPercent, barH);
+    }
+  }
+
+  private renderProjectiles(ctx: CanvasRenderingContext2D) {
+    this.gfx.renderProjectiles(ctx, this.projectiles);
+  }
+
+  private renderParticles(ctx: CanvasRenderingContext2D) {
+    this.gfx.renderParticles(ctx, this.particles);
+  }
+}

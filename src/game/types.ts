@@ -1,0 +1,416 @@
+/**
+ * Ant Colony - StarCraft II Arcade Sim
+ * Core Types & Data Definitions
+ */
+
+import { FogTarget } from './fogOfWar';
+
+export type AntCaste = 'worker' | 'soldier' | 'spitter' | 'titan' | 'queen' | 'temp_guard';
+
+export type ResourceType = 'food';
+
+export type AntState = 'idle' | 'moving' | 'gathering' | 'returning' | 'digging' | 'attacking' | 'fleeing';
+
+export interface Vector2D {
+  x: number;
+  y: number;
+}
+
+export type AntOrderType = 'move' | 'attack' | 'attack_move' | 'gather' | 'dig' | 'patrol' | 'build';
+
+export type AntCommandMode = 'auto' | 'move' | 'attack_move' | 'attack_target' | 'hold' | 'patrol' | 'build';
+
+export interface PendingBuildOrder {
+  id: string;
+  type: BuildingType;
+  col: number;
+  row: number;
+  tileWidth: number;
+  tileHeight: number;
+  worldX: number;
+  worldY: number;
+  costFood: number;
+}
+
+export interface AntOrder {
+  type: AntOrderType;
+  targetPos?: Vector2D | null;
+  targetEntityId?: string | null;
+  targetTileKey?: string | null;
+  pendingBuildId?: string | null;
+  patrolOrigin?: Vector2D | null;
+  description?: string;
+}
+
+export interface AntEntity {
+  id: string;
+  caste: AntCaste;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  angle: number;
+  speed: number;
+  maxHp: number;
+  hp: number;
+  damage: number;
+  range: number;
+  attackCooldown: number;
+  lastAttackTime: number;
+  state: AntState;
+  targetPos: Vector2D | null;
+  targetEntityId: string | null;
+  targetTileKey: string | null;
+  carryingType: 'food' | null;
+  carryingAmount: number;
+  selected: boolean;
+  legPhase: number;
+  hitFlashTimer: number;
+  assignedBuildingId?: string; // for dedicated harvester workers
+  isTemporary?: boolean;       // for defense building spawned units
+  tempLifetime?: number;
+  isCloaked?: boolean;         // stealth camouflage mode
+  energy?: number;             // Queen energy
+  maxEnergy?: number;          // Queen max energy (250)
+  pathWaypoints?: Vector2D[];  // Real-time A* waypoints
+  pathIndex?: number;          // Current waypoint index
+  pathTimer?: number;          // Real-time path recalculation timer
+  team?: 'red' | 'blue' | 'green' | 'purple'; // Colony team for PvP & CTF
+  hasFlag?: boolean;           // Carrying sacred Nectar Flag in CTF mode
+  orderQueue?: AntOrder[];     // Shift-queued orders chain (Waypoints)
+  queenType?: QueenType;       // Queen personality & army specialization ('standard' | 'fire')
+  hasManualOrder?: boolean;    // Explicit player command (prevents autonomous patrol overriding player orders)
+  patrolTimer?: number;        // Timer between autonomous patrol waypoint updates
+  commandMode?: AntCommandMode; // SC2 command stance ('move' = strict disengage, 'attack_move', 'hold', 'patrol', 'build', 'auto')
+  patrolOrigin?: Vector2D | null; // Origin point for SC2 Patrol loop
+  patrolTarget?: Vector2D | null; // Destination point for SC2 Patrol loop
+  activeBuildId?: string | null;  // Pending building construction assigned to the Queen
+}
+
+export type QueenType = 'standard' | 'fire';
+
+export type GameMode = 'waves' | 'pvp' | 'ctf';
+
+export type MapSizeId = 'small' | 'medium' | 'large' | 'colossal';
+
+export interface MapSizeConfig {
+  id: MapSizeId;
+  name: string;
+  gridSize: number; // 28, 36, 44, 65 (square)
+  worldSize: number; // gridSize * 60
+  description: string;
+  badge: string;
+}
+
+export type MapLayoutId = 'random' | 'fixed_radial' | 'fixed_bastions';
+
+export interface MapLayoutConfig {
+  id: MapLayoutId;
+  name: string;
+  category: 'random' | 'fixed';
+  description: string;
+  icon: string;
+}
+
+export const MAP_SIZES: Record<MapSizeId, MapSizeConfig> = {
+  small: {
+    id: 'small',
+    name: 'Petite',
+    gridSize: 28,
+    worldSize: 28 * 60, // 1680px
+    description: '28x28 cases · Escarmouches rapides et affrontements rapprochés',
+    badge: '28x28 (Rapide)',
+  },
+  medium: {
+    id: 'medium',
+    name: 'Moyenne',
+    gridSize: 36,
+    worldSize: 36 * 60, // 2160px
+    description: '36x36 cases · Format standard équilibré et tactique',
+    badge: '36x36 (Standard)',
+  },
+  large: {
+    id: 'large',
+    name: 'Grande',
+    gridSize: 44,
+    worldSize: 44 * 60, // 2640px
+    description: '44x44 cases · Vastes cavernes et développement étendu',
+    badge: '44x44 (Vaste)',
+  },
+  colossal: {
+    id: 'colossal',
+    name: 'Colossale',
+    gridSize: 65,
+    worldSize: 65 * 60, // 3900px
+    description: '65x65 cases · Arène colossale géante pour guerres totales et armées massives',
+    badge: '65x65 (Colossale)',
+  },
+};
+
+export const MAP_LAYOUTS: Record<MapLayoutId, MapLayoutConfig> = {
+  random: {
+    id: 'random',
+    name: 'Cavernes Sauvages (Aléatoire)',
+    category: 'random',
+    description: 'Génération procédurale avec bordures rocheuses asymétriques et clairière centrale',
+    icon: '🎲',
+  },
+  fixed_radial: {
+    id: 'fixed_radial',
+    name: 'Terrier Radial (Fixe 1)',
+    category: 'fixed',
+    description: 'Grande clairière centrale circulaire avec allées d’accès en étoile vers les 4 terriers',
+    icon: '⭐',
+  },
+  fixed_bastions: {
+    id: 'fixed_bastions',
+    name: 'Quatre Bastions (Fixe 2)',
+    category: 'fixed',
+    description: 'Arène centrale entourée de 4 chambres fortifiées dans les quadrants et bordures rocheuses',
+    icon: '🏰',
+  },
+};
+
+export interface CTFState {
+  flagPos: Vector2D;
+  flagCarrierId: string | null;
+  flagCarrierTeam: 'red' | 'blue' | 'green' | 'purple' | null;
+  scores: Record<'red' | 'blue' | 'green' | 'purple', number>;
+  scoreLimit: number;
+}
+
+export type BuildingType =
+  | 'harvester'
+  | 'defense_nest'
+  | 'soldier_chamber'
+  | 'spitter_den'
+  | 'titan_chamber'
+  | 'turret'
+  | 'mucus_spreader';
+
+export interface BuildingEntity {
+  id: string;
+  type: BuildingType;
+  name: string;
+  gridX: number;
+  gridY: number;
+  tileWidth: number; // 1 or 2
+  tileHeight: number; // 1 or 2
+  worldX: number;
+  worldY: number;
+  radius: number;
+  hp: number;
+  maxHp: number;
+  costFood: number;
+  spawnTimer: number;
+  spawnInterval: number;
+  spawnedUnitIds: string[];
+  unitRespawnTimer?: number;                   // Countdown to auto-replenish lost unit
+  hasSlowUpgrade: boolean;
+  slowRadius: number;
+  mode?: 'standard' | 'stealth_worker' | 'passive_siphon'; // For Harvester buildings
+  specialization?: 'none' | 'stealth_worker' | 'passive_siphon'; // Permanent specialization
+  passiveTimer?: number;                       // For passive siphon (+2 every 4s)
+  turretAttackTimer?: number;                  // For turret shooting
+  turretRange?: number;
+  turretDamage?: number;
+  regenTimer?: number;                         // For turret HP regeneration
+  upkeepTimer?: number;                        // For mucus spreader upkeep (consumes 2 every 4s)
+  isActive?: boolean;                          // If mucus spreader has food
+  team?: 'red' | 'blue' | 'green' | 'purple';  // Colony team
+  purchasedUnitCount?: number;                 // Extra units bought on this building (0 to 10 max)
+  targetUnitCapacity?: number;                 // Total units maintained (base 1 + purchasedUnitCount)
+  isProducingTitan?: boolean;                  // True while Titan is being constructed
+  titanProductionTimer?: number;               // Remaining seconds for Titan production
+  titanProductionDuration?: number;            // Total seconds for Titan production (e.g. 15s)
+}
+
+export interface MapTile {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  blocked: boolean;      // true = wall block, false = cleared corridor
+  hasMucus: boolean;     // true once cleared in burrow; buildings can only be placed on mucus (except mucus spreader)
+  hp: number;
+  maxHp: number;
+  type: 'wall_dirt' | 'wall_rock' | 'cleared';
+}
+
+export type EnemyType =
+  | 'termite'
+  | 'spider'
+  | 'centipede'
+  | 'spitter_bug'
+  | 'beetle_boss'
+  | 'mantis_boss'
+  | 'termite_queen';
+
+export interface EnemyEntity {
+  id: string;
+  type: EnemyType;
+  name: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  angle: number;
+  speed: number;
+  maxHp: number;
+  hp: number;
+  damage: number;
+  range: number;
+  attackCooldown: number;
+  lastAttackTime: number;
+  targetPos: Vector2D | null;
+  targetAntId: string | null;
+  telegraphTimer: number; // visual windup telegraph before attack
+  isTelegraphing: boolean;
+  hitFlashTimer: number;
+  bountyFood: number;
+  armor: number;
+  pathWaypoints?: Vector2D[];
+  pathTimer?: number;
+  shootCooldownTimer?: number; // for ranged enemy
+  visionRange?: number;        // Field of vision (champ de vision)
+  targetBuildingId?: string | null; // Targeted building in field of vision
+  spottedTargetType?: 'ant' | 'building' | null;
+  fogTarget?: FogTarget; // Fog of War visibility and culling component
+}
+
+export interface ResourceNode {
+  id: string;
+  type: ResourceType;
+  visualStyle?: 'sugar' | 'aphid' | 'seed';
+  x: number;
+  y: number;
+  amount: number;
+  maxAmount: number;
+  radius: number;
+}
+
+export interface Projectile {
+  id: string;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  speed: number;
+  damage: number;
+  isFriendly: boolean;
+  type: 'acid' | 'web' | 'spine' | 'fire' | 'fire_meteor';
+  life: number;
+  maxLife: number;
+}
+
+export interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  size: number;
+}
+
+export interface PheromoneBeacon {
+  x: number;
+  y: number;
+  type: 'gather' | 'attack' | 'rally';
+  life: number;
+}
+
+export interface UpgradesState {
+  // 👑 Reine (Queen)
+  queenDamageLevel: number;
+  queenHpLevel: number;
+  queenRegenLevel: number;
+  diggingSpeedLevel: number;
+  queenEnergyRegenLevel: number;
+
+  // 🐜 Ouvrière (Worker)
+  workerSpeedLevel: number;
+  workerHarvestSpeedLevel: number;
+  workerArmorLevel: number;
+
+  // ⚔️ Soldat (Soldier)
+  soldierDamageLevel: number;
+  soldierArmorLevel: number;
+  soldierAttackSpeedLevel: number;
+
+  // 🧪 Cracheuse (Spitter)
+  spitterDamageLevel: number;
+  spitterRangeLevel: number;
+  spitterAttackSpeedLevel: number;
+
+  // ⚡ Vitesse de Production de Combat (Soldats & Cracheurs)
+  combatProductionSpeedLevel: number;
+
+  // 🛡️ Titan
+  titanHpLevel: number;
+  titanDamageLevel: number;
+  titanArmorLevel: number;
+
+  // 🏰 Tourelle (Turret)
+  turretDamageLevel: number;
+  turretRangeLevel: number;
+  turretRegenLevel: number;
+  turretHpLevel: number;
+
+  // 🕸️ Défense & Mucus
+  defenseSlowUpgrade: boolean;
+
+  // Legacy mappings for backwards compatibility
+  chitinArmorLevel?: number;
+  mandibleSharpeningLevel?: number;
+  acidPotencyLevel?: number;
+  incubationSpeedLevel?: number;
+  pheromoneEfficiencyLevel?: number;
+}
+
+export interface WaveInfo {
+  waveNumber: number;
+  totalWaves: number;
+  timeRemaining: number;
+  waveDuration: number;
+  incomingWarning: boolean;
+  isWaveActive: boolean;
+  enemyCount: number;
+  isEndlessMode?: boolean;
+}
+
+export interface ColonyResources {
+  food: number;
+  larvae: number;
+  maxLarvae: number;
+  population: number;
+  maxPopulation: number;
+}
+
+export interface PlayerLeaderboardEntry {
+  rank: number;
+  pseudo: string;
+  team: 'red' | 'blue' | 'green' | 'purple';
+  isPlayer: boolean;
+  isWinner: boolean;
+  buildingsConstructed: number;
+  economyGathered: number;
+  unitsProduced: number;
+  enemiesDefeated: number;
+  score: number;
+}
+
+export interface RunStats {
+  score: number;
+  enemiesDefeated: number;
+  antsHatched: number;
+  foodGathered: number;
+  dirtExcavated: number;
+  wavesCleared: number;
+  elapsedTime: number;
+  buildingsConstructed: number;
+  leaderboard?: PlayerLeaderboardEntry[];
+}
