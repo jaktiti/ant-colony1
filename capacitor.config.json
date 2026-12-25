@@ -1,0 +1,12 @@
+{
+  "appId": "com.antcolony.rts",
+  "appName": "Ant Colony",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#0a0705",
+    "allowMixedContent": true
+  }
+}

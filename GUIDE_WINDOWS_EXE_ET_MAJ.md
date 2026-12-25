@@ -57,10 +57,11 @@ Sur GitHub, deux façons au choix :
 1. Va dans ton dépôt GitHub → onglet **Releases** (colonne de droite) → **Create a new release**.
 2. Dans **Choose a tag**, tape **`v1.0.0`** puis clique sur **Create new tag: v1.0.0 on publish**.
 3. Clique sur **Publish release**.
-4. Va dans l'onglet **Actions** : GitHub compile automatiquement le `.exe` sous Windows (~2 à 3 minutes) puis ajoute dans ta Release :
-   - **`Ant-Colony-Setup-1.0.0.exe`** *(installeur recommandé — inclut les mises à jour automatiques obligatoires)*
-   - **`Ant-Colony-Portable-1.0.0.exe`** *(version portable sans installation)*
-   - **`latest.yml`** *(fichier technique utilisé par le jeu pour détecter les MAJ)*
+4. Va dans l'onglet **Actions** : GitHub compile automatiquement en parallèle (~2 à 4 minutes) puis ajoute dans ta Release :
+   - **`Ant-Colony-Setup-1.0.0.exe`** *(installeur Windows recommandé — inclut les mises à jour automatiques obligatoires)*
+   - **`Ant-Colony-Portable-1.0.0.exe`** *(version portable Windows sans installation)*
+   - **`Ant-Colony-Android-1.0.0.apk`** *(application Android prête à installer sur téléphone/tablette)*
+   - **`latest.yml`** *(fichier technique utilisé par la version Windows pour détecter les MAJ)*
 
 ### Méthode B — En ligne de commande Git
 ```bash
@@ -74,11 +75,20 @@ git push origin v1.0.0
 
 1. Modifie le jeu et pousse tes changements sur `main`.
 2. Crée un nouveau tag plus élevé (ex. **`v1.0.1`**) via **GitHub Releases** ou `git tag v1.0.1 && git push origin v1.0.1`.
-3. GitHub Actions compile et publie automatiquement la nouvelle version.
+3. GitHub Actions compile et publie automatiquement le nouveau `.exe` **et** le nouveau `.apk`.
 4. **Au lancement suivant chez tous les joueurs :**
-   - L'écran de **mise à jour obligatoire** bloque l'accès au jeu.
-   - Le jeu télécharge automatiquement la nouvelle version depuis GitHub avec barre de progression.
-   - Le jeu redémarre et installe la mise à jour automatiquement.
+   - **Sur Windows (`.exe`) :** l'écran bloquant télécharge automatiquement la mise à jour, redémarre le jeu et l'installe tout seul.
+   - **Sur Android (`.apk`) :** l'écran bloquant détecte la nouvelle Release GitHub et affiche un bouton direct **« Télécharger la v1.0.1 (.apk) »** pour installer la nouvelle version en un clic.
+
+---
+
+## Signature Android personnalisée (optionnel)
+
+Par défaut, GitHub génère un `.apk` immédiatement installable sans aucune configuration. Si plus tard tu veux que la mise à jour s'installe *par-dessus* l'ancienne sans désinstaller l'app sur Android, ajoute ces 4 secrets dans GitHub → **Settings → Secrets and variables → Actions** :
+- `ANDROID_KEYSTORE_BASE64` *(ton fichier `.jks` encodé en base64)*
+- `ANDROID_KEYSTORE_PASSWORD`
+- `ANDROID_KEY_ALIAS`
+- `ANDROID_KEY_PASSWORD`
 
 ---
 

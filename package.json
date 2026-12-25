@@ -14,7 +14,9 @@
     "lint": "tsc --noEmit",
     "desktop:setup": "npm install --no-save electron electron-builder electron-updater",
     "desktop:dev": "ELECTRON_DEV_URL=http://localhost:3000 npx electron .",
-    "desktop:build:win": "ELECTRON_BUILD=true vite build && npx electron-builder --win --config electron-builder.config.cjs --publish never"
+    "desktop:build:win": "ELECTRON_BUILD=true vite build && npx electron-builder --win --config electron-builder.config.cjs --publish never",
+    "android:setup": "npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 && npx cap add android",
+    "android:sync": "ANDROID_BUILD=true vite build && npx cap sync android"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

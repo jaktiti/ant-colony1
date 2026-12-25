@@ -1,4 +1,4 @@
-name: Build & Release Windows .exe
+name: Build & Release Windows .exe + Android .apk
 
 on:
   push:
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   build-windows:
+    name: Windows (.exe)
     runs-on: windows-latest
 
     steps:
@@ -37,7 +38,6 @@ jobs:
         run: |
           const fs = require('fs');
 
-          // 1. Auto-fill desktop-release.config.json if still using placeholder owner
           const cfgPath = 'desktop-release.config.json';
           const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
           if (!cfg.githubOwner || cfg.githubOwner === 'REMPLACER_PAR_TON_PSEUDO_GITHUB') {
@@ -47,7 +47,6 @@ jobs:
             console.log(`Auto-configured GitHub feed: ${cfg.githubOwner}/${cfg.githubRepo}`);
           }
 
-          // 2. Sync package.json version from git tag (e.g. v1.0.2 -> 1.0.2) or manual input
           const tag = process.env.GITHUB_REF_NAME || '';
           const manual = (process.env.MANUAL_VERSION || '').trim();
           const detectedVersion = manual || (tag.startsWith('v') ? tag.slice(1) : '');
@@ -69,6 +68,9 @@ jobs:
 
       - name: Build web bundle for Electron (relative paths)
         shell: bash
+        env:
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
         run: ELECTRON_BUILD=true npm run build
 
       - name: Build Windows .exe Installer + Portable & Publish to GitHub Releases
@@ -93,3 +95,150 @@ jobs:
             release/latest.yml
             release/*.blockmap
           if-no-files-found: error
+
+  build-android:
+    name: Android (.apk)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21 (for Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Resolve version & sync GitHub config
+        id: meta
+        shell: node {0}
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REPO_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO_NAME: ${{ github.event.repository.name }}
+          MANUAL_VERSION: ${{ inputs.release_version }}
+        run: |
+          const fs = require('fs');
+
+          const cfgPath = 'desktop-release.config.json';
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          if (!cfg.githubOwner || cfg.githubOwner === 'REMPLACER_PAR_TON_PSEUDO_GITHUB') {
+            cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
+            cfg.githubRepo = process.env.GITHUB_REPO_NAME;
+            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+          }
+
+          const pkgPath = 'package.json';
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          const tag = process.env.GITHUB_REF_NAME || '';
+          const manual = (process.env.MANUAL_VERSION || '').trim();
+          const detectedVersion = (manual || (tag.startsWith('v') ? tag.slice(1) : '') || pkg.version || '1.0.0').replace(/^v/, '');
+          pkg.version = detectedVersion;
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
+
+          const [maj = 1, min = 0, pat = 0] = detectedVersion.split('.').map((n) => parseInt(n, 10) || 0);
+          const versionCode = maj * 10000 + min * 100 + pat;
+
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${detectedVersion}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version_code=${versionCode}\n`);
+          console.log(`Android build version=${detectedVersion} (versionCode=${versionCode})`);
+
+      - name: Install web & Capacitor Android dependencies
+        run: |
+          npm install
+          npm install --no-save @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+
+      - name: Build web bundle for Android (with mandatory GitHub updater enabled)
+        env:
+          ANDROID_BUILD: 'true'
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
+        run: npm run build
+
+      - name: Generate & configure native Android project via Capacitor
+        shell: node {0}
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          const { execSync } = require('child_process');
+          const fs = require('fs');
+          const path = require('path');
+
+          if (!fs.existsSync('android')) {
+            execSync('npx cap add android', { stdio: 'inherit' });
+          }
+          execSync('npx cap sync android', { stdio: 'inherit' });
+
+          // Patch versionCode & versionName inside android/app/build.gradle
+          const gradlePath = path.join('android', 'app', 'build.gradle');
+          let gradle = fs.readFileSync(gradlePath, 'utf8');
+          gradle = gradle
+            .replace(/versionCode\s+\d+/, `versionCode ${process.env.VERSION_CODE}`)
+            .replace(/versionName\s+"[^"]+"/, `versionName "${process.env.APP_VERSION}"`);
+          fs.writeFileSync(gradlePath, gradle);
+
+          // Ensure network permissions in AndroidManifest.xml
+          const manifestPath = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
+          let manifest = fs.readFileSync(manifestPath, 'utf8');
+          if (!manifest.includes('ACCESS_NETWORK_STATE')) {
+            manifest = manifest.replace(
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'
+            );
+            fs.writeFileSync(manifestPath, manifest);
+          }
+
+      - name: Compile Android .apk
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p release
+          chmod +x android/gradlew
+
+          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+            echo "Building signed Release APK using repository keystore secret..."
+            echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > android/app/release-keystore.jks
+            (cd android && ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="${ANDROID_KEYSTORE_PASSWORD}" \
+              -Pandroid.injected.signing.key.alias="${ANDROID_KEY_ALIAS}" \
+              -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD}")
+            cp android/app/build/outputs/apk/release/app-release.apk "release/Ant-Colony-Android-${APP_VERSION}.apk"
+          else
+            echo "Building installable Android APK (zero-secret mode)..."
+            (cd android && ./gradlew assembleDebug)
+            cp android/app/build/outputs/apk/debug/app-debug.apk "release/Ant-Colony-Android-${APP_VERSION}.apk"
+          fi
+
+      - name: Upload Android .apk artifact (always downloadable from Actions tab)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ant-Colony-Android-APK
+          path: release/*.apk
+          if-no-files-found: error
+
+      - name: Attach Android .apk to GitHub Release (on version tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release create "${TAG_NAME}" --title "${TAG_NAME}" --generate-notes || true
+          fi
+          gh release upload "${TAG_NAME}" "release/Ant-Colony-Android-${APP_VERSION}.apk" --clobber
