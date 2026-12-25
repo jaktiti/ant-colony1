@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="64" fill="#050403" />
+  <g fill="#CFA64E" stroke="#050403" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+    <!-- Royal Spiked Ant Queen Crest -->
+    <path d="M256 30 L276 66 C296 72 316 70 330 56 C334 78 348 92 368 88 C362 108 368 122 384 126 C356 144 312 134 256 122 C200 134 156 144 128 126 C144 122 150 108 144 88 C164 92 178 78 182 56 C196 70 216 72 236 66 Z" />
+
+    <!-- Outer Armored Chitin Head & Cheek Plates -->
+    <path d="M256 96 C322 96 376 134 394 188 C404 222 394 264 368 294 C354 310 340 318 326 322 L302 292 L256 308 L210 292 L186 322 C172 318 158 310 144 294 C118 264 108 222 118 188 C136 134 190 96 256 96 Z" />
+
+    <!-- Sweeping Compound Eye Cutouts & Chitin Brow Ridges -->
+    <path d="M136 184 C158 170 194 184 214 218 C222 234 222 252 212 262 C188 266 154 250 138 222 C132 208 130 194 136 184 Z" fill="#050403" stroke="#CFA64E" stroke-width="6" />
+    <path d="M376 184 C354 170 318 184 298 218 C290 234 290 252 300 262 C324 266 358 250 374 222 C380 208 382 194 376 184 Z" fill="#050403" stroke="#CFA64E" stroke-width="6" />
+
+    <!-- Inner Eye Gloss Arcs -->
+    <path d="M148 198 C168 194 194 212 204 242 C184 248 156 232 148 198 Z" fill="#CFA64E" stroke="none" />
+    <path d="M364 198 C344 194 318 212 308 242 C328 248 356 232 364 198 Z" fill="#CFA64E" stroke="none" />
+
+    <!-- Central Forehead Ornamental Ridge & Antennae -->
+    <path d="M256 116 C272 146 278 188 256 244 C234 188 240 146 256 116 Z" fill="#050403" stroke="#CFA64E" stroke-width="6" />
+    <path d="M256 136 C264 162 266 190 256 226 C246 190 248 162 256 136 Z" fill="#CFA64E" stroke="none" />
+    <path d="M236 256 C214 210 186 156 164 82" fill="none" stroke="#CFA64E" stroke-width="10" />
+    <path d="M276 256 C298 210 326 156 348 82" fill="none" stroke="#CFA64E" stroke-width="10" />
+
+    <!-- Inner Twin Fangs -->
+    <path d="M238 302 C226 326 226 354 242 376 C216 364 206 334 218 298 Z" />
+    <path d="M274 302 C286 326 286 354 270 376 C296 364 306 334 294 298 Z" />
+
+    <!-- Massive Curved Serrated Outer Mandibles -->
+    <path d="M196 292 C142 328 134 408 188 456 C206 470 226 476 242 478 C218 462 204 438 202 414 L216 406 L202 394 L216 382 L204 370 L218 358 C216 334 222 316 232 302 Z" />
+    <path d="M316 292 C370 328 378 408 324 456 C306 470 286 476 270 478 C294 462 308 438 310 414 L296 406 L310 394 L296 382 L308 370 L294 358 C296 334 290 316 280 302 Z" />
+  </g>
+</svg>

@@ -31,6 +31,7 @@ module.exports = {
   files: [
     'dist/**/*',
     'electron/**/*',
+    'build-assets/**/*',
     'desktop-release.config.json',
     'package.json',
   ],
@@ -66,7 +67,7 @@ module.exports = {
       provider: 'github',
       owner: githubOwner,
       repo: githubRepo,
-      releaseType: 'release',
+      releaseType: process.env.CI ? 'draft' : 'release',
     },
   ],
 };

@@ -107,15 +107,24 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
       {/* Main Container */}
       <div className="flex flex-col items-center text-center max-w-3xl z-10 my-auto w-full">
-        {/* Sculpted Display Title */}
+        {/* Sculpted Display Title + App Emblem */}
         <div className="mb-2.5 relative flex flex-col items-center">
-          <h1 className="font-display text-4xl sm:text-5xl md:text-6xl font-black tracking-[0.14em] uppercase text-transparent bg-clip-text bg-gradient-to-b from-amber-100 via-amber-400 to-amber-700 drop-shadow-[0_4px_20px_rgba(245,158,11,0.45)]">
-            ANT COLONY
-          </h1>
-          <div className="w-44 h-[2px] bg-gradient-to-r from-transparent via-amber-500/80 to-transparent my-1.5" />
-          <p className="text-amber-300/95 font-mono tracking-[0.22em] text-[10px] sm:text-xs uppercase drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
-            Simulation RTS Souterraine · Haute Qualité Visuelle
-          </p>
+          <div className="flex items-center justify-center gap-3 sm:gap-4">
+            <img
+              src="/app-logo.svg"
+              alt="Logo Ant Colony"
+              className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl border border-amber-500/70 bg-black object-contain shadow-[0_6px_24px_rgba(207,166,78,0.35)] shrink-0"
+            />
+            <div className="flex flex-col items-start text-left">
+              <h1 className="font-display text-4xl sm:text-5xl md:text-6xl font-black tracking-[0.12em] uppercase text-transparent bg-clip-text bg-gradient-to-b from-amber-100 via-amber-400 to-amber-700 drop-shadow-[0_4px_20px_rgba(245,158,11,0.45)] leading-none">
+                ANT COLONY
+              </h1>
+              <p className="text-amber-300/95 font-mono tracking-[0.18em] text-[10px] sm:text-xs uppercase mt-1 drop-shadow-[0_1px_6px_rgba(0,0,0,0.9)]">
+                Simulation RTS 3D Souterraine · Haute Qualité
+              </p>
+            </div>
+          </div>
+          <div className="w-48 h-[2px] bg-gradient-to-r from-transparent via-amber-500/80 to-transparent mt-2" />
         </div>
 
         {/* MAP SELECTION DECK (Square 4 Sizes + Fixed & Random layouts + Queen) */}

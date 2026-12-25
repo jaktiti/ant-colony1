@@ -2,21 +2,121 @@ name: Build & Release Windows .exe + Android .apk
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version à compiler (ex: 1.0.0) — laissez vide pour utiliser package.json'
+        description: 'Version à compiler (ex: 1.0.1) — laissez vide pour utiliser package.json'
         required: false
         default: ''
+      publish_release:
+        description: 'Publier automatiquement en GitHub Release (.exe + .apk)'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare-release:
+    name: Vérifier version & préparer la Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      version: ${{ steps.check.outputs.version }}
+      tag_name: ${{ steps.check.outputs.tag_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect version bump & create draft GitHub Release if needed
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          MANUAL_VERSION: ${{ inputs.release_version }}
+          MANUAL_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          PKG_VERSION=$(node -e "console.log((JSON.parse(require('fs').readFileSync('package.json','utf8')).version || '1.0.0').trim().replace(/^v/, ''))")
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            RAW_VER="${MANUAL_VERSION:-$PKG_VERSION}"
+            VERSION="${RAW_VER#v}"
+            TAG_NAME="v${VERSION}"
+            SHOULD_BUILD="true"
+            if [[ "${MANUAL_PUBLISH}" == "false" ]]; then
+              SHOULD_PUBLISH="false"
+            else
+              SHOULD_PUBLISH="true"
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            SHOULD_BUILD="true"
+            SHOULD_PUBLISH="true"
+          else
+            # Branch push (main / master): build & publish ONLY when package.json version has no Release/Tag yet
+            VERSION="${PKG_VERSION}"
+            TAG_NAME="v${VERSION}"
+            HAS_RELEASE="false"
+            HAS_TAG="false"
+
+            if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+              HAS_RELEASE="true"
+            fi
+            if git ls-remote --tags origin "refs/tags/${TAG_NAME}" | grep -q "${TAG_NAME}"; then
+              HAS_TAG="true"
+            fi
+
+            if [[ "${HAS_RELEASE}" == "true" || "${HAS_TAG}" == "true" ]]; then
+              echo "Version ${TAG_NAME} already released/tagged — skipping automatic release build."
+              SHOULD_BUILD="false"
+              SHOULD_PUBLISH="false"
+            else
+              echo "New version ${TAG_NAME} detected in package.json — launching automatic Windows + Android release!"
+              SHOULD_BUILD="true"
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          if [[ "${SHOULD_BUILD}" == "true" && "${SHOULD_PUBLISH}" == "true" ]]; then
+            if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+              gh release create "${TAG_NAME}" \
+                --draft \
+                --target "${GITHUB_SHA}" \
+                --title "Ant Colony ${TAG_NAME}" \
+                --generate-notes
+              echo "Created draft GitHub Release ${TAG_NAME}."
+            fi
+          fi
+
+          echo "should_build=${SHOULD_BUILD}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag_name=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+
   build-windows:
     name: Windows (.exe)
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_build == 'true'
     runs-on: windows-latest
 
     steps:
@@ -31,10 +131,9 @@ jobs:
       - name: Sync GitHub owner/repo & release version
         shell: node {0}
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.version }}
           GITHUB_REPO_OWNER: ${{ github.repository_owner }}
           GITHUB_REPO_NAME: ${{ github.event.repository.name }}
-          MANUAL_VERSION: ${{ inputs.release_version }}
         run: |
           const fs = require('fs');
 
@@ -47,15 +146,13 @@ jobs:
             console.log(`Auto-configured GitHub feed: ${cfg.githubOwner}/${cfg.githubRepo}`);
           }
 
-          const tag = process.env.GITHUB_REF_NAME || '';
-          const manual = (process.env.MANUAL_VERSION || '').trim();
-          const detectedVersion = manual || (tag.startsWith('v') ? tag.slice(1) : '');
-          if (detectedVersion && /^\d+\.\d+\.\d+/.test(detectedVersion)) {
+          const targetVersion = (process.env.TARGET_VERSION || '').trim();
+          if (targetVersion && /^\d+\.\d+\.\d+/.test(targetVersion)) {
             const pkgPath = 'package.json';
             const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-            pkg.version = detectedVersion;
+            pkg.version = targetVersion;
             fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
-            console.log(`Synced package.json version to ${detectedVersion}`);
+            console.log(`Synced package.json version to ${targetVersion}`);
           }
 
       - name: Install web dependencies
@@ -73,15 +170,24 @@ jobs:
           GITHUB_REPO: ${{ github.event.repository.name }}
         run: ELECTRON_BUILD=true npm run build
 
-      - name: Build Windows .exe Installer + Portable & Publish to GitHub Releases
+      - name: Build Windows .exe Installer + Portable & Upload to Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           GITHUB_OWNER: ${{ github.repository_owner }}
           GITHUB_REPO: ${{ github.event.repository.name }}
+          SHOULD_PUBLISH: ${{ needs.prepare-release.outputs.should_publish }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${SHOULD_PUBLISH}" == "true" ]]; then
             npx electron-builder --win --config electron-builder.config.cjs --publish always
+            # Guarantee all generated Windows files (Setup, Portable, latest.yml, blockmap) are attached to the Release
+            for f in release/*.exe release/latest.yml release/*.blockmap; do
+              if [[ -f "$f" ]]; then
+                gh release upload "${TAG_NAME}" "$f" --clobber || true
+              fi
+            done
           else
             npx electron-builder --win --config electron-builder.config.cjs --publish never
           fi
@@ -98,6 +204,8 @@ jobs:
 
   build-android:
     name: Android (.apk)
+    needs: prepare-release
+    if: needs.prepare-release.outputs.should_build == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -119,10 +227,9 @@ jobs:
         id: meta
         shell: node {0}
         env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.version }}
           GITHUB_REPO_OWNER: ${{ github.repository_owner }}
           GITHUB_REPO_NAME: ${{ github.event.repository.name }}
-          MANUAL_VERSION: ${{ inputs.release_version }}
         run: |
           const fs = require('fs');
 
@@ -136,9 +243,7 @@ jobs:
 
           const pkgPath = 'package.json';
           const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-          const tag = process.env.GITHUB_REF_NAME || '';
-          const manual = (process.env.MANUAL_VERSION || '').trim();
-          const detectedVersion = (manual || (tag.startsWith('v') ? tag.slice(1) : '') || pkg.version || '1.0.0').replace(/^v/, '');
+          const detectedVersion = (process.env.TARGET_VERSION || pkg.version || '1.0.0').replace(/^v/, '');
           pkg.version = detectedVersion;
           fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
 
@@ -185,6 +290,24 @@ jobs:
             .replace(/versionName\s+"[^"]+"/, `versionName "${process.env.APP_VERSION}"`);
           fs.writeFileSync(gradlePath, gradle);
 
+          // Apply app logo to Android launcher icons
+          const logoSrc = path.join('build-assets', 'icon.png');
+          if (fs.existsSync(logoSrc)) {
+            const resDir = path.join('android', 'app', 'src', 'main', 'res');
+            if (fs.existsSync(resDir)) {
+              for (const entry of fs.readdirSync(resDir)) {
+                if (entry.startsWith('mipmap-')) {
+                  const dir = path.join(resDir, entry);
+                  for (const name of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+                    const dest = path.join(dir, name);
+                    if (fs.existsSync(dest)) fs.copyFileSync(logoSrc, dest);
+                  }
+                }
+              }
+              console.log('Applied build-assets/icon.png to Android launcher icons.');
+            }
+          }
+
           // Ensure network permissions in AndroidManifest.xml
           const manifestPath = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
           let manifest = fs.readFileSync(manifestPath, 'utf8');
@@ -230,15 +353,30 @@ jobs:
           path: release/*.apk
           if-no-files-found: error
 
-      - name: Attach Android .apk to GitHub Release (on version tags v*)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach Android .apk to GitHub Release
+        if: needs.prepare-release.outputs.should_publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           APP_VERSION: ${{ steps.meta.outputs.version }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
-          if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release create "${TAG_NAME}" --title "${TAG_NAME}" --generate-notes || true
-          fi
           gh release upload "${TAG_NAME}" "release/Ant-Colony-Android-${APP_VERSION}.apk" --clobber
+
+  publish-release:
+    name: Publier la Release GitHub
+    needs: [prepare-release, build-windows, build-android]
+    if: always() && needs.prepare-release.outputs.should_publish == 'true' && (needs.build-windows.result == 'success' || needs.build-android.result == 'success')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Publish completed GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          gh release edit "${TAG_NAME}" --draft=false --latest
+          echo "Published GitHub Release ${TAG_NAME} as latest!"

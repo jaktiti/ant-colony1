@@ -14,6 +14,8 @@ import {
   Power,
   Loader2,
   Smartphone,
+  ExternalLink,
+  WifiOff,
 } from 'lucide-react';
 import {
   DesktopUpdateState,
@@ -65,6 +67,7 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
 
   const [countdown, setCountdown] = useState<number | null>(null);
   const [isRetrying, setIsRetrying] = useState<boolean>(false);
+  const [offlineBypass, setOfflineBypass] = useState<boolean>(false);
 
   // Android: check GitHub Releases directly via fetch
   const runAndroidCheck = useCallback(async () => {
@@ -133,7 +136,14 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
     return () => window.clearInterval(timer);
   }, [isAndroid, isPreview, meta.recheckIntervalMinutes, runAndroidCheck]);
 
-  const blocking = isBlockingUpdateState(updateState);
+  useEffect(() => {
+    if (updateState?.status && updateState.status !== 'error' && offlineBypass) {
+      setOfflineBypass(false);
+    }
+  }, [updateState?.status, offlineBypass]);
+
+  const blocking =
+    isBlockingUpdateState(updateState) && !(offlineBypass && updateState?.status === 'error');
 
   useEffect(() => {
     onBlockingChange?.(blocking);
@@ -193,6 +203,7 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
   };
 
   const handleRetry = async () => {
+    setOfflineBypass(false);
     setIsRetrying(true);
     try {
       if (isDesktop && window.antDesktop) {
@@ -202,6 +213,15 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
       }
     } finally {
       setIsRetrying(false);
+    }
+  };
+
+  const handleOpenExternal = (url: string) => {
+    if (!url) return;
+    if (isDesktop && window.antDesktop?.openExternal) {
+      window.antDesktop.openExternal(url).catch(() => {});
+    } else {
+      window.location.href = url;
     }
   };
 
@@ -215,7 +235,7 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
   return (
     <div
       data-testid="mandatory-update-overlay"
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-[#070504]/95 backdrop-blur-md p-4 select-none"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-[#070504]/96 p-4 select-none"
     >
       <div className="w-full max-w-lg rounded-xl bg-[#110c09] border border-amber-600/75 shadow-[0_28px_80px_rgba(0,0,0,0.92)] overflow-hidden">
         {/* Header */}
@@ -289,9 +309,19 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
                 </div>
               )}
 
-              <p className="text-[11px] font-mono text-stone-500">
-                Ne fermez pas l'application : l'installation démarrera automatiquement à 100 %.
-              </p>
+              {updateState.status === 'available' && updateState.downloadUrl && isDesktop ? (
+                <button
+                  onClick={() => handleOpenExternal(updateState.downloadUrl || '')}
+                  className="w-full py-3 px-4 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(245,158,11,0.35)] transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Télécharger la v{updateState.latestVersion} sur GitHub (.exe)</span>
+                </button>
+              ) : (
+                <p className="text-[11px] font-mono text-stone-500">
+                  Ne fermez pas l'application : l'installation démarrera automatiquement à 100 %.
+                </p>
+              )}
             </div>
           )}
 
@@ -369,10 +399,10 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
             <div className="space-y-4">
               <div className="p-3.5 rounded-lg bg-rose-950/45 border border-rose-700/70 space-y-1">
                 <p className="text-sm font-bold text-rose-200">
-                  Impossible de vérifier la mise à jour obligatoire
+                  Connexion à GitHub impossible pour le moment
                 </p>
                 <p className="text-xs text-stone-300 leading-relaxed">
-                  Une connexion Internet est requise au lancement pour garantir que votre version d'Ant Colony est bien à jour.
+                  Vérifiez votre accès Internet ou pare-feu Windows, réessayez, ou continuez directement en mode Solo hors-ligne.
                 </p>
                 {updateState.errorMessage && (
                   <p className="text-[11px] font-mono text-rose-300/90 pt-1 break-words">
@@ -381,7 +411,7 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                 <button
                   onClick={handleRetry}
                   disabled={isRetrying}
@@ -390,12 +420,35 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
                   <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
                   <span>{isRetrying ? 'Vérification…' : 'Réessayer'}</span>
                 </button>
+                <button
+                  onClick={() => setOfflineBypass(true)}
+                  className="flex-1 py-2.5 px-4 rounded-lg bg-stone-800 hover:bg-stone-700 border border-amber-700/60 text-amber-200 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Continuer hors-ligne</span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {updateState.githubOwner && updateState.githubRepo && (
+                  <button
+                    onClick={() =>
+                      handleOpenExternal(
+                        `https://github.com/${updateState.githubOwner}/${updateState.githubRepo}/releases/latest`
+                      )
+                    }
+                    className="text-[11px] font-mono text-amber-300/90 hover:text-amber-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Ouvrir GitHub Releases</span>
+                  </button>
+                )}
                 {isDesktop && (
                   <button
                     onClick={handleQuit}
-                    className="py-2.5 px-4 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-300 font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                    className="py-1.5 px-3 rounded-lg bg-stone-900 hover:bg-stone-800 border border-stone-700 text-stone-300 font-semibold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer transition-colors ml-auto"
                   >
-                    <Power className="w-3.5 h-3.5 text-rose-400" />
+                    <Power className="w-3 h-3 text-rose-400" />
                     <span>Quitter</span>
                   </button>
                 )}

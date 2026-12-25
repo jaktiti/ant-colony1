@@ -41,6 +41,7 @@ export interface DesktopBridge {
   getUpdateState: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
   installUpdateNow: () => Promise<boolean>;
+  openExternal?: (url: string) => Promise<boolean>;
   quitApp: () => Promise<void>;
   onUpdateState: (callback: (state: DesktopUpdateState) => void) => () => void;
 }

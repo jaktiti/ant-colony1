@@ -142,6 +142,7 @@ export default function App() {
     buildingsConstructed: 0,
   });
 
+  const webglContainerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<AntColonyEngine | null>(null);
 
@@ -175,7 +176,7 @@ export default function App() {
       if (!canvasRef.current) return;
 
       if (engineRef.current) {
-        engineRef.current.stop();
+        engineRef.current.dispose();
         engineRef.current = null;
       }
 
@@ -230,6 +231,7 @@ export default function App() {
           mapSize: chosenSize,
           mapLayout: chosenLayout,
           queenType: chosenQueen,
+          webglContainer: webglContainerRef.current,
         }
       );
 
@@ -325,8 +327,19 @@ export default function App() {
     initEngine();
   }, [initEngine]);
 
+  // Dispose WebGL renderer cleanly on unmount
+  useEffect(() => {
+    return () => {
+      if (engineRef.current) {
+        engineRef.current.dispose();
+        engineRef.current = null;
+      }
+    };
+  }, []);
+
   const handleReturnTitle = useCallback(() => {
-    engineRef.current?.stop();
+    engineRef.current?.dispose();
+    engineRef.current = null;
     setGameState('title');
   }, []);
 
@@ -389,12 +402,16 @@ export default function App() {
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-neutral-950 font-sans">
-      {/* Simulation Canvas Mount - isolated outside React HUD state */}
+      {/* Simulation 3D WebGL + 2D Tactical Overlay Canvas Mount - isolated outside React HUD state */}
       <div className="absolute inset-0 z-0">
+        <div
+          ref={webglContainerRef}
+          className="absolute inset-0 z-0 w-full h-full pointer-events-none"
+        />
         <canvas
           ref={canvasRef}
           data-testid="ant-colony-canvas"
-          className="w-full h-full block cursor-default"
+          className="absolute inset-0 z-10 w-full h-full block cursor-default"
         />
       </div>
 

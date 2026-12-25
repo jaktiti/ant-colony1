@@ -77,9 +77,11 @@ import {
 import { PlayerLeaderboardEntry } from './types';
 import { FogOfWarManager, FogState, DynamicFogTarget, FogTarget, FogVisionSource } from './fogOfWar';
 import { HighCraftRenderer, RenderContextState } from './renderer';
+import { ThreeWorldRenderer, isWebGL2Supported } from './renderer3d/ThreeWorldRenderer';
+import { CameraViewPreset } from './renderer3d/cameraMath';
 
 export { FogOfWarManager, FogState, DynamicFogTarget };
-export type { FogTarget, FogVisionSource };
+export type { FogTarget, FogVisionSource, CameraViewPreset };
 
 export const MAP_COLS = 42;
 export const MAP_ROWS = 32;
@@ -111,6 +113,7 @@ export interface EngineOptions {
   mapSize?: MapSizeId;
   mapLayout?: MapLayoutId;
   queenType?: QueenType;
+  webglContainer?: HTMLElement | null;
 }
 
 export interface EngineCallbacks {
@@ -155,7 +158,10 @@ export class AntColonyEngine {
   private animationFrameId: number | null = null;
   private lastTime: number = 0;
   private hitstopTimer: number = 0;
+  private lastFrameDt: number = 1 / 60;
   private gfx: HighCraftRenderer = new HighCraftRenderer();
+  private threeRenderer: ThreeWorldRenderer | null = null;
+  public is3DEnabled: boolean = false;
 
   // Camera
   public cameraX: number = 1260 - 640;
@@ -345,7 +351,7 @@ export class AntColonyEngine {
     options?: EngineOptions
   ) {
     this.canvas = canvas;
-    this.ctx = canvas.getContext('2d', { alpha: false })!;
+    this.ctx = canvas.getContext('2d', { alpha: Boolean(options?.webglContainer) })!;
     this.callbacks = callbacks;
     this.isEndlessMode = options?.isEndlessMode ?? false;
     this.gameMode = options?.gameMode ?? 'waves';
@@ -391,6 +397,31 @@ export class AntColonyEngine {
     this.handleResize();
     this.initMap();
     this.initColony();
+
+    if (options?.webglContainer && isWebGL2Supported()) {
+      try {
+        this.threeRenderer = new ThreeWorldRenderer(
+          options.webglContainer,
+          this.worldWidth,
+          this.worldHeight,
+          this.mapCols,
+          this.mapRows
+        );
+        this.is3DEnabled = true;
+        this.threeRenderer.resize(this.viewWidth, this.viewHeight);
+        this.threeRenderer.updateCameraImmediate(
+          this.cameraX,
+          this.cameraY,
+          this.cameraZoom,
+          this.viewWidth,
+          this.viewHeight
+        );
+      } catch {
+        this.threeRenderer = null;
+        this.is3DEnabled = false;
+      }
+    }
+
     this.bindEvents();
     this.setupMultiplayerSync();
   }
@@ -427,6 +458,16 @@ export class AntColonyEngine {
     this.canvas.height = Math.round(this.viewHeight * dpr);
     this.ctx.resetTransform?.();
     this.ctx.scale(dpr, dpr);
+    if (this.threeRenderer) {
+      this.threeRenderer.resize(this.viewWidth, this.viewHeight);
+      this.threeRenderer.updateCameraImmediate(
+        this.cameraX,
+        this.cameraY,
+        this.cameraZoom,
+        this.viewWidth,
+        this.viewHeight
+      );
+    }
   }
 
   /**
@@ -2120,8 +2161,22 @@ export class AntColonyEngine {
     this.setZoom(this.cameraZoom * 0.8, this.viewWidth / 2, this.viewHeight / 2);
   }
 
+  public getCameraViewPreset(): CameraViewPreset {
+    return this.threeRenderer?.getCameraViewPreset() ?? 'tactical';
+  }
+
+  public toggleCameraViewPreset(): CameraViewPreset {
+    return this.threeRenderer?.toggleCameraViewPreset() ?? 'tactical';
+  }
+
+  public async loadCustom3DModel(key: string, url: string, targetHeight?: number): Promise<void> {
+    if (!this.threeRenderer) return;
+    await this.threeRenderer.loadCustomGlbModel(key, url, targetHeight);
+  }
+
   public setZoom(newZoom: number, focalX: number = this.viewWidth / 2, focalY: number = this.viewHeight / 2) {
-    const clampedZoom = Math.max(0.45, Math.min(1.6, newZoom));
+    const maxZoom = this.is3DEnabled ? 2.2 : 1.6;
+    const clampedZoom = Math.max(0.45, Math.min(maxZoom, newZoom));
     const worldBefore = this.screenToWorld(focalX, focalY);
 
     this.cameraZoom = clampedZoom;
@@ -2133,13 +2188,34 @@ export class AntColonyEngine {
   }
 
   public screenToWorld(sx: number, sy: number): { x: number; y: number } {
+    if (this.threeRenderer) {
+      this.threeRenderer.updateCameraImmediate(
+        this.cameraX,
+        this.cameraY,
+        this.cameraZoom,
+        this.viewWidth,
+        this.viewHeight
+      );
+      return this.threeRenderer.screenToWorld(sx, sy);
+    }
     return {
       x: this.cameraX + sx / this.cameraZoom,
       y: this.cameraY + sy / this.cameraZoom,
     };
   }
 
-  public worldToScreen(wx: number, wy: number): { x: number; y: number } {
+  public worldToScreen(wx: number, wy: number, heightY: number = 0): { x: number; y: number } {
+    if (this.threeRenderer) {
+      this.threeRenderer.updateCameraImmediate(
+        this.cameraX,
+        this.cameraY,
+        this.cameraZoom,
+        this.viewWidth,
+        this.viewHeight
+      );
+      const p = this.threeRenderer.worldToScreen(wx, wy, heightY);
+      return { x: p.x, y: p.y };
+    }
     return {
       x: (wx - this.cameraX) * this.cameraZoom,
       y: (wy - this.cameraY) * this.cameraZoom,
@@ -2837,10 +2913,28 @@ export class AntColonyEngine {
         this.ants.forEach((a) => (a.selected = false));
       }
 
-      for (const ant of this.ants) {
-        if (ant.x >= minX && ant.x <= maxX && ant.y >= minY && ant.y <= maxY) {
-          ant.selected = true;
-          anySelected = true;
+      const screenStartX = (p1 as any).screenX as number | undefined;
+      const screenStartY = (p1 as any).screenY as number | undefined;
+      const useScreenRect = this.threeRenderer && screenStartX !== undefined && screenStartY !== undefined;
+
+      if (useScreenRect) {
+        const sMinX = Math.min(screenStartX!, this.mouseX);
+        const sMaxX = Math.max(screenStartX!, this.mouseX);
+        const sMinY = Math.min(screenStartY!, this.mouseY);
+        const sMaxY = Math.max(screenStartY!, this.mouseY);
+        for (const ant of this.ants) {
+          const sp = this.threeRenderer!.worldToScreen(ant.x, ant.y, 8);
+          if (sp.visible && sp.x >= sMinX && sp.x <= sMaxX && sp.y >= sMinY && sp.y <= sMaxY) {
+            ant.selected = true;
+            anySelected = true;
+          }
+        }
+      } else {
+        for (const ant of this.ants) {
+          if (ant.x >= minX && ant.x <= maxX && ant.y >= minY && ant.y <= maxY) {
+            ant.selected = true;
+            anySelected = true;
+          }
         }
       }
     }
@@ -3336,6 +3430,20 @@ export class AntColonyEngine {
       cancelAnimationFrame(this.animationFrameId);
       this.animationFrameId = null;
     }
+    this.threeRenderer?.cancelPendingSync();
+  }
+
+  public dispose() {
+    this.stop();
+    if (this.unbindPeerListeners) {
+      this.unbindPeerListeners();
+      this.unbindPeerListeners = null;
+    }
+    if (this.threeRenderer) {
+      this.threeRenderer.dispose();
+      this.threeRenderer = null;
+      this.is3DEnabled = false;
+    }
   }
 
   public setPaused(paused: boolean) {
@@ -3350,7 +3458,8 @@ export class AntColonyEngine {
 
     const rawDt = (time - this.lastTime) / 1000;
     this.lastTime = time;
-    const dt = Math.min(rawDt, 0.05);
+    const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+    this.lastFrameDt = dt;
 
     if (!this.isPaused) {
       if (this.hitstopTimer > 0) {
@@ -3361,7 +3470,15 @@ export class AntColonyEngine {
     }
 
     this.render();
-    this.animationFrameId = requestAnimationFrame(this.loop);
+    if (!this.isRunning) return;
+
+    if (this.threeRenderer?.isSoftwareGl) {
+      this.threeRenderer.afterDraw(() => {
+        if (this.isRunning) this.loop(performance.now());
+      });
+    } else {
+      this.animationFrameId = requestAnimationFrame(this.loop);
+    }
   };
 
   private updateSimulation(dt: number) {
@@ -5066,11 +5183,6 @@ export class AntColonyEngine {
     const ctx = this.ctx;
     const cw = this.viewWidth;
     const ch = this.viewHeight;
-    const renderState = this.getRenderState();
-
-    ctx.save();
-    ctx.fillStyle = '#070504';
-    ctx.fillRect(0, 0, cw, ch);
 
     let shakeX = 0;
     let shakeY = 0;
@@ -5078,6 +5190,86 @@ export class AntColonyEngine {
       shakeX = (Math.random() - 0.5) * this.cameraShake * 4;
       shakeY = (Math.random() - 0.5) * this.cameraShake * 4;
     }
+
+    // 3D WebGL Rendering Pipeline + Crisp Transparent 2D Tactical Overlay
+    if (this.threeRenderer) {
+      let buildPreview: {
+        type: BuildingType;
+        col: number;
+        row: number;
+        tileWidth: number;
+        tileHeight: number;
+        canBuild: boolean;
+      } | null = null;
+
+      if (this.buildMode) {
+        const cfg = BUILDING_CONFIGS[this.buildMode];
+        if (cfg) {
+          const wp = this.screenToWorld(this.mouseX, this.mouseY);
+          const tile = this.getTileAtWorld(wp.x, wp.y);
+          if (tile) {
+            const check = canPlaceBuildingOnGrid(
+              this.buildMode,
+              tile.col,
+              tile.row,
+              this.colonyResources,
+              (c, r) => this.getTile(c, r),
+              this.buildings
+            );
+            buildPreview = {
+              type: this.buildMode,
+              col: tile.col,
+              row: tile.row,
+              tileWidth: cfg.tileWidth,
+              tileHeight: cfg.tileHeight,
+              canBuild: check.canPlace,
+            };
+          }
+        }
+      }
+
+      this.threeRenderer.syncAndRender({
+        dt: this.lastFrameDt,
+        elapsedTime: this.stats.elapsedTime,
+        cameraX: this.cameraX,
+        cameraY: this.cameraY,
+        cameraZoom: this.cameraZoom,
+        viewWidth: cw,
+        viewHeight: ch,
+        shakeX,
+        shakeY,
+        mapCols: this.mapCols,
+        mapRows: this.mapRows,
+        worldWidth: this.worldWidth,
+        worldHeight: this.worldHeight,
+        mapTiles: this.mapTiles,
+        ants: this.ants,
+        enemies: this.enemies,
+        buildings: this.buildings,
+        resources: this.resources,
+        projectiles: this.projectiles,
+        particles: this.particles,
+        beacons: this.beacons,
+        pendingBuilds: this.pendingBuilds,
+        selectedBuildingId: this.selectedBuilding?.id ?? null,
+        queenType: this.queenType,
+        gameMode: this.gameMode,
+        playerTeam: this.playerTeam,
+        ctfState: this.ctfState,
+        isFogOfWarEnabled: this.isFogOfWarEnabled,
+        fogManager: this.fogManager,
+        buildPreview,
+      });
+
+      this.render3DTacticalOverlay(ctx, cw, ch, buildPreview);
+      return;
+    }
+
+    const renderState = this.getRenderState();
+
+    ctx.save();
+    ctx.fillStyle = '#070504';
+    ctx.fillRect(0, 0, cw, ch);
 
     ctx.translate(shakeX, shakeY);
     ctx.scale(this.cameraZoom, this.cameraZoom);
@@ -5151,6 +5343,216 @@ export class AntColonyEngine {
 
     // 10. Screen-Space Atmospheric Cavern Spores & Cinematic Edge Vignette
     this.gfx.renderAtmosphereOverlay(ctx, renderState);
+  }
+
+  /**
+   * Renders crisp 2D screen-space RTS tactical elements (health bars, order waypoints,
+   * selection marquee, Titan progress, CTF relic tag) projected directly over the 3D scene.
+   */
+  private render3DTacticalOverlay(
+    ctx: CanvasRenderingContext2D,
+    cw: number,
+    ch: number,
+    buildPreview: {
+      type: BuildingType;
+      col: number;
+      row: number;
+      tileWidth: number;
+      tileHeight: number;
+      canBuild: boolean;
+    } | null
+  ) {
+    const tr = this.threeRenderer;
+    if (!tr) return;
+
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.save();
+
+    // 1. Projected Health Bars for Buildings (when damaged, selected, or forging Titan)
+    for (const b of this.buildings) {
+      if (b.hp <= 0) continue;
+      const isSelected = this.selectedBuilding?.id === b.id;
+      const isDamaged = b.hp < b.maxHp;
+      if (!isSelected && !isDamaged && !b.isProducingTitan) continue;
+
+      const sp = tr.worldToScreen(b.worldX, b.worldY, b.type === 'titan_chamber' ? 68 : 42);
+      if (!sp.visible || sp.x < -80 || sp.x > cw + 80 || sp.y < -40 || sp.y > ch + 40) continue;
+
+      const barW = b.tileWidth > 1 ? 66 : 46;
+      const barH = 5;
+      const bx = sp.x - barW * 0.5;
+      const by = sp.y - 10;
+
+      ctx.fillStyle = 'rgba(10, 8, 7, 0.85)';
+      ctx.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
+      const ratio = Math.max(0, Math.min(1, b.hp / Math.max(1, b.maxHp)));
+      ctx.fillStyle = ratio > 0.5 ? '#22c55e' : ratio > 0.25 ? '#f59e0b' : '#ef4444';
+      ctx.fillRect(bx, by, barW * ratio, barH);
+
+      if (b.isProducingTitan && b.titanProductionDuration) {
+        const prog = Math.max(
+          0,
+          Math.min(1, 1 - (b.titanProductionTimer || 0) / b.titanProductionDuration)
+        );
+        ctx.fillStyle = 'rgba(10, 8, 7, 0.85)';
+        ctx.fillRect(bx - 1, by + barH + 3, barW + 2, 4);
+        ctx.fillStyle = this.queenType === 'fire' ? '#f97316' : '#818cf8';
+        ctx.fillRect(bx, by + barH + 4, barW * prog, 2);
+      }
+    }
+
+    // 2. Projected Health Bars for Ants (when selected or damaged)
+    for (const ant of this.ants) {
+      if (ant.hp <= 0) continue;
+      const isDamaged = ant.hp < ant.maxHp;
+      if (!ant.selected && !isDamaged) continue;
+
+      const isPlayerUnit = this.gameMode === 'waves' || !ant.team || ant.team === this.playerTeam;
+      if (!isPlayerUnit && this.isFogOfWarEnabled && !this.fogManager.isPositionInActiveVision(ant.x, ant.y)) {
+        continue;
+      }
+
+      const hOffset = ant.caste === 'queen' ? 38 : ant.caste === 'titan' ? 34 : 20;
+      const sp = tr.worldToScreen(ant.x, ant.y, hOffset);
+      if (!sp.visible || sp.x < -50 || sp.x > cw + 50 || sp.y < -30 || sp.y > ch + 30) continue;
+
+      const barW = ant.caste === 'queen' ? 48 : ant.caste === 'titan' ? 40 : 26;
+      const barH = ant.caste === 'queen' ? 5 : 3.5;
+      const bx = sp.x - barW * 0.5;
+      const by = sp.y - 8;
+
+      ctx.fillStyle = 'rgba(10, 8, 7, 0.85)';
+      ctx.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
+      const ratio = Math.max(0, Math.min(1, ant.hp / Math.max(1, ant.maxHp)));
+      ctx.fillStyle = ant.caste === 'queen' ? '#fbbf24' : ratio > 0.5 ? '#34d399' : ratio > 0.25 ? '#f59e0b' : '#f43f5e';
+      ctx.fillRect(bx, by, barW * ratio, barH);
+
+      if (ant.caste === 'queen' && ant.maxEnergy) {
+        const eRatio = Math.max(0, Math.min(1, (ant.energy || 0) / ant.maxEnergy));
+        ctx.fillStyle = 'rgba(10, 8, 7, 0.8)';
+        ctx.fillRect(bx - 1, by + barH + 2, barW + 2, 3);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(bx, by + barH + 2.5, barW * eRatio, 2);
+      }
+    }
+
+    // 3. Projected Health Bars for Visible Enemies
+    for (const enemy of this.enemies) {
+      if (enemy.hp <= 0) continue;
+      if (this.isFogOfWarEnabled && enemy.fogTarget && !enemy.fogTarget.isVisible) continue;
+      const isBoss =
+        enemy.type === 'beetle_boss' || enemy.type === 'mantis_boss' || enemy.type === 'termite_queen';
+      if (!isBoss && enemy.hp >= enemy.maxHp) continue;
+
+      const sp = tr.worldToScreen(enemy.x, enemy.y, isBoss ? 44 : 22);
+      if (!sp.visible || sp.x < -60 || sp.x > cw + 60 || sp.y < -30 || sp.y > ch + 30) continue;
+
+      const barW = isBoss ? 56 : 28;
+      const barH = isBoss ? 5 : 3.5;
+      const bx = sp.x - barW * 0.5;
+      const by = sp.y - 8;
+      ctx.fillStyle = 'rgba(10, 8, 7, 0.88)';
+      ctx.fillRect(bx - 1, by - 1, barW + 2, barH + 2);
+      const ratio = Math.max(0, Math.min(1, enemy.hp / Math.max(1, enemy.maxHp)));
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillRect(bx, by, barW * ratio, barH);
+    }
+
+    // 4. Projected Tactical Waypoint Lines for Selected Units
+    for (const ant of this.ants) {
+      if (!ant.selected || ant.hp <= 0) continue;
+      const points: Array<{ x: number; y: number; color: string }> = [];
+      if (ant.targetPos) {
+        const c =
+          ant.commandMode === 'attack_move'
+            ? '#f43f5e'
+            : ant.commandMode === 'patrol'
+              ? '#38bdf8'
+              : ant.commandMode === 'build'
+                ? '#f59e0b'
+                : '#34d399';
+        points.push({ x: ant.targetPos.x, y: ant.targetPos.y, color: c });
+      }
+      if (ant.orderQueue && ant.orderQueue.length > 0) {
+        for (const o of ant.orderQueue) {
+          if (o.targetPos) {
+            points.push({
+              x: o.targetPos.x,
+              y: o.targetPos.y,
+              color: o.type === 'attack_move' || o.type === 'attack' ? '#fb7185' : '#38bdf8',
+            });
+          }
+        }
+      }
+      if (points.length === 0) continue;
+
+      let prev = tr.worldToScreen(ant.x, ant.y, 4);
+      ctx.setLineDash([5, 5]);
+      ctx.lineWidth = 1.75;
+      for (const wp of points) {
+        const next = tr.worldToScreen(wp.x, wp.y, 4);
+        if (prev.visible && next.visible) {
+          ctx.strokeStyle = wp.color;
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(next.x, next.y);
+          ctx.stroke();
+
+          ctx.fillStyle = wp.color;
+          ctx.beginPath();
+          ctx.arc(next.x, next.y, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        prev = next;
+      }
+      ctx.setLineDash([]);
+    }
+
+    // 5. Build Placement Tag over 3D Ghost
+    if (buildPreview) {
+      const cfg = BUILDING_CONFIGS[buildPreview.type];
+      const cx = (buildPreview.col + buildPreview.tileWidth * 0.5) * TILE_SIZE;
+      const cy = (buildPreview.row + buildPreview.tileHeight * 0.5) * TILE_SIZE;
+      const sp = tr.worldToScreen(cx, cy, 36);
+      if (sp.visible && cfg) {
+        const label = buildPreview.canBuild ? `${cfg.name} · OK` : `${cfg.name} · Bloqué`;
+        ctx.font = 'bold 11px monospace';
+        const tw = ctx.measureText(label).width + 14;
+        ctx.fillStyle = 'rgba(12, 9, 7, 0.9)';
+        ctx.fillRect(sp.x - tw * 0.5, sp.y - 16, tw, 20);
+        ctx.strokeStyle = buildPreview.canBuild ? '#34d399' : '#f43f5e';
+        ctx.lineWidth = 1.2;
+        ctx.strokeRect(sp.x - tw * 0.5, sp.y - 16, tw, 20);
+        ctx.fillStyle = buildPreview.canBuild ? '#a7f3d0' : '#fecdd3';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, sp.x, sp.y - 2);
+      }
+    }
+
+    // 6. Crisp Screen-Space Box Selection Marquee
+    if (this.isMouseDownLeft && this.boxSelectStart) {
+      const sx0 = (this.boxSelectStart as any).screenX as number | undefined;
+      const sy0 = (this.boxSelectStart as any).screenY as number | undefined;
+      const startPt =
+        sx0 !== undefined && sy0 !== undefined
+          ? { x: sx0, y: sy0 }
+          : tr.worldToScreen(this.boxSelectStart.x, this.boxSelectStart.y, 0);
+
+      const minX = Math.min(startPt.x, this.mouseX);
+      const minY = Math.min(startPt.y, this.mouseY);
+      const w = Math.abs(this.mouseX - startPt.x);
+      const h = Math.abs(this.mouseY - startPt.y);
+
+      if (w > 4 || h > 4) {
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+        ctx.fillRect(minX, minY, w, h);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(minX, minY, w, h);
+      }
+    }
+
+    ctx.restore();
   }
 
   private renderCTFFlag(ctx: CanvasRenderingContext2D) {

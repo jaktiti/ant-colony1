@@ -64,6 +64,7 @@ import {
   Dna,
   Navigation,
   Repeat,
+  Video,
 } from 'lucide-react';
 
 interface HUDProps {
@@ -192,6 +193,9 @@ export const HUD: React.FC<HUDProps> = ({
   const [showMobileMinimap, setShowMobileMinimap] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [isFogActive, setIsFogActive] = useState<boolean>(engine?.isFogOfWarEnabled ?? true);
+  const [cameraPreset, setCameraPreset] = useState<'tactical' | 'cinematic'>(
+    engine?.getCameraViewPreset?.() ?? 'tactical'
+  );
   const [isShiftQueueActive, setIsShiftQueueActive] = useState<boolean>(false);
   const lastCasteClickRef = useRef<{ key: string; time: number }>({ key: '', time: 0 });
 
@@ -248,6 +252,12 @@ export const HUD: React.FC<HUDProps> = ({
     if (!engine) return;
     engine.isFogOfWarEnabled = !engine.isFogOfWarEnabled;
     setIsFogActive(engine.isFogOfWarEnabled);
+  };
+
+  const toggleCameraAngle = () => {
+    if (!engine) return;
+    const next = engine.toggleCameraViewPreset();
+    setCameraPreset(next);
   };
 
   const handleToggleShift = () => {
@@ -1170,6 +1180,21 @@ export const HUD: React.FC<HUDProps> = ({
               </span>
             )}
             <kbd className="text-[10px] font-mono text-amber-300/90">[T]</kbd>
+          </button>
+
+          <button
+            tabIndex={-1}
+            onClick={blurThen(toggleCameraAngle)}
+            className={`px-2 py-1.5 rounded-lg border text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer transition-colors shadow whitespace-nowrap ${
+              cameraPreset === 'cinematic'
+                ? 'bg-sky-950/92 hover:bg-sky-900/95 border-sky-400/80 text-sky-100'
+                : 'bg-[#0e0a08]/94 hover:bg-[#1a130e] border-amber-700/60 text-amber-200'
+            }`}
+            title="Basculer l'angle de la caméra 3D (Tactique 62° / Cinématique 40°)"
+            aria-label="Angle caméra 3D"
+          >
+            <Video className="w-3.5 h-3.5 shrink-0" />
+            <span>{cameraPreset === 'cinematic' ? '3D Cinéma' : '3D Tactique'}</span>
           </button>
 
           <button
