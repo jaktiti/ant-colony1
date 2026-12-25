@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   prepare-release:
-    name: Vérifier version & préparer la Release
+    name: Vérifier version & créer la Release
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
@@ -40,7 +40,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Detect version bump & create draft GitHub Release if needed
+      - name: Detect version bump & publish GitHub Release tag immediately
         id: check
         shell: bash
         env:
@@ -97,14 +97,17 @@ jobs:
             fi
           fi
 
+          # Create a real non-draft Release + tag immediately so gh release upload works 100% reliably across parallel jobs
           if [[ "${SHOULD_BUILD}" == "true" && "${SHOULD_PUBLISH}" == "true" ]]; then
-            if ! gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+              gh release edit "${TAG_NAME}" --draft=false --latest || true
+            else
               gh release create "${TAG_NAME}" \
-                --draft \
                 --target "${GITHUB_SHA}" \
                 --title "Ant Colony ${TAG_NAME}" \
+                --latest \
                 --generate-notes
-              echo "Created draft GitHub Release ${TAG_NAME}."
+              echo "Created published GitHub Release ${TAG_NAME}."
             fi
           fi
 
@@ -137,14 +140,13 @@ jobs:
         run: |
           const fs = require('fs');
 
+          // Always sync desktop-release.config.json to the actual repository building this app
           const cfgPath = 'desktop-release.config.json';
           const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-          if (!cfg.githubOwner || cfg.githubOwner === 'REMPLACER_PAR_TON_PSEUDO_GITHUB') {
-            cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
-            cfg.githubRepo = process.env.GITHUB_REPO_NAME;
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
-            console.log(`Auto-configured GitHub feed: ${cfg.githubOwner}/${cfg.githubRepo}`);
-          }
+          cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
+          cfg.githubRepo = process.env.GITHUB_REPO_NAME;
+          fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+          console.log(`Synced GitHub feed: ${cfg.githubOwner}/${cfg.githubRepo}`);
 
           const targetVersion = (process.env.TARGET_VERSION || '').trim();
           if (targetVersion && /^\d+\.\d+\.\d+/.test(targetVersion)) {
@@ -170,27 +172,63 @@ jobs:
           GITHUB_REPO: ${{ github.event.repository.name }}
         run: ELECTRON_BUILD=true npm run build
 
-      - name: Build Windows .exe Installer + Portable & Upload to Release
+      - name: Build Windows .exe Installer + Portable & Ensure latest.yml
+        shell: node {0}
+        env:
+          GITHUB_OWNER: ${{ github.repository_owner }}
+          GITHUB_REPO: ${{ github.event.repository.name }}
+          TARGET_VERSION: ${{ needs.prepare-release.outputs.version }}
+        run: |
+          const { execSync } = require('child_process');
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+
+          execSync('npx electron-builder --win --config electron-builder.config.cjs --publish never', { stdio: 'inherit' });
+
+          // Guarantee release/latest.yml exists with valid SHA-512 so electron-updater works 100% of the time
+          const releaseDir = path.resolve('release');
+          const latestYmlPath = path.join(releaseDir, 'latest.yml');
+          const version = process.env.TARGET_VERSION || JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
+          const files = fs.readdirSync(releaseDir);
+          const setupExe = files.find((f) => /setup.*\.exe$/i.test(f)) || files.find((f) => /\.exe$/i.test(f));
+
+          if (!fs.existsSync(latestYmlPath) && setupExe) {
+            const exePath = path.join(releaseDir, setupExe);
+            const buf = fs.readFileSync(exePath);
+            const sha512 = crypto.createHash('sha512').update(buf).digest('base64');
+            const yml = [
+              `version: ${version}`,
+              `files:`,
+              `  - url: ${setupExe}`,
+              `    sha512: ${sha512}`,
+              `    size: ${buf.length}`,
+              `path: ${setupExe}`,
+              `sha512: ${sha512}`,
+              `releaseDate: '${new Date().toISOString()}'`,
+              '',
+            ].join('\n');
+            fs.writeFileSync(latestYmlPath, yml, 'utf8');
+            console.log(`Generated release/latest.yml for ${setupExe} (${buf.length} bytes).`);
+          }
+
+      - name: Upload Windows .exe + latest.yml to GitHub Release
+        if: needs.prepare-release.outputs.should_publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          GITHUB_OWNER: ${{ github.repository_owner }}
-          GITHUB_REPO: ${{ github.event.repository.name }}
-          SHOULD_PUBLISH: ${{ needs.prepare-release.outputs.should_publish }}
           TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
-          if [[ "${SHOULD_PUBLISH}" == "true" ]]; then
-            npx electron-builder --win --config electron-builder.config.cjs --publish always
-            # Guarantee all generated Windows files (Setup, Portable, latest.yml, blockmap) are attached to the Release
-            for f in release/*.exe release/latest.yml release/*.blockmap; do
-              if [[ -f "$f" ]]; then
-                gh release upload "${TAG_NAME}" "$f" --clobber || true
-              fi
-            done
-          else
-            npx electron-builder --win --config electron-builder.config.cjs --publish never
+          set -euo pipefail
+          shopt -s nullglob
+          FILES=(release/*.exe release/latest.yml release/*.blockmap)
+          if [[ ${#FILES[@]} -eq 0 ]]; then
+            echo "No Windows release files found!"
+            exit 1
           fi
+          gh release upload "${TAG_NAME}" "${FILES[@]}" --clobber
+          gh release edit "${TAG_NAME}" --draft=false --latest || true
 
       - name: Upload Windows .exe artifacts (always downloadable from Actions tab)
         uses: actions/upload-artifact@v4
@@ -235,11 +273,9 @@ jobs:
 
           const cfgPath = 'desktop-release.config.json';
           const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-          if (!cfg.githubOwner || cfg.githubOwner === 'REMPLACER_PAR_TON_PSEUDO_GITHUB') {
-            cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
-            cfg.githubRepo = process.env.GITHUB_REPO_NAME;
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
-          }
+          cfg.githubOwner = process.env.GITHUB_REPO_OWNER;
+          cfg.githubRepo = process.env.GITHUB_REPO_NAME;
+          fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
 
           const pkgPath = 'package.json';
           const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -363,20 +399,4 @@ jobs:
           TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
           gh release upload "${TAG_NAME}" "release/Ant-Colony-Android-${APP_VERSION}.apk" --clobber
-
-  publish-release:
-    name: Publier la Release GitHub
-    needs: [prepare-release, build-windows, build-android]
-    if: always() && needs.prepare-release.outputs.should_publish == 'true' && (needs.build-windows.result == 'success' || needs.build-android.result == 'success')
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Publish completed GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
-        run: |
-          gh release edit "${TAG_NAME}" --draft=false --latest
-          echo "Published GitHub Release ${TAG_NAME} as latest!"
+          gh release edit "${TAG_NAME}" --draft=false --latest || true

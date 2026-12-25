@@ -1,13 +1,15 @@
 /**
- * Ant Colony — Electron Main Process (Windows .exe + Resilient GitHub Releases Auto-Updater)
+ * Ant Colony — Electron Main Process (Windows .exe + Bulletproof GitHub Releases Auto-Updater)
  *
- * Fixes Windows networking & GitHub connectivity issues:
- * - Forces IPv4-first DNS resolution (avoids broken Windows IPv6 timeouts).
- * - Uses Chromium's native `net.fetch` (respects Windows system proxy, WinINet/WPAD & OS TLS store)
- *   to check GitHub Releases API cleanly with proper User-Agent header.
- * - Handles Portable .exe builds (no app-update.yml) and repos without a published release yet (404)
- *   gracefully instead of locking the player on an error screen.
- * - Cleans up `Origin: null` headers from `file://` renderer requests so PeerJS / WebRTC / Internet APIs work smoothly.
+ * Guarantees reliable update detection & download on Windows:
+ * 1. Forces IPv4-first DNS resolution (avoids Windows IPv6 timeouts).
+ * 2. Queries GitHub Releases via Chromium's native `net.fetch` (respects Windows proxy, WinINet/WPAD & OS TLS):
+ *    - Primary: GitHub API `/releases/latest`
+ *    - Fallback 1: GitHub API `/releases?per_page=5` (finds latest non-draft release even if prerelease)
+ *    - Fallback 2: `https://github.com/{owner}/{repo}/releases/latest` redirect (zero API rate-limit!)
+ * 3. Downloads the new Windows `.exe` via `electron-updater` OR seamlessly falls back to
+ *    streaming the `.exe` directly with Chromium `net.fetch` into temp folder and launching it!
+ * 4. Cleans up `Origin: null` headers from `file://` renderer requests so PeerJS / WebRTC / Internet work smoothly.
  */
 
 const path = require('path');
@@ -72,6 +74,8 @@ const isPortableBuild = Boolean(process.env.PORTABLE_EXECUTABLE_FILE);
 let mainWindow = null;
 let autoUpdater = null;
 let recheckTimer = null;
+let directDownloadPath = null;
+let isDirectDownloading = false;
 
 /** @type {import('../src/game/desktopUpdater').DesktopUpdateState} */
 let updateState = {
@@ -117,18 +121,9 @@ function formatReleaseNotes(notes) {
   return null;
 }
 
-/**
- * Queries GitHub Releases API via Chromium's `net.fetch` (obeys Windows system proxy,
- * WinINet/WPAD settings, Windows TLS certificates, and IPv4 fallback cleanly).
- */
-async function fetchLatestGitHubRelease() {
-  const owner = encodeURIComponent(releaseConfig.githubOwner);
-  const repo = encodeURIComponent(releaseConfig.githubRepo);
-  const url = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
-
+async function fetchJsonWithTimeout(url, timeoutMs = 12000) {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await net.fetch(url, {
       method: 'GET',
@@ -139,21 +134,94 @@ async function fetchLatestGitHubRelease() {
       },
       signal: controller.signal,
     });
-
-    if (res.status === 404) {
-      return { notFound: true, payload: null };
-    }
-    if (!res.ok) {
-      throw new Error(`GitHub API HTTP ${res.status}`);
-    }
-    const payload = await res.json();
-    return { notFound: false, payload };
+    return res;
   } finally {
-    clearTimeout(timeout);
+    clearTimeout(timer);
   }
 }
 
-function resolveWindowsDownloadUrl(release) {
+/**
+ * Queries GitHub Releases via Chromium's native `net.fetch`:
+ * 1. `/releases/latest` API
+ * 2. Fallback `/releases?per_page=5` API (catches prereleases / non-latest tagged releases)
+ * 3. Fallback `https://github.com/{owner}/{repo}/releases/latest` web redirect (immune to API 60 req/hr rate limit!)
+ */
+async function fetchLatestGitHubRelease() {
+  const owner = encodeURIComponent(releaseConfig.githubOwner);
+  const repo = encodeURIComponent(releaseConfig.githubRepo);
+
+  // 1. Primary API: /releases/latest
+  try {
+    const res = await fetchJsonWithTimeout(`https://api.github.com/repos/${owner}/${repo}/releases/latest`);
+    if (res.ok) {
+      const payload = await res.json();
+      if (payload && (payload.tag_name || payload.name)) {
+        return { notFound: false, payload };
+      }
+    }
+
+    // 2. Fallback API: /releases?per_page=5 (in case latest is marked pre-release or /latest returned 404)
+    if (res.status === 404) {
+      const listRes = await fetchJsonWithTimeout(`https://api.github.com/repos/${owner}/${repo}/releases?per_page=5`);
+      if (listRes.ok) {
+        const list = await listRes.json();
+        if (Array.isArray(list)) {
+          const valid = list.find((r) => r && !r.draft && (r.tag_name || r.name));
+          if (valid) {
+            return { notFound: false, payload: valid };
+          }
+          return { notFound: true, payload: null };
+        }
+      }
+    }
+
+    // 3. Fallback web redirect (works even when GitHub API returns 403 rate-limit on shared Wi-Fi/NAT!)
+    const webRes = await fetchJsonWithTimeout(
+      `https://github.com/${owner}/${repo}/releases/latest`,
+      12000
+    );
+    if (webRes.ok && webRes.url) {
+      const tagMatch = webRes.url.match(/\/releases\/tag\/([^/?#]+)/i);
+      if (tagMatch && tagMatch[1]) {
+        const tagName = decodeURIComponent(tagMatch[1]);
+        const ver = tagName.replace(/^v/i, '');
+        const exeName = isPortableBuild
+          ? `Ant-Colony-Portable-${ver}.exe`
+          : `Ant-Colony-Setup-${ver}.exe`;
+        return {
+          notFound: false,
+          payload: {
+            tag_name: tagName,
+            name: tagName,
+            html_url: webRes.url,
+            body: '',
+            assets: [
+              {
+                name: exeName,
+                browser_download_url: `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tagName)}/${encodeURIComponent(exeName)}`,
+              },
+            ],
+          },
+        };
+      }
+      // Redirected to /releases (meaning repo is public, no published release exists yet)
+      if (/\/releases\/?$/i.test(webRes.url)) {
+        return { notFound: true, payload: null };
+      }
+    }
+
+    if (res.status === 404) {
+      throw new Error(
+        `Release introuvable sur ${releaseConfig.githubOwner}/${releaseConfig.githubRepo} (HTTP 404 — vérifie que le dépôt est Public et que la Release est publiée).`
+      );
+    }
+    throw new Error(`GitHub API HTTP ${res.status}`);
+  } catch (err) {
+    throw err;
+  }
+}
+
+function resolveWindowsDownloadUrl(release, latestVersion) {
   const assets = Array.isArray(release && release.assets) ? release.assets : [];
   const preferred = assets.find((a) =>
     isPortableBuild
@@ -161,12 +229,141 @@ function resolveWindowsDownloadUrl(release) {
       : /setup.*\.exe$/i.test(a.name || '')
   );
   const anyExe = assets.find((a) => /\.exe$/i.test(a.name || ''));
+  if (preferred && preferred.browser_download_url) return preferred.browser_download_url;
+  if (anyExe && anyExe.browser_download_url) return anyExe.browser_download_url;
+
+  // Fallback constructed URL if assets array was empty
+  if (latestVersion) {
+    const tag = (release && release.tag_name) || `v${latestVersion}`;
+    const file = isPortableBuild
+      ? `Ant-Colony-Portable-${latestVersion}.exe`
+      : `Ant-Colony-Setup-${latestVersion}.exe`;
+    return `https://github.com/${releaseConfig.githubOwner}/${releaseConfig.githubRepo}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(file)}`;
+  }
+
   return (
-    (preferred && preferred.browser_download_url) ||
-    (anyExe && anyExe.browser_download_url) ||
     (release && release.html_url) ||
     `https://github.com/${releaseConfig.githubOwner}/${releaseConfig.githubRepo}/releases/latest`
   );
+}
+
+/**
+ * Direct Windows `.exe` streaming downloader using Chromium's `net.fetch`.
+ * Works reliably on ALL Windows installations (Setup & Portable, proxy/VPN, missing latest.yml).
+ */
+async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
+  if (isDirectDownloading || !downloadUrl || !/\.exe(\?|$)/i.test(downloadUrl)) {
+    return false;
+  }
+  isDirectDownloading = true;
+  directDownloadPath = null;
+
+  try {
+    broadcastUpdateState({
+      status: 'downloading',
+      latestVersion,
+      downloadUrl,
+      percent: 1,
+      transferred: 0,
+      total: 0,
+      bytesPerSecond: 0,
+      errorMessage: null,
+    });
+
+    const res = await net.fetch(downloadUrl, {
+      method: 'GET',
+      headers: {
+        'User-Agent': `Ant-Colony-Desktop/${app.getVersion()}`,
+        Accept: 'application/octet-stream',
+      },
+    });
+
+    if (!res.ok || !res.body) {
+      throw new Error(`Téléchargement HTTP ${res.status}`);
+    }
+
+    const totalBytes = Number(res.headers.get('content-length')) || 0;
+    const fileName = isPortableBuild
+      ? `Ant-Colony-Portable-${latestVersion}.exe`
+      : `Ant-Colony-Setup-${latestVersion}.exe`;
+    const destPath = path.join(app.getPath('temp'), fileName);
+    const tmpPath = `${destPath}.download`;
+
+    const writer = fs.createWriteStream(tmpPath);
+    const reader = res.body.getReader();
+
+    let transferred = 0;
+    let lastEmit = Date.now();
+    let lastBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const buf = Buffer.from(value);
+        if (!writer.write(buf)) {
+          await new Promise((resolve) => writer.once('drain', resolve));
+        }
+        transferred += buf.length;
+
+        const now = Date.now();
+        if (now - lastEmit >= 220) {
+          const dtSec = Math.max(0.05, (now - lastEmit) / 1000);
+          const bps = Math.round((transferred - lastBytes) / dtSec);
+          const pct = totalBytes > 0 ? Math.min(99, (transferred / totalBytes) * 100) : Math.min(95, (transferred / (90 * 1024 * 1024)) * 100);
+          broadcastUpdateState({
+            status: 'downloading',
+            percent: pct,
+            transferred,
+            total: totalBytes || transferred,
+            bytesPerSecond: bps,
+          });
+          lastEmit = now;
+          lastBytes = transferred;
+        }
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      writer.on('finish', resolve);
+      writer.on('error', reject);
+      writer.end();
+    });
+
+    if (fs.existsSync(destPath)) {
+      try {
+        fs.unlinkSync(destPath);
+      } catch {
+        // Ignore if busy
+      }
+    }
+    fs.renameSync(tmpPath, destPath);
+    directDownloadPath = destPath;
+
+    broadcastUpdateState({
+      status: 'downloaded',
+      latestVersion,
+      percent: 100,
+      transferred,
+      total: totalBytes || transferred,
+      bytesPerSecond: 0,
+      errorMessage: null,
+    });
+    return true;
+  } catch (err) {
+    console.error('[Updater] Direct .exe download failed:', err);
+    // Keep status 'available' with working downloadUrl button so user can grab it via browser
+    broadcastUpdateState({
+      status: 'available',
+      latestVersion,
+      downloadUrl,
+      percent: 0,
+      errorMessage: null,
+    });
+    return false;
+  } finally {
+    isDirectDownloading = false;
+  }
 }
 
 function setupNetworkCompatibility() {
@@ -187,7 +384,6 @@ function setupNetworkCompatibility() {
     callback({ requestHeaders: headers });
   });
 
-  // Allow standard game permissions cleanly
   ses.setPermissionRequestHandler((_webContents, permission, callback) => {
     const allowed = ['media', 'audioCapture', 'fullscreen', 'pointerLock', 'clipboard-sanitized-write'];
     callback(allowed.includes(permission));
@@ -230,30 +426,19 @@ function setupAutoUpdater() {
         releaseType: 'release',
       });
 
-      autoUpdater.on('checking-for-update', () => {
-        broadcastUpdateState({ status: 'checking', errorMessage: null });
-      });
-
       autoUpdater.on('update-available', (info) => {
+        if (isDirectDownloading) return;
         broadcastUpdateState({
           status: 'available',
-          latestVersion: info && info.version ? info.version : null,
-          releaseNotes: formatReleaseNotes(info && info.releaseNotes),
+          latestVersion: info && info.version ? info.version : updateState.latestVersion,
+          releaseNotes: formatReleaseNotes(info && info.releaseNotes) || updateState.releaseNotes,
           percent: 0,
           errorMessage: null,
         });
       });
 
-      autoUpdater.on('update-not-available', (info) => {
-        broadcastUpdateState({
-          status: 'up_to_date',
-          latestVersion: info && info.version ? info.version : updateState.currentVersion,
-          percent: 100,
-          errorMessage: null,
-        });
-      });
-
       autoUpdater.on('download-progress', (progress) => {
+        if (isDirectDownloading) return;
         broadcastUpdateState({
           status: 'downloading',
           percent: Math.max(0, Math.min(100, Number(progress.percent) || 0)),
@@ -265,6 +450,7 @@ function setupAutoUpdater() {
       });
 
       autoUpdater.on('update-downloaded', (info) => {
+        directDownloadPath = null;
         broadcastUpdateState({
           status: 'downloaded',
           latestVersion: info && info.version ? info.version : updateState.latestVersion,
@@ -275,25 +461,21 @@ function setupAutoUpdater() {
       });
 
       autoUpdater.on('error', (err) => {
-        console.error('[Updater] electron-updater error:', err);
-        const msg = err && err.message ? String(err.message) : '';
-        // If no release / latest.yml exists yet on GitHub, treat as up_to_date rather than blocking!
-        if (/404|No published versions|Cannot find latest\.yml/i.test(msg)) {
-          broadcastUpdateState({
-            status: 'up_to_date',
-            latestVersion: updateState.currentVersion,
-            percent: 100,
-            errorMessage: null,
-          });
-          return;
+        console.warn('[Updater] electron-updater error, falling back to Chromium direct downloader:', err && err.message);
+        // CRITICAL: Never wipe a known newer version back to 'up_to_date'!
+        // Seamlessly fall back to Chromium net.fetch direct .exe download!
+        if (
+          updateState.latestVersion &&
+          compareSemver(updateState.latestVersion, updateState.currentVersion) > 0 &&
+          updateState.downloadUrl &&
+          !isDirectDownloading &&
+          updateState.status !== 'downloaded'
+        ) {
+          downloadWindowsExeDirect(updateState.downloadUrl, updateState.latestVersion);
         }
-        broadcastUpdateState({
-          status: 'error',
-          errorMessage: msg.length > 180 ? `${msg.slice(0, 180)}…` : msg || 'Erreur réseau GitHub.',
-        });
       });
     } catch (err) {
-      console.warn('[Updater] Falling back to Chromium net.fetch GitHub checker:', err);
+      console.warn('[Updater] Falling back to Chromium net.fetch downloader:', err);
       autoUpdater = null;
     }
   }
@@ -309,10 +491,9 @@ function setupAutoUpdater() {
 }
 
 async function triggerUpdateCheck() {
+  if (isDirectDownloading || updateState.status === 'downloaded') return;
   broadcastUpdateState({ status: 'checking', errorMessage: null });
 
-  // Step 1: Always probe GitHub Releases via Chromium's native Windows network stack (net.fetch)
-  // so proxies, IPv4, TLS certs, 404 (no release yet), and Portable builds work reliably!
   try {
     const { notFound, payload } = await fetchLatestGitHubRelease();
     if (notFound || !payload) {
@@ -325,9 +506,10 @@ async function triggerUpdateCheck() {
       return;
     }
 
-    const latestVersion = String(payload.tag_name || payload.name || '').trim().replace(/^v/i, '') || updateState.currentVersion;
+    const latestVersion =
+      String(payload.tag_name || payload.name || '').trim().replace(/^v/i, '') || updateState.currentVersion;
     const isNewer = compareSemver(latestVersion, updateState.currentVersion) > 0;
-    const downloadUrl = resolveWindowsDownloadUrl(payload);
+    const downloadUrl = resolveWindowsDownloadUrl(payload, latestVersion);
     const releaseNotes = payload.body ? String(payload.body).trim().slice(0, 600) : null;
 
     if (!isNewer) {
@@ -342,27 +524,7 @@ async function triggerUpdateCheck() {
       return;
     }
 
-    // Newer release found! If NSIS autoUpdater is available, let it auto-download silently.
-    if (autoUpdater) {
-      broadcastUpdateState({
-        status: 'available',
-        latestVersion,
-        downloadUrl,
-        releaseNotes,
-        percent: 0,
-        errorMessage: null,
-      });
-      try {
-        await autoUpdater.checkForUpdates();
-        return;
-      } catch (err) {
-        console.warn('[Updater] autoUpdater download fallback to manual .exe link:', err);
-        // Keep status 'available' with direct downloadUrl so user can still grab the new .exe!
-        return;
-      }
-    }
-
-    // Portable .exe build: show direct download link for the newer version
+    // Newer version confirmed on GitHub!
     broadcastUpdateState({
       status: 'available',
       latestVersion,
@@ -371,13 +533,37 @@ async function triggerUpdateCheck() {
       percent: 0,
       errorMessage: null,
     });
+
+    // If NSIS autoUpdater is present, try it first; if it errors or doesn't start downloading, direct net.fetch takes over!
+    if (autoUpdater) {
+      try {
+        await autoUpdater.checkForUpdates();
+        // Give electron-updater 4 seconds to begin downloading; if still stuck at 'available', start direct Chromium download
+        setTimeout(() => {
+          if (
+            updateState.status === 'available' &&
+            !isDirectDownloading &&
+            updateState.downloadUrl &&
+            updateState.latestVersion
+          ) {
+            downloadWindowsExeDirect(updateState.downloadUrl, updateState.latestVersion);
+          }
+        }, 4000);
+        return;
+      } catch (err) {
+        console.warn('[Updater] autoUpdater failed, switching immediately to Chromium direct downloader:', err);
+      }
+    }
+
+    // Direct Chromium net.fetch download for Portable .exe or fallback
+    await downloadWindowsExeDirect(downloadUrl, latestVersion);
   } catch (err) {
-    console.error('[Updater] GitHub net.fetch failed:', err);
+    console.error('[Updater] GitHub release check failed:', err);
     const rawMsg = err && err.message ? String(err.message) : 'Impossible de joindre GitHub.';
     broadcastUpdateState({
       status: 'error',
       downloadUrl: `https://github.com/${releaseConfig.githubOwner}/${releaseConfig.githubRepo}/releases`,
-      errorMessage: rawMsg.length > 180 ? `${rawMsg.slice(0, 180)}…` : rawMsg,
+      errorMessage: rawMsg.length > 220 ? `${rawMsg.slice(0, 220)}…` : rawMsg,
     });
   }
 }
@@ -410,7 +596,6 @@ function createMainWindow() {
 
   mainWindow.setMenuBarVisibility(false);
 
-  // Open external links in default OS browser instead of inside the game window
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) {
       shell.openExternal(url);
@@ -473,9 +658,22 @@ ipcMain.handle('desktop:check-for-updates', async () => {
   await triggerUpdateCheck();
   return updateState;
 });
-ipcMain.handle('desktop:install-update', () => {
+ipcMain.handle('desktop:install-update', async () => {
+  if (directDownloadPath && fs.existsSync(directDownloadPath)) {
+    const errStr = await shell.openPath(directDownloadPath);
+    if (!errStr) {
+      setTimeout(() => app.quit(), 400);
+      return true;
+    }
+    shell.showItemInFolder(directDownloadPath);
+    return true;
+  }
   if (autoUpdater && updateState.status === 'downloaded') {
     autoUpdater.quitAndInstall(false, true);
+    return true;
+  }
+  if (updateState.downloadUrl) {
+    shell.openExternal(updateState.downloadUrl);
     return true;
   }
   return false;

@@ -67,7 +67,7 @@ module.exports = {
       provider: 'github',
       owner: githubOwner,
       repo: githubRepo,
-      releaseType: process.env.CI ? 'draft' : 'release',
+      releaseType: 'release',
     },
   ],
 };

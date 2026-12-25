@@ -221,6 +221,25 @@ export async function checkAndroidGitHubUpdate(opts: {
     );
 
     if (res.status === 404) {
+      // Fallback: check /releases list in case release is prerelease or not marked latest
+      const listRes = await fetch(
+        `https://api.github.com/repos/${encodeURIComponent(githubOwner)}/${encodeURIComponent(githubRepo)}/releases?per_page=5`,
+        {
+          headers: { Accept: 'application/vnd.github+json' },
+          cache: 'no-store',
+          signal: controller.signal,
+        }
+      );
+      if (listRes.ok) {
+        const list = (await listRes.json()) as Array<GitHubReleasePayload & { draft?: boolean }>;
+        const valid = Array.isArray(list)
+          ? list.find((r) => r && !r.draft && (r.tag_name || r.name))
+          : null;
+        if (valid) {
+          return parseGitHubReleaseForAndroid(valid, currentVersion, githubOwner, githubRepo, mandatory);
+        }
+      }
+
       // No published release yet on GitHub
       return {
         status: 'up_to_date',
