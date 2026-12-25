@@ -24,18 +24,18 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* Safe area support for iOS / notched devices */
+/* Safe area support for Android / iOS system bars & notched devices */
 .safe-top {
-  padding-top: max(8px, env(safe-area-inset-top));
+  padding-top: calc(env(safe-area-inset-top, 0px) + 8px);
 }
 .safe-bottom {
-  padding-bottom: max(8px, env(safe-area-inset-bottom));
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 8px);
 }
 .safe-left {
-  padding-left: max(8px, env(safe-area-inset-left));
+  padding-left: calc(env(safe-area-inset-left, 0px) + 8px);
 }
 .safe-right {
-  padding-right: max(8px, env(safe-area-inset-right));
+  padding-right: calc(env(safe-area-inset-right, 0px) + 8px);
 }
 
 /* Custom scrollbars for modals on touch/mobile */

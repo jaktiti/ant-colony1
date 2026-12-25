@@ -355,6 +355,59 @@ jobs:
             fs.writeFileSync(manifestPath, manifest);
           }
 
+          // Patch MainActivity.java so Android 15+ Edge-to-Edge status bar & bottom navigation bar
+          // never overlap the top/bottom game HUD toolbars
+          const mainActivityPath = path.join('android', 'app', 'src', 'main', 'java', 'com', 'antcolony', 'rts', 'MainActivity.java');
+          const mainActivityJava = [
+            'package com.antcolony.rts;',
+            '',
+            'import android.graphics.Color;',
+            'import android.os.Bundle;',
+            'import android.view.View;',
+            'import androidx.core.graphics.Insets;',
+            'import androidx.core.view.ViewCompat;',
+            'import androidx.core.view.WindowCompat;',
+            'import androidx.core.view.WindowInsetsCompat;',
+            'import androidx.core.view.WindowInsetsControllerCompat;',
+            'import com.getcapacitor.BridgeActivity;',
+            '',
+            'public class MainActivity extends BridgeActivity {',
+            '    @Override',
+            '    protected void onCreate(Bundle savedInstanceState) {',
+            '        super.onCreate(savedInstanceState);',
+            '',
+            '        int bgColor = Color.parseColor("#070504");',
+            '        getWindow().getDecorView().setBackgroundColor(bgColor);',
+            '        getWindow().setStatusBarColor(bgColor);',
+            '        getWindow().setNavigationBarColor(bgColor);',
+            '',
+            '        WindowInsetsControllerCompat controller =',
+            '            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());',
+            '        if (controller != null) {',
+            '            controller.setAppearanceLightStatusBars(false);',
+            '            controller.setAppearanceLightNavigationBars(false);',
+            '        }',
+            '',
+            '        View contentView = findViewById(android.R.id.content);',
+            '        if (contentView != null) {',
+            '            contentView.setBackgroundColor(bgColor);',
+            '            ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {',
+            '                Insets bars = windowInsets.getInsets(',
+            '                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()',
+            '                );',
+            '                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);',
+            '                return WindowInsetsCompat.CONSUMED;',
+            '            });',
+            '            ViewCompat.requestApplyInsets(contentView);',
+            '        }',
+            '    }',
+            '}',
+            '',
+          ].join('\n');
+          fs.mkdirSync(path.dirname(mainActivityPath), { recursive: true });
+          fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf8');
+          console.log('Patched MainActivity.java with Android WindowInsets safe-area padding.');
+
       - name: Compile Android .apk
         shell: bash
         env:

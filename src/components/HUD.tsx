@@ -1015,7 +1015,7 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 1. TOP PERIMETER BAR — DESKTOP (>= 1024px)                           */}
       {/* =================================================================== */}
-      <header className="hidden lg:flex items-center justify-between gap-3 px-3 pt-2.5">
+      <header className="hidden lg:flex items-center justify-between gap-3 px-3 pt-2.5 safe-top safe-left safe-right">
         {/* Left: Queen Vitality & Energy Plaque */}
         <button
           tabIndex={-1}
@@ -1260,7 +1260,7 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 2. TOP BAR — MOBILE & TABLET (< 1024px)                              */}
       {/* =================================================================== */}
-      <header className="flex lg:hidden items-center justify-between gap-1 px-2 pt-2">
+      <header className="flex lg:hidden items-center justify-between gap-1 safe-top safe-left safe-right">
         <button
           tabIndex={-1}
           onClick={blurThen(handleSelectQueenButton)}
@@ -1327,7 +1327,10 @@ export const HUD: React.FC<HUDProps> = ({
       {/* 3. CONTEXTUAL BUILD / COMMAND CURSOR / QUEEN BUILD QUEUE BANNER      */}
       {/* =================================================================== */}
       {(activeBuildConfig || commandCursor || pendingBuildsCount > 0) && (
-        <div className="pointer-events-none fixed top-14 left-1/2 -translate-x-1/2 z-30 px-3 max-w-[96vw] flex flex-col items-center gap-1.5">
+        <div
+          className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-3 max-w-[96vw] flex flex-col items-center gap-1.5"
+          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.5rem)' }}
+        >
           {activeBuildConfig && (
             <div className="pointer-events-auto flex items-center gap-3 px-3.5 py-1.5 rounded-lg bg-[#16100b]/95 border border-amber-500/80 shadow-[0_10px_28px_rgba(0,0,0,0.75)] text-xs whitespace-nowrap">
               <Hammer className="w-3.5 h-3.5 text-amber-400 shrink-0" />
@@ -1498,7 +1501,7 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 5. BOTTOM COMMAND CONSOLE — DESKTOP (>= 1024px)                      */}
       {/* =================================================================== */}
-      <footer className="hidden lg:flex items-end justify-between gap-2.5 px-3 pb-2.5">
+      <footer className="hidden lg:flex items-end justify-between gap-2.5 px-3 pb-2.5 safe-bottom safe-left safe-right">
         {/* Bottom-Left: Upgraded Tactical Minimap */}
         <Minimap
           engine={engine}
@@ -1740,7 +1743,7 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 6. MOBILE & TOUCH DOCK (< 1024px)                                    */}
       {/* =================================================================== */}
-      <footer className="flex lg:hidden flex-col gap-1.5 px-2 pb-2">
+      <footer className="flex lg:hidden flex-col gap-1.5 safe-bottom safe-left safe-right">
         {/* Floating Mobile Minimap when toggled */}
         {showMobileMinimap && (
           <div className="self-start">
