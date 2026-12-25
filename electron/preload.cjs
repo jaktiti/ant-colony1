@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('antDesktop', {
   getVersion: () => ipcRenderer.invoke('desktop:get-version'),
   getUpdateState: () => ipcRenderer.invoke('desktop:get-update-state'),
   checkForUpdates: () => ipcRenderer.invoke('desktop:check-for-updates'),
+  startDownload: () => ipcRenderer.invoke('desktop:start-download'),
   installUpdateNow: () => ipcRenderer.invoke('desktop:install-update'),
   openExternal: (url) => ipcRenderer.invoke('desktop:open-external', url),
   quitApp: () => ipcRenderer.invoke('desktop:quit-app'),

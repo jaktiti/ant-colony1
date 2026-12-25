@@ -15,6 +15,7 @@
 const path = require('path');
 const fs = require('fs');
 const dns = require('dns');
+const { spawn } = require('child_process');
 const { app, BrowserWindow, ipcMain, shell, net, session } = require('electron');
 
 // Prevent Node/Electron IPv6 DNS timeouts on Windows ISPs and routers
@@ -247,6 +248,47 @@ function resolveWindowsDownloadUrl(release, latestVersion) {
   );
 }
 
+function isValidWindowsExecutable(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size < 1024 * 1024) {
+      return false;
+    }
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(2);
+      const bytesRead = fs.readSync(fd, header, 0, 2, 0);
+      // Valid Windows PE executable starts with "MZ" (0x4D 0x5A)
+      return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function cleanupOldTempInstallers() {
+  try {
+    const tempDir = app.getPath('temp');
+    const entries = fs.readdirSync(tempDir);
+    for (const name of entries) {
+      if (/^Ant-Colony-(Setup|Portable)-.+\.exe(\.download)?$/i.test(name)) {
+        const fullPath = path.join(tempDir, name);
+        if (fullPath !== directDownloadPath) {
+          try {
+            fs.unlinkSync(fullPath);
+          } catch {
+            // Ignore locked files
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 /**
  * Direct Windows `.exe` streaming downloader using Chromium's `net.fetch`.
  * Works reliably on ALL Windows installations (Setup & Portable, proxy/VPN, missing latest.yml).
@@ -257,6 +299,7 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
   }
   isDirectDownloading = true;
   directDownloadPath = null;
+  let tmpPath = null;
 
   try {
     broadcastUpdateState({
@@ -287,7 +330,7 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
       ? `Ant-Colony-Portable-${latestVersion}.exe`
       : `Ant-Colony-Setup-${latestVersion}.exe`;
     const destPath = path.join(app.getPath('temp'), fileName);
-    const tmpPath = `${destPath}.download`;
+    tmpPath = `${destPath}.download`;
 
     const writer = fs.createWriteStream(tmpPath);
     const reader = res.body.getReader();
@@ -307,10 +350,13 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
         transferred += buf.length;
 
         const now = Date.now();
-        if (now - lastEmit >= 220) {
+        if (now - lastEmit >= 200) {
           const dtSec = Math.max(0.05, (now - lastEmit) / 1000);
           const bps = Math.round((transferred - lastBytes) / dtSec);
-          const pct = totalBytes > 0 ? Math.min(99, (transferred / totalBytes) * 100) : Math.min(95, (transferred / (90 * 1024 * 1024)) * 100);
+          const pct =
+            totalBytes > 0
+              ? Math.min(99, (transferred / totalBytes) * 100)
+              : Math.min(95, (transferred / (90 * 1024 * 1024)) * 100);
           broadcastUpdateState({
             status: 'downloading',
             percent: pct,
@@ -330,6 +376,20 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
       writer.end();
     });
 
+    broadcastUpdateState({
+      status: 'verifying',
+      latestVersion,
+      percent: 100,
+      transferred,
+      total: totalBytes || transferred,
+      bytesPerSecond: 0,
+      errorMessage: null,
+    });
+
+    if (!isValidWindowsExecutable(tmpPath)) {
+      throw new Error('Le fichier d’installation téléchargé est corrompu ou incomplet.');
+    }
+
     if (fs.existsSync(destPath)) {
       try {
         fs.unlinkSync(destPath);
@@ -338,6 +398,7 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
       }
     }
     fs.renameSync(tmpPath, destPath);
+    tmpPath = null;
     directDownloadPath = destPath;
 
     broadcastUpdateState({
@@ -352,13 +413,21 @@ async function downloadWindowsExeDirect(downloadUrl, latestVersion) {
     return true;
   } catch (err) {
     console.error('[Updater] Direct .exe download failed:', err);
-    // Keep status 'available' with working downloadUrl button so user can grab it via browser
+    if (tmpPath && fs.existsSync(tmpPath)) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore
+      }
+    }
+    const msg = err && err.message ? String(err.message) : 'Échec du téléchargement de la mise à jour.';
     broadcastUpdateState({
-      status: 'available',
+      status: 'error',
       latestVersion,
       downloadUrl,
       percent: 0,
-      errorMessage: null,
+      bytesPerSecond: 0,
+      errorMessage: msg.length > 220 ? `${msg.slice(0, 220)}…` : msg,
     });
     return false;
   } finally {
@@ -632,6 +701,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    cleanupOldTempInstallers();
     setupNetworkCompatibility();
     createMainWindow();
     setupAutoUpdater();
@@ -658,18 +728,40 @@ ipcMain.handle('desktop:check-for-updates', async () => {
   await triggerUpdateCheck();
   return updateState;
 });
+ipcMain.handle('desktop:start-download', async () => {
+  if (updateState.downloadUrl && updateState.latestVersion && !isDirectDownloading) {
+    return downloadWindowsExeDirect(updateState.downloadUrl, updateState.latestVersion);
+  }
+  await triggerUpdateCheck();
+  return true;
+});
 ipcMain.handle('desktop:install-update', async () => {
   if (directDownloadPath && fs.existsSync(directDownloadPath)) {
-    const errStr = await shell.openPath(directDownloadPath);
-    if (!errStr) {
-      setTimeout(() => app.quit(), 400);
+    broadcastUpdateState({ status: 'installing', percent: 100, errorMessage: null });
+    try {
+      const args = isPortableBuild ? [] : ['/S'];
+      const child = spawn(directDownloadPath, args, {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: !isPortableBuild,
+      });
+      child.unref();
+      setTimeout(() => app.quit(), 250);
+      return true;
+    } catch {
+      const errStr = await shell.openPath(directDownloadPath);
+      if (!errStr) {
+        setTimeout(() => app.quit(), 400);
+        return true;
+      }
+      shell.showItemInFolder(directDownloadPath);
       return true;
     }
-    shell.showItemInFolder(directDownloadPath);
-    return true;
   }
   if (autoUpdater && updateState.status === 'downloaded') {
-    autoUpdater.quitAndInstall(false, true);
+    broadcastUpdateState({ status: 'installing', percent: 100, errorMessage: null });
+    // Silent one-click NSIS update + automatic relaunch
+    autoUpdater.quitAndInstall(true, true);
     return true;
   }
   if (updateState.downloadUrl) {

@@ -344,71 +344,58 @@ jobs:
             }
           }
 
-          // Ensure network permissions in AndroidManifest.xml
+          // Ensure network & in-app APK update install permissions in AndroidManifest.xml
           const manifestPath = path.join('android', 'app', 'src', 'main', 'AndroidManifest.xml');
           let manifest = fs.readFileSync(manifestPath, 'utf8');
-          if (!manifest.includes('ACCESS_NETWORK_STATE')) {
-            manifest = manifest.replace(
-              '<uses-permission android:name="android.permission.INTERNET" />',
-              '<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'
+          const requiredPerms = [
+            'android.permission.ACCESS_NETWORK_STATE',
+            'android.permission.REQUEST_INSTALL_PACKAGES',
+          ];
+          for (const perm of requiredPerms) {
+            if (!manifest.includes(perm)) {
+              manifest = manifest.replace(
+                '<uses-permission android:name="android.permission.INTERNET" />',
+                `<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="${perm}" />`
+              );
+            }
+          }
+          fs.writeFileSync(manifestPath, manifest);
+
+          // Expose cache updates/ folder via Capacitor's FileProvider for native in-app APK installer
+          const filePathsXml = path.join('android', 'app', 'src', 'main', 'res', 'xml', 'file_paths.xml');
+          fs.mkdirSync(path.dirname(filePathsXml), { recursive: true });
+          if (fs.existsSync(filePathsXml)) {
+            let xml = fs.readFileSync(filePathsXml, 'utf8');
+            if (!xml.includes('path="updates/"')) {
+              xml = xml.replace(
+                '</paths>',
+                '    <cache-path name="ant_updates" path="updates/" />\n</paths>'
+              );
+              fs.writeFileSync(filePathsXml, xml, 'utf8');
+            }
+          } else {
+            fs.writeFileSync(
+              filePathsXml,
+              [
+                '<?xml version="1.0" encoding="utf-8"?>',
+                '<paths xmlns:android="http://schemas.android.com/apk/res/android">',
+                '    <external-path name="my_images" path="." />',
+                '    <cache-path name="ant_updates" path="updates/" />',
+                '</paths>',
+                '',
+              ].join('\n'),
+              'utf8'
             );
-            fs.writeFileSync(manifestPath, manifest);
           }
 
-          // Patch MainActivity.java so Android 15+ Edge-to-Edge status bar & bottom navigation bar
-          // never overlap the top/bottom game HUD toolbars
-          const mainActivityPath = path.join('android', 'app', 'src', 'main', 'java', 'com', 'antcolony', 'rts', 'MainActivity.java');
-          const mainActivityJava = [
-            'package com.antcolony.rts;',
-            '',
-            'import android.graphics.Color;',
-            'import android.os.Bundle;',
-            'import android.view.View;',
-            'import androidx.core.graphics.Insets;',
-            'import androidx.core.view.ViewCompat;',
-            'import androidx.core.view.WindowCompat;',
-            'import androidx.core.view.WindowInsetsCompat;',
-            'import androidx.core.view.WindowInsetsControllerCompat;',
-            'import com.getcapacitor.BridgeActivity;',
-            '',
-            'public class MainActivity extends BridgeActivity {',
-            '    @Override',
-            '    protected void onCreate(Bundle savedInstanceState) {',
-            '        super.onCreate(savedInstanceState);',
-            '',
-            '        int bgColor = Color.parseColor("#070504");',
-            '        getWindow().getDecorView().setBackgroundColor(bgColor);',
-            '        getWindow().setStatusBarColor(bgColor);',
-            '        getWindow().setNavigationBarColor(bgColor);',
-            '',
-            '        WindowInsetsControllerCompat controller =',
-            '            WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());',
-            '        if (controller != null) {',
-            '            controller.setAppearanceLightStatusBars(false);',
-            '            controller.setAppearanceLightNavigationBars(false);',
-            '        }',
-            '',
-            '        View contentView = findViewById(android.R.id.content);',
-            '        if (contentView != null) {',
-            '            contentView.setBackgroundColor(bgColor);',
-            '            ViewCompat.setOnApplyWindowInsetsListener(contentView, (view, windowInsets) -> {',
-            '                Insets bars = windowInsets.getInsets(',
-            '                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()',
-            '                );',
-            '                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);',
-            '                return WindowInsetsCompat.CONSUMED;',
-            '            });',
-            '            ViewCompat.requestApplyInsets(contentView);',
-            '        }',
-            '    }',
-            '}',
-            '',
-          ].join('\n');
-          fs.mkdirSync(path.dirname(mainActivityPath), { recursive: true });
-          fs.writeFileSync(mainActivityPath, mainActivityJava, 'utf8');
-          console.log('Patched MainActivity.java with Android WindowInsets safe-area padding.');
+          // Copy native MainActivity.java (Edge-to-Edge WindowInsets + Native In-App APK Updater Bridge)
+          const mainActivitySrc = path.join('android-native', 'MainActivity.java');
+          const mainActivityDest = path.join('android', 'app', 'src', 'main', 'java', 'com', 'antcolony', 'rts', 'MainActivity.java');
+          fs.mkdirSync(path.dirname(mainActivityDest), { recursive: true });
+          fs.copyFileSync(mainActivitySrc, mainActivityDest);
+          console.log('Installed native MainActivity.java (WindowInsets + In-App APK Updater).');
 
-      - name: Compile Android .apk
+      - name: Compile consistently signed Release Android .apk
         shell: bash
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
@@ -417,23 +404,35 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
           mkdir -p release
           chmod +x android/gradlew
 
           if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
-            echo "Building signed Release APK using repository keystore secret..."
+            echo "Building signed Release APK using repository secret keystore..."
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > android/app/release-keystore.jks
-            (cd android && ./gradlew assembleRelease \
-              -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
-              -Pandroid.injected.signing.store.password="${ANDROID_KEYSTORE_PASSWORD}" \
-              -Pandroid.injected.signing.key.alias="${ANDROID_KEY_ALIAS}" \
-              -Pandroid.injected.signing.key.password="${ANDROID_KEY_PASSWORD}")
-            cp android/app/build/outputs/apk/release/app-release.apk "release/Ant-Colony-Android-${APP_VERSION}.apk"
+            STORE_FILE="$(pwd)/android/app/release-keystore.jks"
+            STORE_PASS="${ANDROID_KEYSTORE_PASSWORD}"
+            KEY_ALIAS="${ANDROID_KEY_ALIAS}"
+            KEY_PASS="${ANDROID_KEY_PASSWORD}"
           else
-            echo "Building installable Android APK (zero-secret mode)..."
-            (cd android && ./gradlew assembleDebug)
-            cp android/app/build/outputs/apk/debug/app-debug.apk "release/Ant-Colony-Android-${APP_VERSION}.apk"
+            echo "Building consistently signed Release APK using permanent build-assets/android-release.p12..."
+            cp build-assets/android-release.p12 android/app/release-keystore.p12
+            keytool -list -keystore android/app/release-keystore.p12 -storetype PKCS12 -storepass android >/dev/null
+            STORE_FILE="$(pwd)/android/app/release-keystore.p12"
+            STORE_PASS="android"
+            KEY_ALIAS="antcolony"
+            KEY_PASS="android"
           fi
+
+          (cd android && ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="${STORE_FILE}" \
+            -Pandroid.injected.signing.store.password="${STORE_PASS}" \
+            -Pandroid.injected.signing.key.alias="${KEY_ALIAS}" \
+            -Pandroid.injected.signing.key.password="${KEY_PASS}")
+
+          cp android/app/build/outputs/apk/release/app-release.apk "release/Ant-Colony-Android-${APP_VERSION}.apk"
+          echo "Release APK ready: release/Ant-Colony-Android-${APP_VERSION}.apk"
 
       - name: Upload Android .apk artifact (always downloadable from Actions tab)
         uses: actions/upload-artifact@v4

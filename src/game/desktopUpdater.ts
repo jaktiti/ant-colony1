@@ -1,6 +1,6 @@
 /**
- * Ant Colony — Cross-Platform (Windows .exe + Android .apk) Mandatory Auto-Update Helpers
- * Shared by MandatoryUpdateOverlay and unit tests.
+ * Ant Colony — Cross-Platform (Windows .exe + Android .apk) Native Auto-Update Helpers
+ * Shared by MandatoryUpdateOverlay, Electron desktop, Capacitor Android bridge, and unit tests.
  */
 
 export type DesktopUpdateStatus =
@@ -8,7 +8,10 @@ export type DesktopUpdateStatus =
   | 'checking'
   | 'available'
   | 'downloading'
+  | 'verifying'
   | 'downloaded'
+  | 'permission_required'
+  | 'installing'
   | 'apk_update_required'
   | 'up_to_date'
   | 'error'
@@ -40,10 +43,31 @@ export interface DesktopBridge {
   getVersion: () => Promise<string>;
   getUpdateState: () => Promise<DesktopUpdateState>;
   checkForUpdates: () => Promise<DesktopUpdateState>;
+  startDownload?: () => Promise<boolean>;
   installUpdateNow: () => Promise<boolean>;
   openExternal?: (url: string) => Promise<boolean>;
   quitApp: () => Promise<void>;
   onUpdateState: (callback: (state: DesktopUpdateState) => void) => () => void;
+}
+
+export interface AndroidUpdaterBridge {
+  isAvailable: () => boolean;
+  canRequestPackageInstalls: () => boolean;
+  openUnknownSourcesSettings: () => void;
+  hasDownloadedApk: () => boolean;
+  installDownloadedApk: () => boolean;
+  cancelDownload: () => void;
+  downloadAndInstallApk: (url: string, version: string) => void;
+}
+
+export interface AndroidUpdaterProgressEventDetail {
+  status: DesktopUpdateStatus;
+  version?: string;
+  percent?: number;
+  transferred?: number;
+  total?: number;
+  bytesPerSecond?: number;
+  errorMessage?: string | null;
 }
 
 declare global {
@@ -56,6 +80,7 @@ declare global {
 
   interface Window {
     antDesktop?: DesktopBridge;
+    antAndroidUpdater?: AndroidUpdaterBridge;
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;
@@ -64,6 +89,15 @@ declare global {
 }
 
 export const PLACEHOLDER_GITHUB_OWNER = 'REMPLACER_PAR_TON_PSEUDO_GITHUB';
+
+export function hasNativeAndroidUpdater(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(window.antAndroidUpdater && window.antAndroidUpdater.isAvailable());
+  } catch {
+    return false;
+  }
+}
 
 export function getBuildMeta(): {
   version: string;
@@ -86,7 +120,11 @@ export function getBuildMeta(): {
   if (typeof window !== 'undefined') {
     if (window.antDesktop?.isDesktop) {
       runtimePlatform = 'desktop';
-    } else if (window.Capacitor?.isNativePlatform?.() || window.Capacitor?.getPlatform?.() === 'android') {
+    } else if (
+      window.antAndroidUpdater?.isAvailable?.() ||
+      window.Capacitor?.isNativePlatform?.() ||
+      window.Capacitor?.getPlatform?.() === 'android'
+    ) {
       runtimePlatform = 'android';
     }
   }
@@ -150,10 +188,12 @@ export function parseGitHubReleaseForAndroid(
   const apkAsset = (release.assets || []).find(
     (asset) => typeof asset.name === 'string' && asset.name.toLowerCase().endsWith('.apk') && asset.browser_download_url
   );
+  const tagName = release.tag_name || `v${latestVersion}`;
   const downloadUrl =
     apkAsset?.browser_download_url ||
-    release.html_url ||
-    `https://github.com/${githubOwner}/${githubRepo}/releases/latest`;
+    (latestVersion
+      ? `https://github.com/${githubOwner}/${githubRepo}/releases/download/${encodeURIComponent(tagName)}/Ant-Colony-Android-${encodeURIComponent(latestVersion)}.apk`
+      : release.html_url || `https://github.com/${githubOwner}/${githubRepo}/releases/latest`);
 
   const isNewer = compareSemver(latestVersion, currentVersion) > 0;
 
@@ -281,7 +321,7 @@ export async function checkAndroidGitHubUpdate(opts: {
       autoRestartDelaySec: 5,
       githubOwner,
       githubRepo,
-      downloadUrl: null,
+      downloadUrl: `https://github.com/${githubOwner}/${githubRepo}/releases/latest`,
       releaseNotes: null,
       errorMessage: msg.length > 160 ? `${msg.slice(0, 160)}…` : msg,
     };
@@ -296,13 +336,21 @@ export async function checkAndroidGitHubUpdate(opts: {
 export function isBlockingUpdateState(state: DesktopUpdateState | null): boolean {
   if (!state) return false;
   if (!state.mandatory) {
-    return state.status === 'downloaded';
+    return (
+      state.status === 'verifying' ||
+      state.status === 'downloaded' ||
+      state.status === 'permission_required' ||
+      state.status === 'installing'
+    );
   }
   switch (state.status) {
     case 'checking':
     case 'available':
     case 'downloading':
+    case 'verifying':
     case 'downloaded':
+    case 'permission_required':
+    case 'installing':
     case 'apk_update_required':
     case 'error':
       return true;
@@ -311,6 +359,29 @@ export function isBlockingUpdateState(state: DesktopUpdateState | null): boolean
     case 'dev_unconfigured':
     default:
       return false;
+  }
+}
+
+/**
+ * Maps update status to a 3-step progression index (0 = Check, 1 = Download, 2 = Install).
+ */
+export function getUpdaterStepIndex(status: DesktopUpdateStatus): 0 | 1 | 2 {
+  switch (status) {
+    case 'checking':
+    case 'idle':
+    case 'error':
+      return 0;
+    case 'available':
+    case 'apk_update_required':
+    case 'downloading':
+    case 'verifying':
+      return 1;
+    case 'downloaded':
+    case 'permission_required':
+    case 'installing':
+    case 'up_to_date':
+    default:
+      return 2;
   }
 }
 
@@ -338,8 +409,8 @@ export function formatTransferRate(bytesPerSecond: number): string {
 }
 
 /**
- * Optional URL preview helper (`?previewUpdate=downloading|downloaded|apk|checking|error`)
- * so the mandatory update overlay can be visually inspected in any browser.
+ * Optional URL preview helper (`?previewUpdate=downloading|downloaded|apk|android-downloading|android-permission|android-installing|checking|error`)
+ * so the native updater overlay can be visually inspected in any browser.
  */
 export function resolvePreviewUpdateState(search: string): DesktopUpdateState | null {
   const params = new URLSearchParams(search);
@@ -349,18 +420,18 @@ export function resolvePreviewUpdateState(search: string): DesktopUpdateState | 
   const base: DesktopUpdateState = {
     status: 'checking',
     platform: 'desktop',
-    currentVersion: '1.0.0',
-    latestVersion: '1.1.0',
+    currentVersion: '1.0.2',
+    latestVersion: '1.0.3',
     percent: 0,
     bytesPerSecond: 0,
     transferred: 0,
     total: 92 * 1024 * 1024,
     mandatory: true,
     autoRestartDelaySec: 5,
-    githubOwner: 'mon-compte',
-    githubRepo: 'ant-colony',
-    downloadUrl: 'https://github.com/mon-compte/ant-colony/releases/download/v1.1.0/Ant-Colony-Android-1.1.0.apk',
-    releaseNotes: 'Nouveaux contrôles StarCraft II, génération sans îlots et connexion P2P améliorée.',
+    githubOwner: 'jaktiti',
+    githubRepo: 'ant-colony1',
+    downloadUrl: 'https://github.com/jaktiti/ant-colony1/releases/download/v1.0.3/Ant-Colony-Android-1.0.3.apk',
+    releaseNotes: 'Menu principal repensé, zones sûres Android 15+ et mise à jour native intégrée.',
     errorMessage: null,
   };
 
@@ -376,10 +447,26 @@ export function resolvePreviewUpdateState(search: string): DesktopUpdateState | 
       transferred: 59 * 1024 * 1024,
     };
   }
+  if (mode === 'verifying') {
+    return {
+      ...base,
+      status: 'verifying',
+      percent: 100,
+      transferred: base.total,
+    };
+  }
   if (mode === 'downloaded') {
     return {
       ...base,
       status: 'downloaded',
+      percent: 100,
+      transferred: base.total,
+    };
+  }
+  if (mode === 'installing') {
+    return {
+      ...base,
+      status: 'installing',
       percent: 100,
       transferred: base.total,
     };
@@ -389,6 +476,38 @@ export function resolvePreviewUpdateState(search: string): DesktopUpdateState | 
       ...base,
       status: 'apk_update_required',
       platform: 'android',
+      total: 18 * 1024 * 1024,
+    };
+  }
+  if (mode === 'android-downloading') {
+    return {
+      ...base,
+      status: 'downloading',
+      platform: 'android',
+      percent: 58.6,
+      bytesPerSecond: 3.8 * 1024 * 1024,
+      transferred: 10.5 * 1024 * 1024,
+      total: 18 * 1024 * 1024,
+    };
+  }
+  if (mode === 'android-permission') {
+    return {
+      ...base,
+      status: 'permission_required',
+      platform: 'android',
+      percent: 100,
+      transferred: 18 * 1024 * 1024,
+      total: 18 * 1024 * 1024,
+    };
+  }
+  if (mode === 'android-installing') {
+    return {
+      ...base,
+      status: 'installing',
+      platform: 'android',
+      percent: 100,
+      transferred: 18 * 1024 * 1024,
+      total: 18 * 1024 * 1024,
     };
   }
   if (mode === 'error') {

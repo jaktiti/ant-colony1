@@ -52,8 +52,10 @@ module.exports = {
     ],
   },
   nsis: {
-    oneClick: false,
-    allowToChangeInstallationDirectory: true,
+    oneClick: true,
+    perMachine: false,
+    deleteAppDataOnUninstall: false,
+    runAfterFinish: true,
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
     shortcutName: releaseConfig.appName || 'Ant Colony',
