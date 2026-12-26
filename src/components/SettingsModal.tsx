@@ -4,7 +4,7 @@
  * All settings persist in localStorage and apply live to ThreeWorldRenderer, Engine, Audio & Electron/Browser.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Settings,
   Monitor,
@@ -17,6 +17,7 @@ import {
   Play,
   Check,
   AlertCircle,
+  Cpu,
 } from 'lucide-react';
 import {
   DisplayMode,
@@ -34,6 +35,7 @@ import {
   rebindHotkey,
 } from '../game/settings';
 import { sound } from '../game/audio';
+import { detectActiveGpuInfo } from '../game/gpuInfo';
 import { FantasyButton } from './FantasyButton';
 
 type SettingsTab = 'graphics' | 'gameplay' | 'keybinds';
@@ -58,6 +60,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const isDesktopHost =
     typeof window !== 'undefined' && Boolean(window.antDesktop?.isDesktop);
+  const gpuInfo = useMemo(() => detectActiveGpuInfo(), []);
 
   // Capture physical keyboard key when rebinding an action
   useEffect(() => {
@@ -249,6 +252,68 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* =============================================================== */}
           {activeTab === 'graphics' && (
             <div className="space-y-3.5">
+              {/* Detected GPU Hardware Card */}
+              <div
+                data-testid="settings-gpu-card"
+                className="p-3 rounded-lg bg-[#100c09]/95 border border-amber-900/50 flex flex-col gap-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Cpu
+                      className={`w-4 h-4 shrink-0 ${
+                        gpuInfo.vendor === 'nvidia'
+                          ? 'text-emerald-400'
+                          : gpuInfo.vendor === 'amd'
+                          ? 'text-rose-400'
+                          : gpuInfo.isHardwareAccelerated
+                          ? 'text-amber-300'
+                          : 'text-amber-500'
+                      }`}
+                    />
+                    <span className="font-display text-[11px] font-bold uppercase tracking-[0.12em] text-amber-200">
+                      Carte graphique détectée
+                    </span>
+                  </div>
+                  <span
+                    data-testid="settings-gpu-status"
+                    className={`text-[11px] font-mono font-semibold ${
+                      gpuInfo.isHardwareAccelerated
+                        ? gpuInfo.vendor === 'nvidia'
+                          ? 'text-emerald-300'
+                          : gpuInfo.vendor === 'amd'
+                          ? 'text-rose-300'
+                          : 'text-sky-300'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {gpuInfo.isHardwareAccelerated
+                      ? `${gpuInfo.vendorLabel} · Accélération GPU`
+                      : 'Rendu logiciel CPU'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 pl-6">
+                  <span
+                    data-testid="settings-gpu-name"
+                    title={gpuInfo.rawRenderer || gpuInfo.displayName}
+                    className="text-xs sm:text-sm font-mono font-bold text-amber-50 break-words"
+                  >
+                    {gpuInfo.displayName}
+                  </span>
+                  {gpuInfo.backend && (
+                    <span className="text-[11px] font-mono text-stone-400 shrink-0">
+                      {gpuInfo.backend}
+                    </span>
+                  )}
+                </div>
+
+                {!gpuInfo.isHardwareAccelerated && (
+                  <p className="text-[11px] text-stone-400 leading-snug pl-6">
+                    Sous Windows, assignez le jeu en « Haute performance » dans Paramètres &gt; Système &gt; Écran &gt; Graphiques pour forcer votre carte NVIDIA ou AMD.
+                  </p>
+                )}
+              </div>
+
               {/* Display Mode */}
               <div>
                 <div className="flex items-center justify-between gap-2 mb-2">

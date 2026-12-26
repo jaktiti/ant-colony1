@@ -195,3 +195,27 @@ test('DynamicFogTarget culls dynamic entities in UNEXPLORED and EXPLORED states,
   assert.equal(shadowTarget.fogState, FogState.EXPLORED, 'Fog state must be EXPLORED');
 });
 
+test('FogOfWarManager caches O(1) tile state and bumps fogVersion only when visibility changes or cache invalidates', () => {
+  const engine = createTestEngine();
+  const queen = engine.ants.find((a) => a.caste === 'queen' && a.team === 'red')!;
+  const manager = engine.fogManager;
+
+  const qCol = Math.floor(queen.x / TILE_SIZE);
+  const qRow = Math.floor(queen.y / TILE_SIZE);
+  assert.equal(manager.getTileFogState(qCol, qRow), FogState.VISIBLE, 'Queen tile must be VISIBLE via O(1) lookup');
+  assert.equal(manager.getTileFogState(0, 0), FogState.UNEXPLORED, 'Far corner tile must be UNEXPLORED via O(1) lookup');
+
+  const v1 = manager.fogVersion;
+  // Re-running update with identical stationary sources must not unnecessarily bump fogVersion
+  manager.update(
+    engine.getPlayerVisionSources(),
+    (x, y, r, rays) => engine.getVisionPolygon(x, y, r, rays),
+  );
+  assert.equal(manager.fogVersion, v1, 'Stationary fog update should keep fogVersion unchanged');
+
+  // Invalidating exploration cache (e.g. after wall break) must bump fogVersion
+  manager.invalidateExplorationCache();
+  assert.ok(manager.fogVersion > v1, 'invalidateExplorationCache must bump fogVersion');
+});
+
+

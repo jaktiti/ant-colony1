@@ -20,6 +20,33 @@ export interface PathNode {
   parent: PathNode | null;
 }
 
+const NEIGHBOR_OFFSETS = [
+  { dc: 1, dr: 0, cost: 1.0 },
+  { dc: -1, dr: 0, cost: 1.0 },
+  { dc: 0, dr: 1, cost: 1.0 },
+  { dc: 0, dr: -1, cost: 1.0 },
+  { dc: 1, dr: 1, cost: 1.414 },
+  { dc: -1, dr: 1, cost: 1.414 },
+  { dc: 1, dr: -1, cost: 1.414 },
+  { dc: -1, dr: -1, cost: 1.414 },
+] as const;
+
+const CONTOUR_TEST_ANGLES = [
+  0,
+  0.35,  // ~20 deg
+  -0.35,
+  0.7,   // ~40 deg
+  -0.7,
+  1.05,  // ~60 deg
+  -1.05,
+  1.4,   // ~80 deg
+  -1.4,
+  1.75,  // ~100 deg
+  -1.75,
+  2.1,   // ~120 deg
+  -2.1,
+] as const;
+
 /**
  * Returns dimensions of the map grid based on mapTiles length (supporting square 28x28, 36x36, 44x44)
  */
@@ -350,17 +377,6 @@ export function findAStarPath(
     parent: null,
   });
 
-  const neighborOffsets = [
-    { dc: 1, dr: 0, cost: 1.0 },
-    { dc: -1, dr: 0, cost: 1.0 },
-    { dc: 0, dr: 1, cost: 1.0 },
-    { dc: 0, dr: -1, cost: 1.0 },
-    { dc: 1, dr: 1, cost: 1.414 },
-    { dc: -1, dr: 1, cost: 1.414 },
-    { dc: 1, dr: -1, cost: 1.414 },
-    { dc: -1, dr: -1, cost: 1.414 },
-  ];
-
   let iterations = 0;
   const maxIterations = 800; // Cap to ensure high performance
 
@@ -399,7 +415,8 @@ export function findAStarPath(
     }
 
     // Expand neighbors
-    for (const offset of neighborOffsets) {
+    for (let oi = 0; oi < NEIGHBOR_OFFSETS.length; oi++) {
+      const offset = NEIGHBOR_OFFSETS[oi];
       const nCol = current.col + offset.dc;
       const nRow = current.row + offset.dr;
 
@@ -500,24 +517,8 @@ export function calculateContourStep(
   radius: number,
   mapTiles: MapTile[]
 ): { x: number; y: number; moved: boolean; angle: number } {
-  // Sweeping angles around target direction
-  const testAngles = [
-    0,
-    0.35,  // ~20 deg
-    -0.35,
-    0.7,   // ~40 deg
-    -0.7,
-    1.05,  // ~60 deg
-    -1.05,
-    1.4,   // ~80 deg
-    -1.4,
-    1.75,  // ~100 deg
-    -1.75,
-    2.1,   // ~120 deg
-    -2.1,
-  ];
-
-  for (const angleOffset of testAngles) {
+  for (let i = 0; i < CONTOUR_TEST_ANGLES.length; i++) {
+    const angleOffset = CONTOUR_TEST_ANGLES[i];
     const angle = targetAngle + angleOffset;
     const nx = x + Math.cos(angle) * step;
     const ny = y + Math.sin(angle) * step;
@@ -595,15 +596,20 @@ export function navigateUnitWithAvoidance(
 
   // If close to intermediate waypoint, advance to next
   const wpReachDist = Math.max(14, unit.radius + 4);
+  let advancedWaypoint = false;
   while (distToWp < wpReachDist && currentIndex < unit.pathWaypoints.length - 1) {
     currentIndex++;
     unit.pathIndex = currentIndex;
     currentWp = unit.pathWaypoints[currentIndex];
     distToWp = Math.hypot(currentWp.x - unit.x, currentWp.y - unit.y);
+    advancedWaypoint = true;
   }
 
-  // Look-ahead shortcut: if unit can see a further waypoint with clear body clearance, skip ahead
-  if (currentIndex < unit.pathWaypoints.length - 1) {
+  // Look-ahead shortcut: only check on waypoint transitions or periodic ticks (avoids 60Hz raycast spam per ant)
+  if (
+    currentIndex < unit.pathWaypoints.length - 1 &&
+    (advancedWaypoint || needsInitialPath || needsPeriodicRecalc)
+  ) {
     for (let nextIdx = unit.pathWaypoints.length - 1; nextIdx > currentIndex; nextIdx--) {
       const nextWp = unit.pathWaypoints[nextIdx];
       if (hasClearPath(unit.x, unit.y, nextWp.x, nextWp.y, unit.radius, mapTiles)) {

@@ -9,6 +9,11 @@
  *    All dynamic elements (enemy units, creeps, patrols, active animations) are culled (isVisible = false).
  * 3. ACTIVE (Zone visible) : Area currently in direct line-of-sight of friendly colony.
  *    Terrain normal and all units/buildings visible in real time.
+ *
+ * Performance Architecture:
+ * - Precomputes an O(1) `visibleGrid` (`Uint8Array`) per fog tick with spatial source deduplication
+ * - Uses a compact scaled `explorationCanvas` (<= 512px) and caches already-carved static cells
+ * - Exposes `getTileFogState(col, row)` & `fogVersion` so 3D fog & minimap require zero per-frame raycasts
  */
 
 export enum FogState {
@@ -62,11 +67,6 @@ export class DynamicFogTarget implements FogTarget {
 
 /**
  * FogOfWarManager: Centralized Fog of War coordinator.
- * Manages:
- * - Tile exploration grid (exploredGrid: Uint8Array)
- * - Persistent world-space exploration mask (explorationCanvas) for Terra Incognita
- * - Viewport-space active vision mask (activeFogCanvas) for real-time static fog carving
- * - Real-time dynamic entity visibility queries and culling
  */
 export class FogOfWarManager {
   public isEnabled: boolean = true;
@@ -79,22 +79,33 @@ export class FogOfWarManager {
   // Grid tracking explored tiles (0 = unexplored, 1 = explored)
   public exploredGrid: Uint8Array = new Uint8Array(36 * 36);
 
-  // Cached active vision sources for current simulation frame
+  // Fast O(1) active visibility grid updated each fog tick (0 = out of sight, 1 = currently visible)
+  public visibleGrid: Uint8Array = new Uint8Array(36 * 36);
+
+  // Monotonic counter bumped whenever visible/explored tiles change (used by 3D fog texture dirty-check)
+  public fogVersion: number = 1;
+
+  // Cached active vision sources for current simulation tick
   private currentVisionSources: FogVisionSource[] = [];
 
-  // Persistent World-Space Exploration Canvas (Terra Incognita)
-  // Filled with #000000 initially; vision polygons punch through with destination-out permanently
+  // Spatial cache of already-carved exploration positions so stationary units/buildings never re-rasterize
+  private carvedSourceKeys: Set<number> = new Set();
+  private dedupSourceKeys: Set<number> = new Set();
+
+  // Persistent World-Space Exploration Canvas (compact <= 512px for low RAM & instant blits)
   private explorationCanvas: HTMLCanvasElement | null = null;
   private explorationCtx: CanvasRenderingContext2D | null = null;
+  private explorationScale: number = 1;
 
-  // Dynamic Viewport-Space Active Fog Canvas (Shadow Veil + Active Holes)
-  // Refreshed each frame with 60% shadow veil; active vision punches through dynamically
+  // Dynamic Viewport-Space Active Fog Canvas (used only by 2D Canvas fallback renderer)
   private activeFogCanvas: HTMLCanvasElement | null = null;
   private activeFogCtx: CanvasRenderingContext2D | null = null;
 
-  // Dedicated Minimap Fog Canvas
+  // Compact tile-resolution Minimap Fog Canvas (cols x rows — O(tiles), zero raycasts!)
   private minimapFogCanvas: HTMLCanvasElement | null = null;
   private minimapFogCtx: CanvasRenderingContext2D | null = null;
+  private minimapFogImageData: ImageData | null = null;
+  private lastMinimapFogVersion: number = -1;
 
   // Line-of-sight checker callback provided by engine / map grid
   private losChecker: ((x1: number, y1: number, x2: number, y2: number) => boolean) | null = null;
@@ -113,24 +124,49 @@ export class FogOfWarManager {
     this.worldHeight = worldHeight;
     this.tileSize = tileSize;
     this.exploredGrid = new Uint8Array(cols * rows);
+    this.visibleGrid = new Uint8Array(cols * rows);
     this.currentVisionSources = [];
+    this.carvedSourceKeys.clear();
+    this.fogVersion++;
+    this.lastMinimapFogVersion = -1;
 
     if (typeof document !== 'undefined') {
-      // Initialize persistent world exploration canvas
+      // Scale exploration canvas to at most 512px (saves ~70MB VRAM on large/colossal maps)
+      const maxDim = Math.max(1, worldWidth, worldHeight);
+      this.explorationScale = Math.min(1, 512 / maxDim);
+      const canvasW = Math.max(1, Math.round(worldWidth * this.explorationScale));
+      const canvasH = Math.max(1, Math.round(worldHeight * this.explorationScale));
+
       if (!this.explorationCanvas) {
         this.explorationCanvas = document.createElement('canvas');
       }
-      this.explorationCanvas.width = worldWidth;
-      this.explorationCanvas.height = worldHeight;
+      this.explorationCanvas.width = canvasW;
+      this.explorationCanvas.height = canvasH;
       this.explorationCtx = this.explorationCanvas.getContext('2d');
 
       if (this.explorationCtx) {
-        // Fill explorationCanvas with 100% opaque black (Terra Incognita)
         this.explorationCtx.globalCompositeOperation = 'source-over';
         this.explorationCtx.fillStyle = '#000000';
-        this.explorationCtx.fillRect(0, 0, worldWidth, worldHeight);
+        this.explorationCtx.fillRect(0, 0, canvasW, canvasH);
       }
+
+      // Reset minimap tile-resolution fog buffer
+      this.minimapFogCanvas = document.createElement('canvas');
+      this.minimapFogCanvas.width = cols;
+      this.minimapFogCanvas.height = rows;
+      this.minimapFogCtx = this.minimapFogCanvas.getContext('2d');
+      this.minimapFogImageData = this.minimapFogCtx
+        ? this.minimapFogCtx.createImageData(cols, rows)
+        : null;
     }
+  }
+
+  /**
+   * Clears cached exploration stamps (e.g., after a wall breaks so newly opened lines of sight carve immediately).
+   */
+  public invalidateExplorationCache(): void {
+    this.carvedSourceKeys.clear();
+    this.fogVersion++;
   }
 
   /**
@@ -141,10 +177,10 @@ export class FogOfWarManager {
   }
 
   /**
-   * Updates Fog of War state for the current frame:
-   * 1. Stores active vision sources
-   * 2. Permanently carves active vision into the persistent exploration canvas
-   * 3. Updates explored tiles in exploredGrid
+   * Updates Fog of War state:
+   * 1. Stores active vision sources (spatial deduplication avoids redundant work for clumped squads)
+   * 2. Rebuilds O(1) `visibleGrid` & permanently updates `exploredGrid`
+   * 3. Incrementally carves newly visited vision polygons into the compact `explorationCanvas`
    */
   public update(
     visionSources: FogVisionSource[],
@@ -153,72 +189,120 @@ export class FogOfWarManager {
     this.currentVisionSources = visionSources;
     if (!this.isEnabled) return;
 
-    // 1. Update persistent exploration canvas and explored grid
-    if (this.explorationCtx && this.explorationCanvas) {
-      this.explorationCtx.globalCompositeOperation = 'destination-out';
-      this.explorationCtx.fillStyle = '#000000';
+    const totalTiles = this.cols * this.rows;
+    const prevVisible = this.visibleGrid;
+    // Track whether any tile visibility/exploration state actually changed to avoid needless GPU texture uploads
+    let changed = false;
 
-      for (let i = 0; i < visionSources.length; i++) {
-        const s = visionSources[i];
-        const poly = getVisionPolygon(s.x, s.y, s.radius, 48);
+    // Temporary copy-free diff: mark previous visible bits as bit 2 (2), write new visible as bit 1 (1)
+    for (let i = 0; i < totalTiles; i++) {
+      prevVisible[i] = prevVisible[i] ? 2 : 0;
+    }
+
+    this.dedupSourceKeys.clear();
+    const scale = this.explorationScale;
+    const canCarveCanvas = Boolean(this.explorationCtx && this.explorationCanvas);
+
+    if (canCarveCanvas) {
+      this.explorationCtx!.globalCompositeOperation = 'destination-out';
+      this.explorationCtx!.fillStyle = '#000000';
+    }
+
+    for (let i = 0; i < visionSources.length; i++) {
+      const s = visionSources[i];
+      // Quantize source to 24px cell + radius bucket so 20 clumped soldiers only compute once
+      const qx = Math.floor(s.x / 24);
+      const qy = Math.floor(s.y / 24);
+      const qr = Math.round(s.radius / 20);
+      const cellKey = ((qx & 0x3ff) << 16) | ((qy & 0x3ff) << 6) | (qr & 0x3f);
+
+      if (this.dedupSourceKeys.has(cellKey)) {
+        continue;
+      }
+      this.dedupSourceKeys.add(cellKey);
+
+      // 1. Incrementally carve persistent exploration canvas ONLY if this quantized source hasn't carved yet
+      if (canCarveCanvas && !this.carvedSourceKeys.has(cellKey)) {
+        this.carvedSourceKeys.add(cellKey);
+        const poly = getVisionPolygon(s.x, s.y, s.radius, 36);
         if (poly.length > 2) {
-          this.explorationCtx.beginPath();
-          this.explorationCtx.moveTo(poly[0].x, poly[0].y);
+          const eCtx = this.explorationCtx!;
+          eCtx.beginPath();
+          eCtx.moveTo(poly[0].x * scale, poly[0].y * scale);
           for (let p = 1; p < poly.length; p++) {
-            this.explorationCtx.lineTo(poly[p].x, poly[p].y);
+            eCtx.lineTo(poly[p].x * scale, poly[p].y * scale);
           }
-          this.explorationCtx.closePath();
-          this.explorationCtx.fill();
-        }
-
-        // Mark tiles within vision radius as explored in grid
-        const minC = Math.max(0, Math.floor((s.x - s.radius) / this.tileSize));
-        const maxC = Math.min(this.cols - 1, Math.floor((s.x + s.radius) / this.tileSize));
-        const minR = Math.max(0, Math.floor((s.y - s.radius) / this.tileSize));
-        const maxR = Math.min(this.rows - 1, Math.floor((s.y + s.radius) / this.tileSize));
-
-        const radiusSq = s.radius * s.radius;
-        for (let r = minR; r <= maxR; r++) {
-          const tileCenterY = r * this.tileSize + this.tileSize / 2;
-          for (let c = minC; c <= maxC; c++) {
-            const tileCenterX = c * this.tileSize + this.tileSize / 2;
-            const dx = tileCenterX - s.x;
-            const dy = tileCenterY - s.y;
-            if (dx * dx + dy * dy <= radiusSq) {
-              if (dx * dx + dy * dy <= 45 * 45 || !this.losChecker || this.losChecker(s.x, s.y, tileCenterX, tileCenterY)) {
-                this.exploredGrid[r * this.cols + c] = 1;
-              }
-            }
-          }
+          eCtx.closePath();
+          eCtx.fill();
         }
       }
 
-      this.explorationCtx.globalCompositeOperation = 'source-over';
-    } else {
-      // Headless / test fallback: populate exploredGrid purely via geometry
-      for (let i = 0; i < visionSources.length; i++) {
-        const s = visionSources[i];
-        const minC = Math.max(0, Math.floor((s.x - s.radius) / this.tileSize));
-        const maxC = Math.min(this.cols - 1, Math.floor((s.x + s.radius) / this.tileSize));
-        const minR = Math.max(0, Math.floor((s.y - s.radius) / this.tileSize));
-        const maxR = Math.min(this.rows - 1, Math.floor((s.y + s.radius) / this.tileSize));
+      // 2. Mark tiles within vision radius as visible + explored (skipping LOS if already visible this tick!)
+      const minC = Math.max(0, Math.floor((s.x - s.radius) / this.tileSize));
+      const maxC = Math.min(this.cols - 1, Math.floor((s.x + s.radius) / this.tileSize));
+      const minR = Math.max(0, Math.floor((s.y - s.radius) / this.tileSize));
+      const maxR = Math.min(this.rows - 1, Math.floor((s.y + s.radius) / this.tileSize));
+      const radiusSq = s.radius * s.radius;
 
-        const radiusSq = s.radius * s.radius;
-        for (let r = minR; r <= maxR; r++) {
-          const tileCenterY = r * this.tileSize + this.tileSize / 2;
-          for (let c = minC; c <= maxC; c++) {
-            const tileCenterX = c * this.tileSize + this.tileSize / 2;
-            const dx = tileCenterX - s.x;
-            const dy = tileCenterY - s.y;
-            if (dx * dx + dy * dy <= radiusSq) {
-              if (dx * dx + dy * dy <= 45 * 45 || !this.losChecker || this.losChecker(s.x, s.y, tileCenterX, tileCenterY)) {
-                this.exploredGrid[r * this.cols + c] = 1;
+      for (let r = minR; r <= maxR; r++) {
+        const rowOffset = r * this.cols;
+        const tileCenterY = r * this.tileSize + this.tileSize * 0.5;
+        const dy = tileCenterY - s.y;
+        const dySq = dy * dy;
+
+        for (let c = minC; c <= maxC; c++) {
+          const idx = rowOffset + c;
+          // Already marked actively visible by another source this tick -> O(1) skip!
+          if ((prevVisible[idx] & 1) !== 0) continue;
+
+          const tileCenterX = c * this.tileSize + this.tileSize * 0.5;
+          const dx = tileCenterX - s.x;
+          const distSq = dx * dx + dySq;
+          if (distSq <= radiusSq) {
+            if (distSq <= 45 * 45 || !this.losChecker || this.losChecker(s.x, s.y, tileCenterX, tileCenterY)) {
+              prevVisible[idx] |= 1;
+              if (this.exploredGrid[idx] === 0) {
+                this.exploredGrid[idx] = 1;
+                changed = true;
               }
             }
           }
         }
       }
     }
+
+    if (canCarveCanvas) {
+      this.explorationCtx!.globalCompositeOperation = 'source-over';
+    }
+
+    // Collapse bit flags back to 0/1 and detect if active vision footprint changed
+    for (let i = 0; i < totalTiles; i++) {
+      const v = prevVisible[i];
+      const wasVisible = (v & 2) !== 0;
+      const isNowVisible = (v & 1) !== 0;
+      prevVisible[i] = isNowVisible ? 1 : 0;
+      if (wasVisible !== isNowVisible) {
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.fogVersion++;
+    }
+  }
+
+  /**
+   * Fast O(1) tile fog state lookup for 3D fog texture & minimap rendering (zero raycasting).
+   */
+  public getTileFogState(col: number, row: number): FogState {
+    if (!this.isEnabled) return FogState.VISIBLE;
+    if (col < 0 || col >= this.cols || row < 0 || row >= this.rows) {
+      return FogState.UNEXPLORED;
+    }
+    const idx = row * this.cols + col;
+    if (this.visibleGrid[idx] === 1) return FogState.VISIBLE;
+    if (this.exploredGrid[idx] === 1) return FogState.EXPLORED;
+    return FogState.UNEXPLORED;
   }
 
   /**
@@ -269,10 +353,7 @@ export class FogOfWarManager {
   }
 
   /**
-   * Renders the 3-state Fog of War overlay onto the game viewport canvas:
-   * - Unexplored: 100% black pitch darkness (#000000)
-   * - Explored / Shadow: 58% dark translucent veil (rgba(8, 6, 4, 0.58))
-   * - Active Vision: 0% opacity (100% clear vibrant terrain)
+   * Renders the 3-state Fog of War overlay onto the 2D fallback game viewport canvas.
    */
   public renderViewportFog(
     ctx: CanvasRenderingContext2D,
@@ -290,7 +371,6 @@ export class FogOfWarManager {
     if (!this.isEnabled) return;
     if (typeof document === 'undefined') return;
 
-    // Ensure active fog canvas matches screen size
     if (!this.activeFogCanvas) {
       this.activeFogCanvas = document.createElement('canvas');
     }
@@ -303,13 +383,11 @@ export class FogOfWarManager {
     if (!this.activeFogCtx || !this.explorationCanvas) return;
     const fogCtx = this.activeFogCtx;
 
-    // 1. Prepare Active Fog Canvas: Fill with the 58% static shadow veil
     fogCtx.resetTransform?.();
     fogCtx.clearRect(0, 0, canvasWidth, canvasHeight);
     fogCtx.fillStyle = 'rgba(8, 6, 4, 0.58)';
     fogCtx.fillRect(0, 0, canvasWidth, canvasHeight);
 
-    // 2. Punch real-time active vision holes into the static shadow veil
     fogCtx.globalCompositeOperation = 'destination-out';
     fogCtx.save();
     fogCtx.scale(dpr, dpr);
@@ -320,7 +398,6 @@ export class FogOfWarManager {
     fogCtx.scale(cameraZoom, cameraZoom);
     fogCtx.translate(-cameraX, -cameraY);
 
-    // Frustum bounds for culling raycasts
     const minVisX = cameraX - 350;
     const maxVisX = cameraX + viewWidth / cameraZoom + 350;
     const minVisY = cameraY - 350;
@@ -337,7 +414,7 @@ export class FogOfWarManager {
         continue;
       }
 
-      const visionPoly = getVisionPolygon(s.x, s.y, s.radius, 48);
+      const visionPoly = getVisionPolygon(s.x, s.y, s.radius, 36);
       if (visionPoly.length > 2) {
         fogCtx.beginPath();
         fogCtx.moveTo(visionPoly[0].x, visionPoly[0].y);
@@ -353,14 +430,10 @@ export class FogOfWarManager {
     fogCtx.restore();
     fogCtx.globalCompositeOperation = 'source-over';
 
-    // 3. Composite both masks onto main viewport:
     ctx.save();
-
-    // A. Blit Active Fog Canvas (The 58% shadow veil over explored & out-of-sight areas)
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(this.activeFogCanvas, 0, 0);
 
-    // B. Blit Persistent Exploration Canvas (The 100% pitch-black mask over Terra Incognita)
     ctx.setTransform(
       dpr * cameraZoom,
       0,
@@ -369,67 +442,67 @@ export class FogOfWarManager {
       (-cameraX * cameraZoom + shakeX) * dpr,
       (-cameraY * cameraZoom + shakeY) * dpr
     );
-    ctx.drawImage(this.explorationCanvas, 0, 0);
-
+    ctx.drawImage(this.explorationCanvas, 0, 0, this.worldWidth, this.worldHeight);
     ctx.restore();
   }
 
   /**
-   * Renders the 3-state Fog of War overlay onto the Minimap:
-   * - Unexplored: solid black (#000000)
-   * - Explored: 58% shadow veil
-   * - Active vision: fully clear
+   * Renders the 3-state Fog of War overlay onto the Minimap in O(cols*rows) with ZERO raycasts.
+   * Re-rasterizes the tiny tile ImageData only when `fogVersion` actually changes!
    */
   public renderMinimapFog(
     ctx: CanvasRenderingContext2D,
     width: number,
     height: number,
-    scaleX: number,
-    scaleY: number,
-    getVisionPolygon: (originX: number, originY: number, maxRadius: number, rayCount?: number) => Array<{ x: number; y: number }>
+    _scaleX: number,
+    _scaleY: number,
+    _getVisionPolygon?: (originX: number, originY: number, maxRadius: number, rayCount?: number) => Array<{ x: number; y: number }>
   ): void {
     if (!this.isEnabled) return;
     if (typeof document === 'undefined') return;
 
-    if (!this.minimapFogCanvas) {
+    if (!this.minimapFogCanvas || this.minimapFogCanvas.width !== this.cols || this.minimapFogCanvas.height !== this.rows) {
       this.minimapFogCanvas = document.createElement('canvas');
-    }
-    if (this.minimapFogCanvas.width !== width || this.minimapFogCanvas.height !== height) {
-      this.minimapFogCanvas.width = width;
-      this.minimapFogCanvas.height = height;
+      this.minimapFogCanvas.width = this.cols;
+      this.minimapFogCanvas.height = this.rows;
       this.minimapFogCtx = this.minimapFogCanvas.getContext('2d');
+      this.minimapFogImageData = this.minimapFogCtx
+        ? this.minimapFogCtx.createImageData(this.cols, this.rows)
+        : null;
+      this.lastMinimapFogVersion = -1;
     }
 
-    if (!this.minimapFogCtx || !this.explorationCanvas) return;
-    const mCtx = this.minimapFogCtx;
+    if (!this.minimapFogCtx || !this.minimapFogImageData) return;
 
-    // 1. Prepare Minimap Fog: Fill with 60% shadow veil
-    mCtx.clearRect(0, 0, width, height);
-    mCtx.fillStyle = 'rgba(8, 6, 4, 0.60)';
-    mCtx.fillRect(0, 0, width, height);
-
-    // 2. Punch active vision holes on minimap
-    mCtx.globalCompositeOperation = 'destination-out';
-    for (let i = 0; i < this.currentVisionSources.length; i++) {
-      const s = this.currentVisionSources[i];
-      const poly = getVisionPolygon(s.x, s.y, s.radius, 24);
-      if (poly.length > 2) {
-        mCtx.beginPath();
-        mCtx.moveTo(poly[0].x * scaleX, poly[0].y * scaleY);
-        for (let p = 1; p < poly.length; p++) {
-          mCtx.lineTo(poly[p].x * scaleX, poly[p].y * scaleY);
+    if (this.lastMinimapFogVersion !== this.fogVersion) {
+      this.lastMinimapFogVersion = this.fogVersion;
+      const data = this.minimapFogImageData.data;
+      const total = this.cols * this.rows;
+      for (let i = 0; i < total; i++) {
+        const p = i * 4;
+        if (this.visibleGrid[i] === 1) {
+          data[p] = 0;
+          data[p + 1] = 0;
+          data[p + 2] = 0;
+          data[p + 3] = 0;
+        } else if (this.exploredGrid[i] === 1) {
+          data[p] = 8;
+          data[p + 1] = 6;
+          data[p + 2] = 4;
+          data[p + 3] = 152; // ~60% shadow veil
+        } else {
+          data[p] = 0;
+          data[p + 1] = 0;
+          data[p + 2] = 0;
+          data[p + 3] = 255; // 100% Terra Incognita
         }
-        mCtx.closePath();
-        mCtx.fillStyle = '#000000';
-        mCtx.fill();
       }
+      this.minimapFogCtx.putImageData(this.minimapFogImageData, 0, 0);
     }
-    mCtx.globalCompositeOperation = 'source-over';
 
-    // 3. Draw minimap active shadow veil
-    ctx.drawImage(this.minimapFogCanvas, 0, 0);
-
-    // 4. Draw persistent Terra Incognita scaled to minimap
-    ctx.drawImage(this.explorationCanvas, 0, 0, width, height);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.minimapFogCanvas, 0, 0, width, height);
+    ctx.restore();
   }
 }

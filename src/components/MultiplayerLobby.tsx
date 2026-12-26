@@ -258,7 +258,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
   const isHost = myPlayer?.isHost ?? false;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-[2px] font-sans text-stone-100 animate-fadeIn">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/90 font-sans text-stone-100 animate-fadeIn">
       <div className="df-panel relative w-full max-w-4xl rounded-xl overflow-hidden flex flex-col max-h-[94vh]">
         {/* ======================================================== */}
         {/* 1. LOBBY TOP BAR                                         */}

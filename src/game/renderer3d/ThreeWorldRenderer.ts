@@ -138,28 +138,46 @@ export class ThreeWorldRenderer {
   private readonly keyLight: THREE.DirectionalLight;
   private readonly queenLight: THREE.PointLight;
 
-  // Static / Instanced terrain
+  // Static / Instanced terrain (shared geometries & materials reused forever — zero VRAM leaks or shader recompiles)
   private floorMesh: THREE.Mesh | null = null;
   private dirtWallMesh: THREE.InstancedMesh | null = null;
   private rockWallMesh: THREE.InstancedMesh | null = null;
   private mucusMesh: THREE.InstancedMesh | null = null;
+  private dirtWallCapacity = 0;
+  private rockWallCapacity = 0;
+  private mucusCapacity = 0;
+  private readonly dirtWallGeo: THREE.CylinderGeometry;
+  private readonly dirtWallMat: THREE.MeshStandardMaterial;
+  private readonly rockWallGeo: THREE.CylinderGeometry;
+  private readonly rockWallMat: THREE.MeshStandardMaterial;
+  private readonly mucusGeo: THREE.CylinderGeometry;
+  private readonly mucusMat: THREE.MeshStandardMaterial;
   private outerCliffMesh: THREE.InstancedMesh | null = null;
   private lastTerrainSignature = '';
   private lastMucusSignature = '';
 
-  // 3D Fog of War overlay plane
+  // 3D Fog of War overlay plane (uses pre-baked radial brushes + O(1) visibleGrid + dirty version check)
   private fogPlane: THREE.Mesh | null = null;
   private fogCanvas: HTMLCanvasElement | null = null;
   private fogCtx: CanvasRenderingContext2D | null = null;
   private fogTexture: THREE.CanvasTexture | null = null;
+  private fogVisibleBrush: HTMLCanvasElement | null = null;
+  private fogExploredBrush: HTMLCanvasElement | null = null;
+  private lastFogVersion = -1;
   private fogUpdateAccumulator = 1.0;
 
-  // Dynamic pooled entity maps
+  // Dynamic pooled entity maps & reusable per-frame ID sets (zero per-frame Set GC allocations)
   private readonly antRigs = new Map<string, AnimatedAntRig>();
   private readonly enemyRigs = new Map<string, AnimatedEnemyRig>();
   private readonly buildingRigs = new Map<string, AnimatedBuildingRig>();
   private readonly resourceRigs = new Map<string, ResourceClusterRig>();
+  private readonly resourceAmountCache = new Map<string, number>();
   private readonly pendingBuildMeshes = new Map<string, THREE.Group>();
+  private readonly activeAntIds = new Set<string>();
+  private readonly activeEnemyIds = new Set<string>();
+  private readonly activeBuildingIds = new Set<string>();
+  private readonly activeResourceIds = new Set<string>();
+  private readonly activePendingIds = new Set<string>();
 
   // Instanced VFX pools
   private readonly projectileMesh: THREE.InstancedMesh;
@@ -184,6 +202,7 @@ export class ThreeWorldRenderer {
   private currentPitchDeg = CAMERA_PRESET_PITCH.tactical;
   private renderScale = 1.0;
   private resolutionPreset: ResolutionPreset = 'auto';
+  private shadowsEnabled = true;
 
   // Disposables created directly by world renderer
   private readonly localGeometries: THREE.BufferGeometry[] = [];
@@ -206,8 +225,9 @@ export class ThreeWorldRenderer {
     this.renderer.setPixelRatio(
       this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
     );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.shadowsEnabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
 
     this.renderer.domElement.style.width = '100%';
     this.renderer.domElement.style.height = '100%';
@@ -270,6 +290,49 @@ export class ThreeWorldRenderer {
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTexturePack(maxAniso);
     this.models = new ColonyModelLibrary(this.textures.contactShadow);
+
+    // Pre-create reusable wall & mucus geometries and PBR materials ONCE (prevents leaks & shader stalls)
+    this.dirtWallGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.62, TILE_SIZE * 0.72, 30, 4));
+    this.dirtWallGeo.rotateY(Math.PI * 0.25);
+    this.dirtWallMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: this.textures.dirtWallAlbedo,
+        bumpMap: this.textures.dirtWallBump,
+        bumpScale: 4.5,
+        roughness: 0.86,
+        metalness: 0.04,
+      })
+    );
+
+    this.rockWallGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.58, TILE_SIZE * 0.72, 40, 6));
+    this.rockWallMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: this.textures.rockWallAlbedo,
+        bumpMap: this.textures.rockWallBump,
+        bumpScale: 6.5,
+        roughness: 0.74,
+        metalness: 0.16,
+      })
+    );
+
+    this.mucusGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.64, TILE_SIZE * 0.68, 2.2, 10));
+    this.mucusMat = this.trackMat(
+      new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        map: this.textures.mucusAlbedo,
+        bumpMap: this.textures.mucusBump,
+        bumpScale: 2.2,
+        emissive: 0x3b0764,
+        emissiveIntensity: 0.42,
+        roughness: 0.28,
+        metalness: 0.12,
+        polygonOffset: true,
+        polygonOffsetFactor: -1,
+        polygonOffsetUnits: -1,
+      })
+    );
 
     // Build subterranean cavern floor & natural perimeter cliffs
     this.initCavernFloorAndCliffs(worldWidth, worldHeight);
@@ -459,6 +522,24 @@ export class ThreeWorldRenderer {
     this.scene.add(this.outerCliffMesh);
   }
 
+  private createFogRadialBrush(radius: number, stops: Array<[number, string]>): HTMLCanvasElement {
+    const size = Math.ceil(radius * 2) + 2;
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const gCtx = c.getContext('2d')!;
+    const half = size * 0.5;
+    const grad = gCtx.createRadialGradient(half, half, 1.4, half, half, radius);
+    for (const [offset, color] of stops) {
+      grad.addColorStop(offset, color);
+    }
+    gCtx.fillStyle = grad;
+    gCtx.beginPath();
+    gCtx.arc(half, half, radius, 0, Math.PI * 2);
+    gCtx.fill();
+    return c;
+  }
+
   private initFogOfWarPlane(worldWidth: number, worldHeight: number, mapCols: number, mapRows: number) {
     const texW = mapCols * 4;
     const texH = mapRows * 4;
@@ -467,6 +548,18 @@ export class ThreeWorldRenderer {
     this.fogCanvas.height = texH;
     this.fogCtx = this.fogCanvas.getContext('2d')!;
     this.fogCtx.clearRect(0, 0, texW, texH);
+
+    // Pre-bake radial brushes ONCE (eliminates thousands of createRadialGradient calls per frame!)
+    this.fogVisibleBrush = this.createFogRadialBrush(5.6, [
+      [0, 'rgba(0, 0, 0, 1)'],
+      [0.65, 'rgba(0, 0, 0, 0.95)'],
+      [1, 'rgba(0, 0, 0, 0)'],
+    ]);
+    this.fogExploredBrush = this.createFogRadialBrush(4.6, [
+      [0, 'rgba(0, 0, 0, 0.48)'],
+      [1, 'rgba(0, 0, 0, 0)'],
+    ]);
+    this.lastFogVersion = -1;
 
     this.fogTexture = new THREE.CanvasTexture(this.fogCanvas);
     this.fogTexture.minFilter = THREE.LinearFilter;
@@ -536,8 +629,11 @@ export class ThreeWorldRenderer {
     this.renderer.setSize(this.viewWidth, this.viewHeight, false);
 
     const enableShadows = !this.isSoftwareGl && opts.shadows;
+    this.shadowsEnabled = enableShadows;
     this.renderer.shadowMap.enabled = enableShadows;
     this.keyLight.castShadow = enableShadows;
+    if (this.dirtWallMesh) this.dirtWallMesh.castShadow = enableShadows;
+    if (this.rockWallMesh) this.rockWallMesh.castShadow = enableShadows;
     this.renderer.shadowMap.needsUpdate = true;
   }
 
@@ -664,50 +760,35 @@ export class ThreeWorldRenderer {
   }
 
   private rebuildWallMeshes(tiles: MapTile[], dirtCount: number, rockCount: number) {
-    if (this.dirtWallMesh) {
-      this.scene.remove(this.dirtWallMesh);
-      this.dirtWallMesh.dispose();
-      this.dirtWallMesh = null;
+    // Reuse pre-allocated InstancedMesh buffers & shared geometries/materials (zero VRAM leaks or D3D11 shader stalls!)
+    if (!this.dirtWallMesh || dirtCount > this.dirtWallCapacity) {
+      if (this.dirtWallMesh) {
+        this.scene.remove(this.dirtWallMesh);
+        this.dirtWallMesh.dispose();
+      }
+      this.dirtWallCapacity = Math.max(dirtCount, tiles.length, 64);
+      this.dirtWallMesh = new THREE.InstancedMesh(this.dirtWallGeo, this.dirtWallMat, this.dirtWallCapacity);
+      this.dirtWallMesh.castShadow = this.shadowsEnabled;
+      this.dirtWallMesh.receiveShadow = true;
+      this.dirtWallMesh.frustumCulled = false;
+      this.scene.add(this.dirtWallMesh);
     }
-    if (this.rockWallMesh) {
-      this.scene.remove(this.rockWallMesh);
-      this.rockWallMesh.dispose();
-      this.rockWallMesh = null;
+
+    if (!this.rockWallMesh || rockCount > this.rockWallCapacity) {
+      if (this.rockWallMesh) {
+        this.scene.remove(this.rockWallMesh);
+        this.rockWallMesh.dispose();
+      }
+      this.rockWallCapacity = Math.max(rockCount, tiles.length, 64);
+      this.rockWallMesh = new THREE.InstancedMesh(this.rockWallGeo, this.rockWallMat, this.rockWallCapacity);
+      this.rockWallMesh.castShadow = this.shadowsEnabled;
+      this.rockWallMesh.receiveShadow = true;
+      this.rockWallMesh.frustumCulled = false;
+      this.scene.add(this.rockWallMesh);
     }
 
-    // Tapered beveled cavern wall block geometry (sculpted heights that never occlude ants behind southern walls)
-    const dirtGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.62, TILE_SIZE * 0.72, 30, 4));
-    dirtGeo.rotateY(Math.PI * 0.25);
-    const dirtMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.dirtWallAlbedo,
-        bumpMap: this.textures.dirtWallBump,
-        bumpScale: 4.5,
-        roughness: 0.86,
-        metalness: 0.04,
-      })
-    );
-
-    const rockGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.58, TILE_SIZE * 0.72, 40, 6));
-    const rockMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.rockWallAlbedo,
-        bumpMap: this.textures.rockWallBump,
-        bumpScale: 6.5,
-        roughness: 0.74,
-        metalness: 0.16,
-      })
-    );
-
-    const dirtInst = new THREE.InstancedMesh(dirtGeo, dirtMat, Math.max(1, dirtCount));
-    dirtInst.castShadow = !this.isSoftwareGl;
-    dirtInst.receiveShadow = true;
-    const rockInst = new THREE.InstancedMesh(rockGeo, rockMat, Math.max(1, rockCount));
-    rockInst.castShadow = !this.isSoftwareGl;
-    rockInst.receiveShadow = true;
-
+    const dirtInst = this.dirtWallMesh;
+    const rockInst = this.rockWallMesh;
     let dIdx = 0;
     let rIdx = 0;
 
@@ -748,46 +829,31 @@ export class ThreeWorldRenderer {
     dirtInst.count = dIdx;
     dirtInst.instanceMatrix.needsUpdate = true;
     if (dirtInst.instanceColor) dirtInst.instanceColor.needsUpdate = true;
-    dirtInst.computeBoundingSphere();
 
     rockInst.count = rIdx;
     rockInst.instanceMatrix.needsUpdate = true;
     if (rockInst.instanceColor) rockInst.instanceColor.needsUpdate = true;
-    rockInst.computeBoundingSphere();
-
-    this.dirtWallMesh = dirtInst;
-    this.rockWallMesh = rockInst;
-    this.scene.add(dirtInst, rockInst);
   }
 
   private rebuildMucusMesh(tiles: MapTile[], mucusCount: number) {
-    if (this.mucusMesh) {
-      this.scene.remove(this.mucusMesh);
-      this.mucusMesh.dispose();
-      this.mucusMesh = null;
+    if (mucusCount === 0) {
+      if (this.mucusMesh) this.mucusMesh.count = 0;
+      return;
     }
-    if (mucusCount === 0) return;
 
-    const mucusGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.64, TILE_SIZE * 0.68, 2.2, 10));
-    const mucusMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.mucusAlbedo,
-        bumpMap: this.textures.mucusBump,
-        bumpScale: 2.2,
-        emissive: 0x3b0764,
-        emissiveIntensity: 0.42,
-        roughness: 0.28,
-        metalness: 0.12,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
-      })
-    );
+    if (!this.mucusMesh || mucusCount > this.mucusCapacity) {
+      if (this.mucusMesh) {
+        this.scene.remove(this.mucusMesh);
+        this.mucusMesh.dispose();
+      }
+      this.mucusCapacity = Math.max(mucusCount, tiles.length, 64);
+      this.mucusMesh = new THREE.InstancedMesh(this.mucusGeo, this.mucusMat, this.mucusCapacity);
+      this.mucusMesh.receiveShadow = true;
+      this.mucusMesh.frustumCulled = false;
+      this.scene.add(this.mucusMesh);
+    }
 
-    const inst = new THREE.InstancedMesh(mucusGeo, mucusMat, mucusCount);
-    inst.receiveShadow = true;
-
+    const inst = this.mucusMesh;
     let idx = 0;
     for (let i = 0; i < tiles.length; i++) {
       const t = tiles[i];
@@ -807,10 +873,6 @@ export class ThreeWorldRenderer {
     inst.count = idx;
     inst.instanceMatrix.needsUpdate = true;
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    inst.computeBoundingSphere();
-
-    this.mucusMesh = inst;
-    this.scene.add(inst);
   }
 
   private syncFogOfWar(snap: WorldSyncSnapshot) {
@@ -819,56 +881,59 @@ export class ThreeWorldRenderer {
     if (!snap.isFogOfWarEnabled) return;
 
     this.fogUpdateAccumulator += snap.dt;
-    if (this.fogUpdateAccumulator < 0.08 && this.fogUpdateAccumulator > 0) return;
+    if (this.fogUpdateAccumulator < 0.1 && this.lastFogVersion === snap.fogManager.fogVersion) {
+      return;
+    }
+    if (this.lastFogVersion === snap.fogManager.fogVersion) {
+      return;
+    }
     this.fogUpdateAccumulator = 0;
+    this.lastFogVersion = snap.fogManager.fogVersion;
 
     const ctx = this.fogCtx;
     const cols = snap.mapCols;
     const rows = snap.mapRows;
     const w = this.fogCanvas.width;
     const h = this.fogCanvas.height;
+    const visBrush = this.fogVisibleBrush;
+    const expBrush = this.fogExploredBrush;
+    if (!visBrush || !expBrush) return;
+
+    const visHalf = visBrush.width * 0.5;
+    const expHalf = expBrush.width * 0.5;
 
     ctx.save();
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = 'rgba(6, 5, 8, 0.94)';
     ctx.fillRect(0, 0, w, h);
 
-    // Smoothly carve EXPLORED and VISIBLE vision circles so fog transitions feel organic, not boxy
+    // Stamp pre-baked soft radial brushes using O(1) visibleGrid/exploredGrid lookups (zero raycasts, zero gradients!)
     ctx.globalCompositeOperation = 'destination-out';
     for (let r = 0; r < rows; r++) {
-      const wy = r * TILE_SIZE + TILE_SIZE * 0.5;
       const py = (r + 0.5) * 4;
       for (let c = 0; c < cols; c++) {
-        const wx = c * TILE_SIZE + TILE_SIZE * 0.5;
-        const state = snap.fogManager.getFogStateAt(wx, wy);
+        const state = snap.fogManager.getTileFogState(c, r);
         if (state === FogState.UNEXPLORED) continue;
         const px = (c + 0.5) * 4;
-        const rad = state === FogState.VISIBLE ? 5.6 : 4.6;
-        const grad = ctx.createRadialGradient(px, py, 1.4, px, py, rad);
         if (state === FogState.VISIBLE) {
-          grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
-          grad.addColorStop(0.65, 'rgba(0, 0, 0, 0.95)');
-          grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.drawImage(visBrush, px - visHalf, py - visHalf);
         } else {
-          grad.addColorStop(0, 'rgba(0, 0, 0, 0.48)');
-          grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.drawImage(expBrush, px - expHalf, py - expHalf);
         }
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(px, py, rad, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
     ctx.restore();
     this.fogTexture.needsUpdate = true;
   }
 
-  private syncAnts(snap: WorldSyncSnapshot) {
-    const activeIds = new Set<string>();
+  private syncAnts(snap: WorldSyncSnapshot, viewMinX: number, viewMaxX: number, viewMinY: number, viewMaxY: number) {
+    const activeIds = this.activeAntIds;
+    activeIds.clear();
     const t = snap.elapsedTime;
-    const castShadow = !this.isSoftwareGl;
+    const castShadow = this.shadowsEnabled;
 
-    for (const ant of snap.ants) {
+    for (let i = 0; i < snap.ants.length; i++) {
+      const ant = snap.ants[i];
       if (ant.hp <= 0) continue;
       // Hide opposing team units outside Fog of War in PvP/CTF
       const isPlayerUnit = snap.gameMode === 'waves' || !ant.team || ant.team === snap.playerTeam;
@@ -900,6 +965,18 @@ export class ThreeWorldRenderer {
       }
 
       rig.root.position.set(ant.x, 0, ant.y);
+
+      // Follow player Queen with warm dynamic subterranean PointLight
+      if (ant.caste === 'queen' && isPlayerUnit) {
+        this.queenLight.position.set(ant.x, 86, ant.y);
+        this.queenLight.color.setHex(snap.queenType === 'fire' ? 0xff7838 : 0xffc66d);
+      }
+
+      // Skip detailed sub-part animations when unit is far off-screen
+      const inView = ant.x >= viewMinX && ant.x <= viewMaxX && ant.y >= viewMinY && ant.y <= viewMaxY;
+      rig.root.visible = inView;
+      if (!inView) continue;
+
       rig.bodyPivot.rotation.y = simAngleToThreeYaw(ant.angle);
 
       // Articulated stride & body bob animation driven by ant.legPhase
@@ -930,12 +1007,6 @@ export class ThreeWorldRenderer {
         const baseScale = ant.caste === 'queen' ? 18 * 1.85 : ant.caste === 'titan' ? 18 * 1.65 : 18;
         rig.selectionRing.scale.setScalar(baseScale * ringPulse);
       }
-
-      // Follow player Queen with warm dynamic subterranean PointLight
-      if (ant.caste === 'queen' && isPlayerUnit) {
-        this.queenLight.position.set(ant.x, 86, ant.y);
-        this.queenLight.color.setHex(snap.queenType === 'fire' ? 0xff7838 : 0xffc66d);
-      }
     }
 
     // Remove dead or hidden ant rigs
@@ -947,12 +1018,14 @@ export class ThreeWorldRenderer {
     }
   }
 
-  private syncEnemies(snap: WorldSyncSnapshot) {
-    const activeIds = new Set<string>();
+  private syncEnemies(snap: WorldSyncSnapshot, viewMinX: number, viewMaxX: number, viewMinY: number, viewMaxY: number) {
+    const activeIds = this.activeEnemyIds;
+    activeIds.clear();
     const t = snap.elapsedTime;
-    const castShadow = !this.isSoftwareGl;
+    const castShadow = this.shadowsEnabled;
 
-    for (const enemy of snap.enemies) {
+    for (let i = 0; i < snap.enemies.length; i++) {
+      const enemy = snap.enemies[i];
       if (enemy.hp <= 0) continue;
       if (snap.isFogOfWarEnabled && enemy.fogTarget && !enemy.fogTarget.isVisible) {
         continue;
@@ -968,6 +1041,11 @@ export class ThreeWorldRenderer {
       }
 
       rig.root.position.set(enemy.x, 0, enemy.y);
+
+      const inView = enemy.x >= viewMinX && enemy.x <= viewMaxX && enemy.y >= viewMinY && enemy.y <= viewMaxY;
+      rig.root.visible = inView;
+      if (!inView) continue;
+
       rig.bodyPivot.rotation.y = simAngleToThreeYaw(enemy.angle);
 
       const speedSq = enemy.vx * enemy.vx + enemy.vy * enemy.vy;
@@ -991,12 +1069,14 @@ export class ThreeWorldRenderer {
     }
   }
 
-  private syncBuildings(snap: WorldSyncSnapshot) {
-    const activeIds = new Set<string>();
+  private syncBuildings(snap: WorldSyncSnapshot, viewMinX: number, viewMaxX: number, viewMinY: number, viewMaxY: number) {
+    const activeIds = this.activeBuildingIds;
+    activeIds.clear();
     const t = snap.elapsedTime;
-    const castShadow = !this.isSoftwareGl;
+    const castShadow = this.shadowsEnabled;
 
-    for (const b of snap.buildings) {
+    for (let i = 0; i < snap.buildings.length; i++) {
+      const b = snap.buildings[i];
       if (b.hp <= 0) continue;
       const isPlayerBldg = snap.gameMode === 'waves' || !b.team || b.team === snap.playerTeam;
       if (
@@ -1018,6 +1098,10 @@ export class ThreeWorldRenderer {
       }
 
       rig.root.position.set(b.worldX, 0, b.worldY);
+      const inView = b.worldX >= viewMinX - 80 && b.worldX <= viewMaxX + 80 && b.worldY >= viewMinY - 80 && b.worldY <= viewMaxY + 80;
+      rig.root.visible = inView;
+      if (!inView) continue;
+
       rig.selectionRing.visible = snap.selectedBuildingId === b.id;
 
       // Harvester specialization visual attachments
@@ -1035,7 +1119,7 @@ export class ThreeWorldRenderer {
       // Organic idle pulse on building energy cores
       if (rig.pulseCore) {
         const pulse = 1 + Math.sin(t * 3.2 + b.gridX) * (b.isProducingTitan ? 0.18 : 0.08);
-        rig.pulseCore.scale.setScalar(pulse * (b.type === 'titan_chamber' ? 1 : 1));
+        rig.pulseCore.scale.setScalar(pulse);
         rig.pulseCore.rotation.y = t * (b.isProducingTitan ? 2.6 : 0.7);
       }
 
@@ -1043,7 +1127,8 @@ export class ThreeWorldRenderer {
       if (rig.turretHead) {
         let nearestAngle: number | null = null;
         let bestDistSq = (b.turretRange || 260) ** 2;
-        for (const e of snap.enemies) {
+        for (let ei = 0; ei < snap.enemies.length; ei++) {
+          const e = snap.enemies[ei];
           if (e.hp <= 0) continue;
           const dx = e.x - b.worldX;
           const dy = e.y - b.worldY;
@@ -1070,30 +1155,38 @@ export class ThreeWorldRenderer {
   }
 
   private syncResources(snap: WorldSyncSnapshot) {
-    const activeIds = new Set<string>();
-    const castShadow = !this.isSoftwareGl;
+    const activeIds = this.activeResourceIds;
+    activeIds.clear();
+    const castShadow = this.shadowsEnabled;
 
-    for (const res of snap.resources) {
+    for (let i = 0; i < snap.resources.length; i++) {
+      const res = snap.resources[i];
       if (res.amount <= 0) continue;
       activeIds.add(res.id);
       const style = res.visualStyle || 'sugar';
       let rig = this.resourceRigs.get(res.id);
+      let needsScaleUpdate = false;
       if (!rig || rig.style !== style) {
         if (rig) this.scene.remove(rig.root);
         rig = this.models.createResourceRig(style, castShadow);
+        rig.root.position.set(res.x, 0, res.y);
         this.resourceRigs.set(res.id, rig);
         this.scene.add(rig.root);
+        needsScaleUpdate = true;
       }
 
-      rig.root.position.set(res.x, 0, res.y);
-      const ratio = THREE.MathUtils.clamp(res.amount / Math.max(1, res.maxAmount), 0.28, 1.0);
-      rig.crystalGroup.scale.set(0.65 + ratio * 0.35, 0.45 + ratio * 0.55, 0.65 + ratio * 0.35);
+      if (needsScaleUpdate || this.resourceAmountCache.get(res.id) !== res.amount) {
+        this.resourceAmountCache.set(res.id, res.amount);
+        const ratio = THREE.MathUtils.clamp(res.amount / Math.max(1, res.maxAmount), 0.28, 1.0);
+        rig.crystalGroup.scale.set(0.65 + ratio * 0.35, 0.45 + ratio * 0.55, 0.65 + ratio * 0.35);
+      }
     }
 
     for (const [id, rig] of this.resourceRigs) {
       if (!activeIds.has(id)) {
         this.scene.remove(rig.root);
         this.resourceRigs.delete(id);
+        this.resourceAmountCache.delete(id);
       }
     }
   }
@@ -1173,7 +1266,8 @@ export class ThreeWorldRenderer {
 
   private syncPendingBuildsAndPreview(snap: WorldSyncSnapshot) {
     // Pending Queen build blueprints
-    const activeIds = new Set<string>();
+    const activeIds = this.activePendingIds;
+    activeIds.clear();
     for (const pb of snap.pendingBuilds) {
       activeIds.add(pb.id);
       let grp = this.pendingBuildMeshes.get(pb.id);
@@ -1275,17 +1369,27 @@ export class ThreeWorldRenderer {
       shakeY: snap.shakeY,
     });
 
-    // Keep tight directional shadow frustum centered on active camera ground target
-    this.keyLight.position.set(targetX + 380, 740, targetZ + 320);
-    this.keyLight.target.position.set(targetX, 0, targetZ);
+    // Keep tight directional shadow frustum snapped to 32px texel grid (eliminates shadow edge shimmer while panning!)
+    const snapX = Math.round(targetX / 32) * 32;
+    const snapZ = Math.round(targetZ / 32) * 32;
+    this.keyLight.position.set(snapX + 380, 740, snapZ + 320);
+    this.keyLight.target.position.set(snapX, 0, snapZ);
     this.keyLight.target.updateMatrixWorld();
+
+    // Generous world-space viewport bounds for culling off-screen entity animation & shadow draw calls
+    const halfViewW = (snap.viewWidth / Math.max(0.35, snap.cameraZoom)) * 0.68 + 260;
+    const halfViewH = (snap.viewHeight / Math.max(0.35, snap.cameraZoom)) * 0.8 + 320;
+    const viewMinX = targetX - halfViewW;
+    const viewMaxX = targetX + halfViewW;
+    const viewMinY = targetZ - halfViewH;
+    const viewMaxY = targetZ + halfViewH;
 
     this.syncTerrainInstancedMeshes(snap.mapTiles);
     this.syncFogOfWar(snap);
     this.syncResources(snap);
-    this.syncBuildings(snap);
-    this.syncAnts(snap);
-    this.syncEnemies(snap);
+    this.syncBuildings(snap, viewMinX, viewMaxX, viewMinY, viewMaxY);
+    this.syncAnts(snap, viewMinX, viewMaxX, viewMinY, viewMaxY);
+    this.syncEnemies(snap, viewMinX, viewMaxX, viewMinY, viewMaxY);
     this.syncProjectilesParticlesBeacons(snap);
     this.syncPendingBuildsAndPreview(snap);
 

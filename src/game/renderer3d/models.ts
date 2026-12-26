@@ -408,7 +408,8 @@ export class ColonyModelLibrary {
         leg.position.set(ox, legLength * 0.42, side * spreadZ);
         leg.rotation.x = side * 0.92;
         leg.rotation.z = fan;
-        leg.castShadow = castShadow;
+        // Skip shadow casting on thin capsule legs (grounded contact disc handles leg grounding cleanly)
+        leg.castShadow = false;
         if (side < 0) leftLegs.add(leg);
         else rightLegs.add(leg);
       }
@@ -574,7 +575,7 @@ export class ColonyModelLibrary {
       jaw.position.set(2.0 * s * jawScale, 0, side * 2.1 * s);
       jaw.rotation.z = -Math.PI * 0.5;
       jaw.rotation.y = side * -0.34;
-      jaw.castShadow = castShadow;
+      jaw.castShadow = false;
       mandibles.add(jaw);
     }
 

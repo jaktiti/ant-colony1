@@ -23,6 +23,13 @@ if (typeof dns.setDefaultResultOrder === 'function') {
   dns.setDefaultResultOrder('ipv4first');
 }
 
+// Windows WebGL / 3D GPU Performance Flags (prevents silent fallback to SwiftShader CPU WebGL on Windows)
+app.commandLine.appendSwitch('force_high_performance_gpu');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+
 const PLACEHOLDER_OWNER = 'REMPLACER_PAR_TON_PSEUDO_GITHUB';
 
 function loadReleaseConfig() {
@@ -660,6 +667,7 @@ function createMainWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      backgroundThrottling: false,
     },
   });
 

@@ -279,7 +279,9 @@ export class AntColonyEngine {
 
   private larvaSpawnTimer: number = 0;
   private resourceSpawnTimer: number = 0; // Spawns resource every 5s in central zone
-  private uiSyncFrameCount: number = 0;
+  private uiSyncTimer: number = 0;
+  private fogUpdateTimer: number = 0;
+  private fogDirty: boolean = true;
   private cameraShake: number = 0;
 
   // Harvester Specialization Counters (starts at 5 and 10, increasing by 1)
@@ -320,6 +322,10 @@ export class AntColonyEngine {
   public set isFogOfWarEnabled(enabled: boolean) {
     if (this.fogManager) {
       this.fogManager.isEnabled = enabled;
+      if (enabled) {
+        this.fogDirty = true;
+        this.fogManager.invalidateExplorationCache();
+      }
     }
   }
   public settings: GameSettings = loadSettings();
@@ -466,7 +472,9 @@ export class AntColonyEngine {
       this.viewHeight = 800;
       return;
     }
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // In 3D mode the 2D canvas is a lightweight tactical overlay (bars/marquee); cap DPR at 1.5 for crisp Windows HiDPI speed
+    const maxOverlayDpr = this.threeRenderer ? 1.5 : 2;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxOverlayDpr);
     const rect = this.canvas.getBoundingClientRect();
     this.viewWidth = rect.width || window.innerWidth;
     this.viewHeight = rect.height || window.innerHeight;
@@ -1162,6 +1170,7 @@ export class AntColonyEngine {
     };
 
     this.buildings.push(building);
+    this.fogDirty = true;
     this.stats.buildingsConstructed = (this.stats.buildingsConstructed || 0) + 1;
     sound.playUpgrade();
     this.spawnParticleBurst(worldX, worldY, '#38bdf8', 18);
@@ -3465,6 +3474,8 @@ export class AntColonyEngine {
     tile.hasMucus = true; // Burrow gets lined with mucus!
     tile.type = 'cleared';
     tile.hp = 0;
+    this.fogManager?.invalidateExplorationCache();
+    this.fogDirty = true;
 
     this.stats.dirtExcavated++;
     this.stats.score += 25;
@@ -3996,12 +4007,17 @@ export class AntColonyEngine {
       }
     }
 
-    // Classic RTS Fog of War update: active vision & permanent exploration
+    // Classic RTS Fog of War update throttled to ~10 Hz (plus instant refresh on wall break / fog toggle)
     if (this.fogManager) {
-      this.fogManager.update(
-        this.getPlayerVisionSources(),
-        (ox, oy, r, rays) => this.getVisionPolygon(ox, oy, r, rays)
-      );
+      this.fogUpdateTimer += dt;
+      if (this.fogDirty || this.fogUpdateTimer >= 0.1) {
+        this.fogUpdateTimer = 0;
+        this.fogDirty = false;
+        this.fogManager.update(
+          this.getPlayerVisionSources(),
+          (ox, oy, r, rays) => this.getVisionPolygon(ox, oy, r, rays)
+        );
+      }
     }
 
     this.updateQueenResearch(dt);
@@ -4036,8 +4052,10 @@ export class AntColonyEngine {
       return;
     }
 
-    this.uiSyncFrameCount++;
-    if (this.uiSyncFrameCount % 6 === 0) {
+    // Time-based React HUD sync (~8.3 Hz regardless of 60Hz/144Hz/240Hz Windows monitors)
+    this.uiSyncTimer += dt;
+    if (this.uiSyncTimer >= 0.12) {
+      this.uiSyncTimer = 0;
       this.updateColonyPopulation();
       this.callbacks.onStateUpdate({
         resources: { ...this.colonyResources },
@@ -5058,6 +5076,8 @@ export class AntColonyEngine {
                 tile.blocked = false;
                 tile.hasMucus = true;
                 tile.type = 'cleared';
+                this.fogManager?.invalidateExplorationCache();
+                this.fogDirty = true;
                 this.stats.dirtExcavated++;
                 this.stats.score += 20;
 
@@ -6596,7 +6616,7 @@ export class AntColonyEngine {
     rayCount: number = 64
   ): Array<{ x: number; y: number }> {
     const points: Array<{ x: number; y: number }> = [];
-    const stepSize = 8; // 8px fine step along ray
+    const stepSize = 14; // Fast ray step (4.3x finer than 60px tile grid)
 
     for (let i = 0; i < rayCount; i++) {
       const angle = (i * 2 * Math.PI) / rayCount;
