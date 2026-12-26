@@ -5,13 +5,13 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { TitleScreen } from './components/TitleScreen';
-import { HUD } from './components/HUD';
-import { EvolutionModal } from './components/EvolutionModal';
+import { HUD, CommandSubmenu } from './components/HUD';
 import { PauseModal } from './components/PauseModal';
 import { GameOverModal } from './components/GameOverModal';
 import { VictoryModal } from './components/VictoryModal';
 import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { MandatoryUpdateOverlay } from './components/MandatoryUpdateOverlay';
+import { SettingsModal } from './components/SettingsModal';
 import { AntColonyEngine } from './game/engine';
 import {
   ColonyResources,
@@ -24,8 +24,15 @@ import {
   MapSizeId,
   MapLayoutId,
   QueenType,
+  ResearchQueueItem,
 } from './game/types';
-import { UpgradeCategory } from './game/rules';
+import { createDefaultUpgrades, STARTING_FOOD, QUEEN_MAX_ENERGY } from './game/rules';
+import {
+  GameSettings,
+  applyDisplaySettingsToHost,
+  loadSettings,
+  saveSettings,
+} from './game/settings';
 import { sound } from './game/audio';
 
 type GameState = 'title' | 'playing' | 'paused' | 'gameover' | 'victory';
@@ -41,15 +48,17 @@ export default function App() {
     return 'title';
   });
 
-  const [isMuted, setIsMuted] = useState<boolean>(false);
-  const [isEvolutionOpen, setIsEvolutionOpen] = useState<boolean>(false);
-  const [evolutionTab, setEvolutionTab] = useState<UpgradeCategory | 'all'>('queen');
+  const [settings, setSettings] = useState<GameSettings>(() => loadSettings());
+  const settingsRef = useRef<GameSettings>(settings);
+  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [commandSubmenu, setCommandSubmenu] = useState<CommandSubmenu>('root');
   const [showControlsHelp, setShowControlsHelp] = useState<boolean>(false);
   const [isUpdateBlocked, setIsUpdateBlocked] = useState<boolean>(false);
+  const isMuted = settings.muted;
 
   // Throttled UI state synced from simulation engine
   const [resources, setResources] = useState<ColonyResources>({
-    food: 250,
+    food: STARTING_FOOD,
     larvae: 4,
     maxLarvae: 15,
     population: 0,
@@ -68,39 +77,17 @@ export default function App() {
 
   const [selectedAnts, setSelectedAnts] = useState<AntEntity[]>([]);
   const [selectedBuilding, setSelectedBuilding] = useState<BuildingEntity | null>(null);
-  const [upgrades, setUpgrades] = useState<UpgradesState>({
-    queenDamageLevel: 0,
-    queenHpLevel: 0,
-    queenRegenLevel: 0,
-    diggingSpeedLevel: 0,
-    queenEnergyRegenLevel: 0,
-    workerSpeedLevel: 0,
-    workerHarvestSpeedLevel: 0,
-    workerArmorLevel: 0,
-    soldierDamageLevel: 0,
-    soldierArmorLevel: 0,
-    soldierAttackSpeedLevel: 0,
-    spitterDamageLevel: 0,
-    spitterRangeLevel: 0,
-    spitterAttackSpeedLevel: 0,
-    titanHpLevel: 0,
-    titanDamageLevel: 0,
-    titanArmorLevel: 0,
-    turretDamageLevel: 0,
-    turretRangeLevel: 0,
-    turretRegenLevel: 0,
-    turretHpLevel: 0,
-    defenseSlowUpgrade: false,
-    combatProductionSpeedLevel: 0,
-  });
+  const [upgrades, setUpgrades] = useState<UpgradesState>(() => createDefaultUpgrades());
+  const [queenResearchQueue, setQueenResearchQueue] = useState<ResearchQueueItem[]>([]);
 
   const [queenHp, setQueenHp] = useState<number>(800);
   const [maxQueenHp, setMaxQueenHp] = useState<number>(800);
-  const [queenEnergy, setQueenEnergy] = useState<number>(250);
-  const [maxQueenEnergy, setMaxQueenEnergy] = useState<number>(250);
+  const [queenEnergy, setQueenEnergy] = useState<number>(QUEEN_MAX_ENERGY);
+  const [maxQueenEnergy, setMaxQueenEnergy] = useState<number>(QUEEN_MAX_ENERGY);
+  const [queenMiningMode, setQueenMiningMode] = useState<boolean>(true);
   const [stealthHarvesterCount, setStealthHarvesterCount] = useState<number>(0);
   const [passiveHarvesterCount, setPassiveHarvesterCount] = useState<number>(0);
-  const [commandCursor, setCommandCursor] = useState<'attack_move' | 'patrol' | 'move' | null>(null);
+  const [commandCursor, setCommandCursor] = useState<'attack_move' | 'patrol' | 'move' | 'break_wall' | null>(null);
   const [pendingBuildsCount, setPendingBuildsCount] = useState<number>(0);
   const [controlGroups, setControlGroups] = useState<Record<number, number>>({});
 
@@ -152,11 +139,38 @@ export default function App() {
       gameState === 'victory' ? 'gameover' : gameState;
   }, [gameState]);
 
-  // Sound mute sync
+  // Keep ref and audio system synced with persisted settings
+  useEffect(() => {
+    settingsRef.current = settings;
+    sound.setMasterVolume(settings.masterVolume);
+    sound.setMuted(settings.muted);
+  }, [settings]);
+
+  const handleUpdateSettings = useCallback(
+    (next: GameSettings, meta?: { displayChanged?: boolean; syncFogOfWar?: boolean }) => {
+      setSettings(next);
+      settingsRef.current = next;
+      saveSettings(next);
+      sound.setMasterVolume(next.masterVolume);
+      sound.setMuted(next.muted);
+      if (meta?.displayChanged) {
+        void applyDisplaySettingsToHost(next.displayMode, next.resolution);
+      }
+      if (engineRef.current) {
+        engineRef.current.applySettings(next, { syncFogOfWar: meta?.syncFogOfWar });
+      }
+    },
+    []
+  );
+
+  // Sound mute sync (persists to settings)
   const toggleMute = useCallback(() => {
-    const nextMuted = sound.toggleMute();
-    setIsMuted(nextMuted);
-  }, []);
+    const nextMuted = !settingsRef.current.muted;
+    handleUpdateSettings({
+      ...settingsRef.current,
+      muted: nextMuted,
+    });
+  }, [handleUpdateSettings]);
 
   // Initialize or restart engine
   const initEngine = useCallback(
@@ -208,9 +222,11 @@ export default function App() {
             if (data.flagCarrierTeam !== undefined) setFlagCarrierTeam(data.flagCarrierTeam);
             if (data.pvpQueens) setPvpQueens(data.pvpQueens);
             if (data.queenType) setQueenType(data.queenType);
+            if (data.queenMiningMode !== undefined) setQueenMiningMode(data.queenMiningMode);
             if (data.commandCursor !== undefined) setCommandCursor(data.commandCursor);
             if (data.pendingBuildsCount !== undefined) setPendingBuildsCount(data.pendingBuildsCount);
             if (data.controlGroups) setControlGroups(data.controlGroups);
+            if (data.queenResearchQueue) setQueenResearchQueue(data.queenResearchQueue);
           },
           onGameOver: (stats) => {
             setFinalStats(stats);
@@ -236,6 +252,7 @@ export default function App() {
       );
 
       engineRef.current = engine;
+      engine.applySettings(settingsRef.current, { syncFogOfWar: true });
       if (typeof window !== 'undefined') {
         (window as unknown as { __antEngine: AntColonyEngine }).__antEngine = engine;
       }
@@ -359,6 +376,14 @@ export default function App() {
         return;
       }
 
+      if (isSettingsOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          setIsSettingsOpen(false);
+        }
+        return;
+      }
+
       if (gameState === 'title') {
         if (!isLobbyOpen && (e.code === 'Space' || e.code === 'Enter')) {
           e.preventDefault();
@@ -367,25 +392,20 @@ export default function App() {
       } else if (gameState === 'playing') {
         if (e.code === 'Escape') {
           e.preventDefault();
-          if (isEvolutionOpen) {
-            setIsEvolutionOpen(false);
-          } else if (showControlsHelp) {
+          if (showControlsHelp) {
             setShowControlsHelp(false);
           } else if (engineRef.current?.cancelBuildMode()) {
             // Cancelled active build placement or tactical command cursor instead of pausing
+          } else if (commandSubmenu !== 'root') {
+            setCommandSubmenu('root');
           } else {
             handlePause();
           }
         } else if (e.code === 'Pause' || e.code === 'F10') {
           e.preventDefault();
           handlePause();
-        } else if (e.code === 'KeyT') {
-          e.preventDefault();
-          setShowControlsHelp(false);
-          setIsEvolutionOpen((prev) => !prev);
         } else if (e.key === '?' || e.code === 'F9') {
           e.preventDefault();
-          setIsEvolutionOpen(false);
           setShowControlsHelp((prev) => !prev);
         }
       } else if (gameState === 'paused') {
@@ -398,7 +418,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [gameState, isLobbyOpen, isEvolutionOpen, showControlsHelp, isUpdateBlocked, handleStartGame, handlePause, handleResume]);
+  }, [gameState, isLobbyOpen, isSettingsOpen, commandSubmenu, showControlsHelp, isUpdateBlocked, handleStartGame, handlePause, handleResume]);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-neutral-950 font-sans">
@@ -411,7 +431,7 @@ export default function App() {
         <canvas
           ref={canvasRef}
           data-testid="ant-colony-canvas"
-          className="absolute inset-0 z-10 w-full h-full block cursor-default"
+          className="absolute inset-0 z-10 w-full h-full block"
         />
       </div>
 
@@ -421,6 +441,7 @@ export default function App() {
           onStartGame={handleStartGame}
           isMuted={isMuted}
           onToggleMute={toggleMute}
+          onOpenSettings={() => setIsSettingsOpen(true)}
           onOpenLobby={() => setIsLobbyOpen(true)}
         />
       )}
@@ -446,6 +467,9 @@ export default function App() {
           selectedAnts={selectedAnts}
           selectedBuilding={selectedBuilding}
           upgrades={upgrades}
+          queenResearchQueue={queenResearchQueue}
+          commandSubmenu={commandSubmenu}
+          onChangeCommandSubmenu={setCommandSubmenu}
           queenHp={queenHp}
           maxQueenHp={maxQueenHp}
           queenEnergy={queenEnergy}
@@ -455,14 +479,8 @@ export default function App() {
           isMuted={isMuted}
           onToggleMute={toggleMute}
           onPause={handlePause}
-          onOpenEvolution={(tab?: UpgradeCategory | 'all') => {
-            setShowControlsHelp(false);
-            if (tab) setEvolutionTab(tab);
-            setIsEvolutionOpen(true);
-          }}
           showControlsHelp={showControlsHelp}
           onToggleControlsHelp={() => {
-            setIsEvolutionOpen(false);
             setShowControlsHelp((prev) => !prev);
           }}
           gameMode={gameMode}
@@ -471,21 +489,13 @@ export default function App() {
           flagCarrierTeam={flagCarrierTeam}
           pvpQueens={pvpQueens}
           queenType={queenType}
+          queenMiningMode={queenMiningMode}
           commandCursor={commandCursor}
           pendingBuildsCount={pendingBuildsCount}
           controlGroups={controlGroups}
-        />
-      )}
-
-      {/* Evolution Modal */}
-      {isEvolutionOpen && (
-        <EvolutionModal
-          engine={engineRef.current}
-          upgrades={upgrades}
-          resources={resources}
-          initialTab={evolutionTab}
-          queenType={queenType}
-          onClose={() => setIsEvolutionOpen(false)}
+          keybinds={settings.keybinds}
+          cameraPresetSetting={settings.cameraPreset}
+          fogOfWarDefault={settings.fogOfWarDefault}
         />
       )}
 
@@ -493,8 +503,18 @@ export default function App() {
       {gameState === 'paused' && (
         <PauseModal
           onResume={handleResume}
+          onOpenSettings={() => setIsSettingsOpen(true)}
           onRestart={handleRestart}
           onReturnTitle={handleReturnTitle}
+        />
+      )}
+
+      {/* Global Settings Modal (accessible from Title Screen & Pause Menu) */}
+      {isSettingsOpen && (
+        <SettingsModal
+          settings={settings}
+          onChange={handleUpdateSettings}
+          onClose={() => setIsSettingsOpen(false)}
         />
       )}
 

@@ -7,6 +7,7 @@ import React from 'react';
 import { Skull, RotateCcw, Home, Trophy, Bug, Sparkles, Swords } from 'lucide-react';
 import { RunStats } from '../game/types';
 import { calculateScore } from '../game/rules';
+import { FantasyButton } from './FantasyButton';
 
 interface GameOverModalProps {
   stats: RunStats;
@@ -152,22 +153,26 @@ export const GameOverModal: React.FC<GameOverModalProps> = ({
 
         {/* Action Buttons */}
         <div className="flex flex-col gap-2.5">
-          <button
+          <FantasyButton
+            variant="crimson"
+            size="lg"
             data-start="true"
+            icon={<RotateCcw className="w-4 h-4" />}
             onClick={onTryAgain}
-            className="w-full py-3 bg-gradient-to-r from-red-600 to-amber-600 hover:from-red-500 hover:to-amber-500 text-neutral-950 font-black tracking-wider uppercase rounded text-sm flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+            className="w-full"
           >
-            <RotateCcw className="w-4 h-4" />
-            <span>Fonder une nouvelle fourmilière</span>
-          </button>
+            Fonder une nouvelle fourmilière
+          </FantasyButton>
 
-          <button
+          <FantasyButton
+            variant="iron"
+            size="sm"
+            icon={<Home className="w-4 h-4" />}
             onClick={onReturnTitle}
-            className="w-full py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-400 hover:text-neutral-200 font-bold uppercase rounded text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="w-full"
           >
-            <Home className="w-4 h-4" />
-            <span>Retour à l'écran titre</span>
-          </button>
+            Retour au menu principal
+          </FantasyButton>
         </div>
       </div>
     </div>

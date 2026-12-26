@@ -38,18 +38,780 @@ html, body, #root {
   padding-right: calc(env(safe-area-inset-right, 0px) + 8px);
 }
 
+/* ========================================================================= */
+/* DARK FANTASY FORGED BRONZE & OBSIDIAN BUTTON SYSTEM                       */
+/* ========================================================================= */
+@layer components {
+  .df-panel {
+    background: linear-gradient(180deg, rgba(22, 15, 11, 0.96) 0%, rgba(12, 8, 6, 0.98) 100%);
+    border: 1px solid rgba(168, 120, 56, 0.55);
+    box-shadow:
+      0 26px 70px rgba(0, 0, 0, 0.9),
+      inset 0 1px 0 rgba(235, 192, 110, 0.2),
+      inset 0 0 0 3px rgba(7, 5, 4, 0.72),
+      inset 0 0 0 4px rgba(154, 108, 48, 0.22);
+  }
+
+  .df-btn {
+    position: relative;
+    overflow: hidden;
+    border-radius: 6px;
+    transition:
+      transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      filter 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 160ms ease;
+    will-change: transform;
+  }
+
+  .df-btn:focus-visible {
+    outline: 2px solid rgba(238, 193, 104, 0.92);
+    outline-offset: 2px;
+  }
+
+  .df-btn:hover:not(:disabled) {
+    transform: translateY(-1px);
+    filter: brightness(1.09);
+  }
+
+  .df-btn:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(0.95);
+  }
+
+  .df-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    filter: grayscale(0.4);
+  }
+
+  /* Forged Metallic Glint Sweep (compositor transform only) */
+  .df-btn-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      110deg,
+      transparent 28%,
+      rgba(255, 232, 178, 0.16) 49%,
+      rgba(255, 245, 214, 0.26) 52%,
+      transparent 70%
+    );
+    transform: translateX(-115%);
+    transition: transform 420ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  .df-btn:hover:not(:disabled) .df-btn-sheen {
+    transform: translateX(115%);
+  }
+
+  /* Primary Sovereign Burnished Gold / Bronze */
+  .df-btn-gold {
+    background: linear-gradient(
+      180deg,
+      #7c4d19 0%,
+      #59330e 48%,
+      #3c2007 52%,
+      #56310d 100%
+    );
+    border: 1px solid #d4a34c;
+    color: #fff5db;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+    box-shadow:
+      0 10px 28px rgba(0, 0, 0, 0.78),
+      0 0 22px rgba(196, 134, 42, 0.2),
+      inset 0 1px 0 rgba(255, 224, 150, 0.55),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+      inset 0 0 0 3px rgba(24, 13, 5, 0.58),
+      inset 0 0 0 4px rgba(212, 163, 76, 0.38);
+  }
+
+  .df-btn-gold:hover:not(:disabled) {
+    border-color: #f0c975;
+    box-shadow:
+      0 14px 34px rgba(0, 0, 0, 0.85),
+      0 0 28px rgba(217, 154, 49, 0.34),
+      inset 0 1px 0 rgba(255, 236, 180, 0.72),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+      inset 0 0 0 3px rgba(24, 13, 5, 0.52),
+      inset 0 0 0 4px rgba(240, 201, 117, 0.52);
+  }
+
+  /* Abyssal Amethyst / Obsidian (Survie Infinie) */
+  .df-btn-amethyst {
+    background: linear-gradient(
+      180deg,
+      #321d42 0%,
+      #21122c 48%,
+      #140b1c 52%,
+      #1f112a 100%
+    );
+    border: 1px solid #966dc2;
+    color: #f3e8ff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    box-shadow:
+      0 10px 26px rgba(0, 0, 0, 0.78),
+      0 0 18px rgba(139, 92, 196, 0.16),
+      inset 0 1px 0 rgba(216, 186, 255, 0.36),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(10, 6, 14, 0.65),
+      inset 0 0 0 4px rgba(150, 109, 194, 0.32);
+  }
+
+  .df-btn-amethyst:hover:not(:disabled) {
+    border-color: #b791e2;
+    box-shadow:
+      0 14px 32px rgba(0, 0, 0, 0.85),
+      0 0 24px rgba(154, 104, 214, 0.28),
+      inset 0 1px 0 rgba(232, 210, 255, 0.5),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(10, 6, 14, 0.58),
+      inset 0 0 0 4px rgba(183, 145, 226, 0.48);
+  }
+
+  /* Subterranean Verdigris / Emerald Iron (Multijoueur) */
+  .df-btn-emerald {
+    background: linear-gradient(
+      180deg,
+      #16382b 0%,
+      #0e251c 48%,
+      #091812 52%,
+      #112a20 100%
+    );
+    border: 1px solid #4e9e7b;
+    color: #e4fced;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    box-shadow:
+      0 10px 26px rgba(0, 0, 0, 0.78),
+      0 0 18px rgba(64, 158, 118, 0.16),
+      inset 0 1px 0 rgba(167, 243, 208, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(5, 13, 10, 0.65),
+      inset 0 0 0 4px rgba(78, 158, 123, 0.32);
+  }
+
+  .df-btn-emerald:hover:not(:disabled) {
+    border-color: #72c4a0;
+    box-shadow:
+      0 14px 32px rgba(0, 0, 0, 0.85),
+      0 0 24px rgba(78, 180, 136, 0.28),
+      inset 0 1px 0 rgba(190, 250, 222, 0.48),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(5, 13, 10, 0.58),
+      inset 0 0 0 4px rgba(114, 196, 160, 0.48);
+  }
+
+  /* Forged Blood Crimson / Ember (Défaite / Reine de Feu / Combat) */
+  .df-btn-crimson {
+    background: linear-gradient(
+      180deg,
+      #631a18 0%,
+      #45100f 48%,
+      #2d0909 52%,
+      #461110 100%
+    );
+    border: 1px solid #c45846;
+    color: #ffece6;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    box-shadow:
+      0 10px 26px rgba(0, 0, 0, 0.78),
+      0 0 18px rgba(196, 72, 54, 0.22),
+      inset 0 1px 0 rgba(255, 186, 168, 0.4),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(24, 5, 5, 0.62),
+      inset 0 0 0 4px rgba(196, 88, 70, 0.36);
+  }
+
+  .df-btn-crimson:hover:not(:disabled) {
+    border-color: #e07864;
+    box-shadow:
+      0 14px 32px rgba(0, 0, 0, 0.85),
+      0 0 24px rgba(220, 88, 66, 0.34),
+      inset 0 1px 0 rgba(255, 206, 190, 0.55),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(24, 5, 5, 0.56),
+      inset 0 0 0 4px rgba(224, 120, 100, 0.5);
+  }
+
+  /* Hammered Forged Iron (Secondary / Back / Cancel / Utility) */
+  .df-btn-iron {
+    background: linear-gradient(
+      180deg,
+      #241c17 0%,
+      #18120e 48%,
+      #100c09 52%,
+      #19130f 100%
+    );
+    border: 1px solid rgba(138, 104, 68, 0.58);
+    color: #e9decb;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    box-shadow:
+      0 8px 20px rgba(0, 0, 0, 0.68),
+      inset 0 1px 0 rgba(228, 195, 148, 0.22),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(7, 5, 4, 0.6),
+      inset 0 0 0 4px rgba(138, 104, 68, 0.2);
+  }
+
+  .df-btn-iron:hover:not(:disabled) {
+    border-color: rgba(198, 152, 88, 0.82);
+    color: #fff6e5;
+    box-shadow:
+      0 10px 24px rgba(0, 0, 0, 0.76),
+      inset 0 1px 0 rgba(242, 212, 162, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 3px rgba(7, 5, 4, 0.52),
+      inset 0 0 0 4px rgba(198, 152, 88, 0.34);
+  }
+
+  /* Engraved Square Icon Medallion (Fullscreen, Mute, Back Icon) */
+  .df-btn-icon {
+    position: relative;
+    border-radius: 6px;
+    background: linear-gradient(180deg, #211812 0%, #140e0a 52%, #19120d 100%);
+    border: 1px solid rgba(166, 122, 62, 0.55);
+    color: #e6be74;
+    box-shadow:
+      0 6px 16px rgba(0, 0, 0, 0.72),
+      inset 0 1px 0 rgba(245, 206, 130, 0.26),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.65);
+    transition:
+      transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 150ms ease,
+      filter 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .df-btn-icon:hover:not(:disabled) {
+    transform: translateY(-1px);
+    border-color: rgba(232, 184, 96, 0.9);
+    filter: brightness(1.12);
+    box-shadow:
+      0 8px 20px rgba(0, 0, 0, 0.82),
+      0 0 14px rgba(212, 155, 58, 0.24),
+      inset 0 1px 0 rgba(255, 224, 154, 0.42),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.55);
+  }
+
+  .df-btn-icon:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(0.95);
+  }
+
+  .df-btn-icon:focus-visible {
+    outline: 2px solid rgba(238, 193, 104, 0.92);
+    outline-offset: 2px;
+  }
+
+  /* Carved Stone Selection Plaque (Map Size & Queen Chooser) */
+  .df-option {
+    position: relative;
+    border-radius: 6px;
+    background: linear-gradient(180deg, #1b1410 0%, #120d0a 100%);
+    border: 1px solid rgba(114, 86, 58, 0.42);
+    box-shadow:
+      0 4px 12px rgba(0, 0, 0, 0.55),
+      inset 0 1px 0 rgba(220, 186, 138, 0.12),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.55);
+    transition:
+      transform 150ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 150ms ease,
+      background 150ms ease,
+      box-shadow 150ms ease;
+  }
+
+  .df-option:hover {
+    border-color: rgba(188, 140, 74, 0.68);
+    background: linear-gradient(180deg, #231913 0%, #16100c 100%);
+  }
+
+  .df-option:focus-visible {
+    outline: 2px solid rgba(238, 193, 104, 0.92);
+    outline-offset: 2px;
+  }
+
+  .df-option-gold {
+    background: linear-gradient(180deg, #3c260f 0%, #241508 100%);
+    border: 1px solid #d9a84e;
+    box-shadow:
+      0 8px 20px rgba(0, 0, 0, 0.72),
+      0 0 16px rgba(212, 154, 48, 0.22),
+      inset 0 1px 0 rgba(255, 224, 150, 0.38),
+      inset 0 0 0 2px rgba(15, 9, 4, 0.62),
+      inset 0 0 0 3px rgba(217, 168, 78, 0.28);
+  }
+
+  .df-option-crimson {
+    background: linear-gradient(180deg, #431510 0%, #260b09 100%);
+    border: 1px solid #d46542;
+    box-shadow:
+      0 8px 20px rgba(0, 0, 0, 0.72),
+      0 0 16px rgba(214, 92, 48, 0.24),
+      inset 0 1px 0 rgba(255, 190, 152, 0.36),
+      inset 0 0 0 2px rgba(18, 6, 4, 0.62),
+      inset 0 0 0 3px rgba(212, 101, 66, 0.3);
+  }
+
+  /* ======================================================================= */
+  /* IN-GAME DARK FANTASY HUD PRIMITIVES (COMPACT FORGED BRONZE & OBSIDIAN)  */
+  /* ======================================================================= */
+  .df-hud-panel {
+    position: relative;
+    border-radius: 7px;
+    background: linear-gradient(180deg, rgba(21, 14, 10, 0.96) 0%, rgba(11, 8, 6, 0.97) 100%);
+    border: 1px solid rgba(182, 132, 62, 0.62);
+    box-shadow:
+      0 14px 38px rgba(0, 0, 0, 0.84),
+      inset 0 1px 0 rgba(244, 204, 126, 0.24),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.72),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.72),
+      inset 0 0 0 3px rgba(176, 128, 60, 0.2);
+  }
+
+  .df-hud-header {
+    background: linear-gradient(180deg, rgba(35, 23, 15, 0.96) 0%, rgba(18, 12, 8, 0.98) 100%);
+    border-bottom: 1px solid rgba(168, 120, 56, 0.42);
+    box-shadow: inset 0 1px 0 rgba(244, 204, 126, 0.16);
+  }
+
+  .df-hud-btn {
+    position: relative;
+    border-radius: 5px;
+    background: linear-gradient(180deg, #241b15 0%, #17110d 50%, #100c09 53%, #1a130e 100%);
+    border: 1px solid rgba(154, 114, 66, 0.56);
+    color: #efe3cf;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.88);
+    box-shadow:
+      0 4px 12px rgba(0, 0, 0, 0.62),
+      inset 0 1px 0 rgba(240, 204, 140, 0.22),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.72),
+      inset 0 0 0 2px rgba(8, 5, 4, 0.52);
+    transition:
+      transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 140ms ease,
+      filter 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .df-hud-btn:hover:not(:disabled) {
+    border-color: rgba(226, 178, 96, 0.88);
+    filter: brightness(1.1);
+    box-shadow:
+      0 6px 16px rgba(0, 0, 0, 0.74),
+      0 0 12px rgba(212, 154, 52, 0.18),
+      inset 0 1px 0 rgba(255, 224, 156, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.72),
+      inset 0 0 0 2px rgba(8, 5, 4, 0.45);
+  }
+
+  .df-hud-btn:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(0.95);
+  }
+
+  .df-hud-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    filter: grayscale(0.35);
+  }
+
+  .df-hud-btn:focus-visible {
+    outline: 2px solid rgba(238, 193, 104, 0.9);
+    outline-offset: 1px;
+  }
+
+  /* Burnished Sovereign Gold HUD Button */
+  .df-hud-btn-gold {
+    background: linear-gradient(180deg, #7d4e19 0%, #58330e 50%, #3d2107 53%, #57320d 100%);
+    border-color: #d6a54f;
+    color: #fff6de;
+    box-shadow:
+      0 6px 16px rgba(0, 0, 0, 0.72),
+      0 0 16px rgba(206, 144, 44, 0.22),
+      inset 0 1px 0 rgba(255, 226, 154, 0.54),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.68),
+      inset 0 0 0 2px rgba(22, 12, 4, 0.5);
+  }
+
+  .df-hud-btn-gold:hover:not(:disabled) {
+    border-color: #f2cb78;
+    box-shadow:
+      0 8px 20px rgba(0, 0, 0, 0.8),
+      0 0 20px rgba(224, 162, 54, 0.34),
+      inset 0 1px 0 rgba(255, 238, 184, 0.68),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.68),
+      inset 0 0 0 2px rgba(22, 12, 4, 0.44);
+  }
+
+  /* Forged Crimson / Ember HUD Button */
+  .df-hud-btn-crimson {
+    background: linear-gradient(180deg, #5e1918 0%, #41100f 50%, #2b0909 53%, #441110 100%);
+    border-color: #c85c48;
+    color: #ffece6;
+    box-shadow:
+      0 5px 14px rgba(0, 0, 0, 0.7),
+      0 0 14px rgba(202, 76, 56, 0.2),
+      inset 0 1px 0 rgba(255, 188, 170, 0.38),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 2px rgba(22, 5, 5, 0.52);
+  }
+
+  .df-hud-btn-crimson:hover:not(:disabled) {
+    border-color: #e67d68;
+  }
+
+  /* Forged Verdigris Emerald HUD Button */
+  .df-hud-btn-emerald {
+    background: linear-gradient(180deg, #183e2f 0%, #102b20 50%, #091c15 53%, #123024 100%);
+    border-color: #4ea882;
+    color: #e5fdf0;
+    box-shadow:
+      0 5px 14px rgba(0, 0, 0, 0.7),
+      0 0 14px rgba(62, 168, 124, 0.18),
+      inset 0 1px 0 rgba(168, 245, 212, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 2px rgba(5, 14, 10, 0.52);
+  }
+
+  .df-hud-btn-emerald:hover:not(:disabled) {
+    border-color: #74cfa8;
+  }
+
+  /* Forged Abyssal Amethyst HUD Button */
+  .df-hud-btn-amethyst {
+    background: linear-gradient(180deg, #351f47 0%, #241432 50%, #160c20 53%, #231330 100%);
+    border-color: #9b72c8;
+    color: #f4eaff;
+    box-shadow:
+      0 5px 14px rgba(0, 0, 0, 0.7),
+      0 0 14px rgba(144, 96, 202, 0.2),
+      inset 0 1px 0 rgba(220, 190, 255, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 2px rgba(12, 6, 18, 0.52);
+  }
+
+  .df-hud-btn-amethyst:hover:not(:disabled) {
+    border-color: #bc96e8;
+  }
+
+  /* Forged Runic Sapphire / Sky HUD Button */
+  .df-hud-btn-sky {
+    background: linear-gradient(180deg, #15344a 0%, #0e2333 50%, #081722 53%, #10283a 100%);
+    border-color: #5499c7;
+    color: #e4f4ff;
+    box-shadow:
+      0 5px 14px rgba(0, 0, 0, 0.7),
+      0 0 14px rgba(72, 152, 206, 0.2),
+      inset 0 1px 0 rgba(176, 226, 255, 0.34),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 2px rgba(6, 14, 22, 0.52);
+  }
+
+  .df-hud-btn-sky:hover:not(:disabled) {
+    border-color: #7bbbe6;
+  }
+
+  /* Forged Build Deck / Selection Plaque */
+  .df-hud-card {
+    position: relative;
+    border-radius: 6px;
+    background: linear-gradient(180deg, #211711 0%, #150f0b 55%, #110c09 100%);
+    border: 1px solid rgba(138, 102, 62, 0.48);
+    box-shadow:
+      0 4px 12px rgba(0, 0, 0, 0.58),
+      inset 0 1px 0 rgba(235, 198, 134, 0.18),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.7),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.56);
+    transition:
+      transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 140ms ease,
+      filter 140ms ease,
+      box-shadow 140ms ease;
+  }
+
+  .df-hud-card:hover:not(:disabled) {
+    border-color: rgba(218, 168, 86, 0.82);
+    background: linear-gradient(180deg, #2b1e15 0%, #1b130d 55%, #150e0a 100%);
+    box-shadow:
+      0 6px 16px rgba(0, 0, 0, 0.72),
+      0 0 12px rgba(212, 154, 52, 0.16),
+      inset 0 1px 0 rgba(248, 214, 144, 0.3),
+      inset 0 0 0 2px rgba(7, 5, 4, 0.48);
+  }
+
+  .df-hud-card:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  .df-hud-card:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    filter: grayscale(0.38);
+  }
+
+  .df-hud-card-active {
+    background: linear-gradient(180deg, #422911 0%, #281709 100%);
+    border-color: #e4b45c;
+    box-shadow:
+      0 6px 18px rgba(0, 0, 0, 0.78),
+      0 0 18px rgba(226, 164, 56, 0.28),
+      inset 0 1px 0 rgba(255, 228, 158, 0.45),
+      inset 0 0 0 2px rgba(16, 9, 4, 0.58),
+      inset 0 0 0 3px rgba(228, 180, 92, 0.32);
+  }
+
+  /* Recessed forged bronze progress trough */
+  .df-hud-bar {
+    background: #0b0806;
+    border: 1px solid rgba(154, 112, 58, 0.45);
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.85);
+  }
+
+  /* Engraved hotkey cap inside forged HUD cards */
+  .df-kbd {
+    background: linear-gradient(180deg, #1b130e 0%, #0e0a07 100%);
+    border: 1px solid rgba(166, 122, 64, 0.45);
+    color: #e8cfa0;
+    box-shadow: inset 0 1px 0 rgba(255, 220, 150, 0.16);
+  }
+
+  /* 5x3 RTS Command Card Square Slots (Dark Fantasy Forged Bronze & Obsidian) */
+  .df-cmd-slot {
+    position: relative;
+    border-radius: 6px;
+    background: linear-gradient(180deg, #251b15 0%, #17110d 52%, #100c09 55%, #19120e 100%);
+    border: 1px solid rgba(164, 120, 66, 0.56);
+    color: #f3e6d0;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    box-shadow:
+      0 4px 10px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(244, 206, 140, 0.22),
+      inset 0 -1px 0 rgba(0, 0, 0, 0.78),
+      inset 0 0 0 2px rgba(8, 5, 4, 0.55);
+    transition:
+      transform 130ms cubic-bezier(0.16, 1, 0.3, 1),
+      border-color 130ms ease,
+      filter 130ms ease,
+      box-shadow 130ms ease;
+  }
+
+  .df-cmd-slot:hover:not(:disabled) {
+    transform: translateY(-1px);
+    border-color: rgba(232, 184, 98, 0.9);
+    filter: brightness(1.1);
+    box-shadow:
+      0 6px 14px rgba(0, 0, 0, 0.78),
+      0 0 12px rgba(218, 158, 56, 0.2),
+      inset 0 1px 0 rgba(255, 228, 160, 0.36),
+      inset 0 0 0 2px rgba(8, 5, 4, 0.45);
+  }
+
+  .df-cmd-slot:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(0.95);
+  }
+
+  .df-cmd-slot:disabled {
+    opacity: 0.44;
+    cursor: not-allowed;
+    filter: grayscale(0.45);
+  }
+
+  .df-cmd-slot:focus-visible {
+    outline: 2px solid rgba(238, 193, 104, 0.92);
+    outline-offset: 1px;
+  }
+
+  .df-cmd-slot-empty {
+    border-radius: 6px;
+    background: linear-gradient(180deg, rgba(14, 10, 8, 0.82) 0%, rgba(9, 6, 5, 0.92) 100%);
+    border: 1px solid rgba(98, 72, 42, 0.28);
+    box-shadow:
+      inset 0 2px 6px rgba(0, 0, 0, 0.85),
+      inset 0 0 0 1px rgba(164, 120, 62, 0.08);
+  }
+
+  /* Purple / Amethyst Command Slot (Movement & Tactical Orders) */
+  .df-cmd-slot-purple {
+    background: linear-gradient(180deg, #321d44 0%, #21122e 52%, #150b1e 55%, #221330 100%);
+    border-color: rgba(164, 114, 214, 0.68);
+  }
+
+  .df-cmd-slot-purple:hover:not(:disabled) {
+    border-color: #c79cf2;
+    box-shadow:
+      0 6px 14px rgba(0, 0, 0, 0.78),
+      0 0 14px rgba(154, 104, 214, 0.28),
+      inset 0 1px 0 rgba(224, 198, 255, 0.36),
+      inset 0 0 0 2px rgba(12, 6, 18, 0.5);
+  }
+
+  /* Red / Crimson Command Slot (Briser Mur / Destroy) */
+  .df-cmd-slot-red {
+    background: linear-gradient(180deg, #5e1a18 0%, #41100f 52%, #2b0909 55%, #441110 100%);
+    border-color: rgba(212, 92, 72, 0.78);
+  }
+
+  .df-cmd-slot-red:hover:not(:disabled) {
+    border-color: #eb8470;
+    box-shadow:
+      0 6px 14px rgba(0, 0, 0, 0.78),
+      0 0 14px rgba(216, 82, 60, 0.3),
+      inset 0 1px 0 rgba(255, 196, 178, 0.42),
+      inset 0 0 0 2px rgba(22, 5, 5, 0.5);
+  }
+
+  /* Blue / Sapphire Command Slot (Construction Submenu / Turret Upgrades) */
+  .df-cmd-slot-blue {
+    background: linear-gradient(180deg, #163a52 0%, #0f2638 52%, #091824 55%, #112c40 100%);
+    border-color: rgba(90, 162, 214, 0.78);
+  }
+
+  .df-cmd-slot-blue:hover:not(:disabled) {
+    border-color: #82c6f2;
+    box-shadow:
+      0 6px 14px rgba(0, 0, 0, 0.78),
+      0 0 14px rgba(72, 158, 218, 0.3),
+      inset 0 1px 0 rgba(182, 230, 255, 0.42),
+      inset 0 0 0 2px rgba(6, 15, 24, 0.5);
+  }
+
+  /* Orange / Burnished Gold Command Slot (Upgrades Submenu) */
+  .df-cmd-slot-orange {
+    background: linear-gradient(180deg, #7d4a16 0%, #58310c 52%, #3c1f06 55%, #5b330d 100%);
+    border-color: #df9f44;
+  }
+
+  .df-cmd-slot-orange:hover:not(:disabled) {
+    border-color: #f6c970;
+    box-shadow:
+      0 6px 14px rgba(0, 0, 0, 0.78),
+      0 0 16px rgba(230, 158, 48, 0.34),
+      inset 0 1px 0 rgba(255, 232, 168, 0.55),
+      inset 0 0 0 2px rgba(22, 11, 4, 0.48);
+  }
+
+  /* Emerald Command Slot (Economy / Worker Actions) */
+  .df-cmd-slot-emerald {
+    background: linear-gradient(180deg, #173d2e 0%, #0f291f 52%, #091b14 55%, #112e23 100%);
+    border-color: rgba(78, 172, 132, 0.74);
+  }
+
+  .df-cmd-slot-emerald:hover:not(:disabled) {
+    border-color: #7ad8b0;
+  }
+
+  /* Active / Selected Command Slot Glow */
+  .df-cmd-slot-active {
+    border-color: #f4c868 !important;
+    box-shadow:
+      0 0 16px rgba(236, 174, 58, 0.36),
+      inset 0 1px 0 rgba(255, 238, 184, 0.52),
+      inset 0 0 0 2px rgba(236, 174, 58, 0.32) !important;
+  }
+
+  /* Locked / Queued Upgrade Slot (Greyed out while researching or queued) */
+  .df-cmd-slot-locked {
+    background: linear-gradient(180deg, #1b1816 0%, #12100e 100%) !important;
+    border-color: rgba(120, 110, 98, 0.42) !important;
+    color: #9c9286 !important;
+    opacity: 0.62 !important;
+    filter: grayscale(0.85) !important;
+    cursor: not-allowed !important;
+  }
+
+  /* Center Console 3-Slot Research Queue Socket */
+  .df-queue-slot {
+    position: relative;
+    border-radius: 6px;
+    background: linear-gradient(180deg, #1a130e 0%, #0f0b08 100%);
+    border: 1px solid rgba(154, 112, 58, 0.45);
+    box-shadow:
+      inset 0 2px 6px rgba(0, 0, 0, 0.85),
+      inset 0 0 0 1px rgba(236, 190, 108, 0.08);
+    transition: border-color 140ms ease, transform 140ms ease, filter 140ms ease;
+  }
+
+  .df-queue-slot-filled {
+    background: linear-gradient(180deg, #2d1e12 0%, #1a110a 100%);
+    border-color: rgba(216, 162, 74, 0.72);
+    box-shadow:
+      0 4px 10px rgba(0, 0, 0, 0.65),
+      inset 0 1px 0 rgba(250, 214, 138, 0.28);
+  }
+
+  .df-queue-slot-filled:hover {
+    border-color: #e8725e;
+    filter: brightness(1.08);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .df-btn,
+  .df-btn-sheen,
+  .df-btn-icon,
+  .df-option,
+  .df-hud-btn,
+  .df-hud-card,
+  .df-cmd-slot,
+  .df-queue-slot {
+    transition: none !important;
+  }
+  .df-btn:hover:not(:disabled),
+  .df-btn:active:not(:disabled),
+  .df-btn-icon:hover:not(:disabled),
+  .df-hud-btn:hover:not(:disabled),
+  .df-hud-btn:active:not(:disabled),
+  .df-hud-card:active:not(:disabled),
+  .df-cmd-slot:hover:not(:disabled),
+  .df-cmd-slot:active:not(:disabled) {
+    transform: none !important;
+  }
+}
+
 /* Custom scrollbars for modals on touch/mobile */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
+  background: rgba(15, 11, 8, 0.7);
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.3);
+  background: rgba(180, 132, 68, 0.38);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.5);
+  background: rgba(214, 164, 86, 0.58);
+}
+
+/* ========================================================================= */
+/* CUSTOM DARK FANTASY HARDWARE CURSOR (WINDOWS / DESKTOP POINTERS)          */
+/* ========================================================================= */
+@media (pointer: fine) {
+  html.df-custom-cursor,
+  html.df-custom-cursor body,
+  html.df-custom-cursor .cursor-default {
+    cursor: var(--df-cursor-default, default);
+  }
+
+  html.df-custom-cursor button:not(:disabled),
+  html.df-custom-cursor a,
+  html.df-custom-cursor select,
+  html.df-custom-cursor label[for],
+  html.df-custom-cursor input[type="range"],
+  html.df-custom-cursor .cursor-pointer {
+    cursor: var(--df-cursor-pointer, pointer) !important;
+  }
+
+  html.df-custom-cursor input[type="text"],
+  html.df-custom-cursor input[type="search"],
+  html.df-custom-cursor textarea {
+    cursor: text !important;
+  }
+
+  html.df-custom-cursor :disabled,
+  html.df-custom-cursor .df-cmd-slot-locked {
+    cursor: var(--df-cursor-not-allowed, not-allowed) !important;
+  }
 }

@@ -8,11 +8,21 @@ import {
   CASTE_CONFIGS,
   BUILDING_CONFIGS,
   ENEMY_CONFIGS,
+  QUEEN_UPGRADE_CONFIGS,
+  TURRET_UPGRADE_CONFIGS,
   UPGRADE_CONFIGS,
+  MAX_RESEARCH_QUEUE,
+  DEFENSE_SLOW_UPGRADE_COST,
+  createDefaultUpgrades,
+  getResearchDuration,
+  canQueueResearch,
   getUpgradeCost,
   calculateAntDamage,
+  calculateAntMaxHp,
   calculateAntSpeed,
   calculateIncomingDamage,
+  getArmorReductionPercent,
+  calculateUnitRegenPerSec,
   canHatchAnt,
   generateWaveEnemies,
   calculateScore,
@@ -30,33 +40,9 @@ import {
   getBuildingAntUpgradeCost,
   calculateCombatRespawnTime,
 } from './rules';
-import { UpgradesState, ColonyResources } from './types';
+import { UpgradesState, ColonyResources, ResearchQueueItem } from './types';
 
-const defaultUpgrades: UpgradesState = {
-  queenDamageLevel: 0,
-  queenHpLevel: 0,
-  queenRegenLevel: 0,
-  diggingSpeedLevel: 0,
-  queenEnergyRegenLevel: 0,
-  workerSpeedLevel: 0,
-  workerHarvestSpeedLevel: 0,
-  workerArmorLevel: 0,
-  soldierDamageLevel: 0,
-  soldierArmorLevel: 0,
-  soldierAttackSpeedLevel: 0,
-  spitterDamageLevel: 0,
-  spitterRangeLevel: 0,
-  spitterAttackSpeedLevel: 0,
-  titanHpLevel: 0,
-  titanDamageLevel: 0,
-  titanArmorLevel: 0,
-  turretDamageLevel: 0,
-  turretRangeLevel: 0,
-  turretRegenLevel: 0,
-  turretHpLevel: 0,
-  defenseSlowUpgrade: false,
-  combatProductionSpeedLevel: 0,
-};
+const defaultUpgrades: UpgradesState = createDefaultUpgrades();
 
 test('Caste configs use single resource and Queen has valid stats', () => {
   assert.ok(CASTE_CONFIGS.worker);
@@ -105,7 +91,6 @@ test('calculateMaxPopulation scales with military buildings up to 100', () => {
   assert.equal(calculateMaxPopulation([{ type: 'soldier_chamber' }]), 30);
   assert.equal(calculateMaxPopulation([{ type: 'soldier_chamber' }, { type: 'spitter_den' }]), 45);
   assert.equal(calculateMaxPopulation([{ type: 'soldier_chamber' }, { type: 'spitter_den' }, { type: 'titan_chamber' }]), 65);
-  // Cap at 100
   const many = [
     { type: 'soldier_chamber' as const },
     { type: 'soldier_chamber' as const },
@@ -161,48 +146,100 @@ test('canPlaceBuildingOnGrid tests 2x1 and 2x2 footprints and Mucus Spreader exc
     '1,0': { blocked: false, hasMucus: true },
     '0,1': { blocked: false, hasMucus: true },
     '1,1': { blocked: false, hasMucus: true },
-    '2,0': { blocked: true, hasMucus: false }, // wall
-    '3,0': { blocked: false, hasMucus: false }, // clear but no mucus
+    '2,0': { blocked: true, hasMucus: false },
+    '3,0': { blocked: false, hasMucus: false },
   };
 
   const getTile = (c: number, r: number) => gridTiles[`${c},${r}`] || null;
 
-  // 2x1 Spitter Den at (0,0): tiles (0,0) and (1,0) have mucus -> OK
-  const canSpitter = canPlaceBuildingOnGrid('spitter_den', 0, 0, colony, getTile, []);
-  assert.equal(canSpitter.canPlace, true);
-
-  // 2x2 Titan Chamber at (0,0): tiles (0,0), (1,0), (0,1), (1,1) have mucus -> OK
-  const canTitan = canPlaceBuildingOnGrid('titan_chamber', 0, 0, colony, getTile, []);
-  assert.equal(canTitan.canPlace, true);
-
-  // Building overlapping a wall block at (1,0) with 2x1 (extends into (2,0) which is wall) -> FAILS
-  const canSpitterWall = canPlaceBuildingOnGrid('spitter_den', 1, 0, colony, getTile, []);
-  assert.equal(canSpitterWall.canPlace, false);
-
-  // Mucus Spreader at (3,0) which has NO mucus -> ALLOWED (its purpose is to create mucus!)
-  const canSpreader = canPlaceBuildingOnGrid('mucus_spreader', 3, 0, colony, getTile, []);
-  assert.equal(canSpreader.canPlace, true);
-
-  // Standard building at (3,0) which has NO mucus -> REJECTED
-  const canHarvesterNoMucus = canPlaceBuildingOnGrid('harvester', 3, 0, colony, getTile, []);
-  assert.equal(canHarvesterNoMucus.canPlace, false);
+  assert.equal(canPlaceBuildingOnGrid('spitter_den', 0, 0, colony, getTile, []).canPlace, true);
+  assert.equal(canPlaceBuildingOnGrid('titan_chamber', 0, 0, colony, getTile, []).canPlace, true);
+  assert.equal(canPlaceBuildingOnGrid('spitter_den', 1, 0, colony, getTile, []).canPlace, false);
+  assert.equal(canPlaceBuildingOnGrid('mucus_spreader', 3, 0, colony, getTile, []).canPlace, true);
+  assert.equal(canPlaceBuildingOnGrid('harvester', 3, 0, colony, getTile, []).canPlace, false);
 });
 
-test('calculateTurretStats calculates damage, range, hp, and regeneration', () => {
-  const baseStats = calculateTurretStats(defaultUpgrades);
+test('Streamlined 7 Queen upgrades and 4 local Turret upgrades follow exact rules', () => {
+  assert.equal(QUEEN_UPGRADE_CONFIGS.length, 7);
+  assert.equal(UPGRADE_CONFIGS.length, 7);
+  assert.equal(TURRET_UPGRADE_CONFIGS.length, 4);
+  assert.equal(DEFENSE_SLOW_UPGRADE_COST, 70);
+  assert.equal(MAX_RESEARCH_QUEUE, 3);
+
+  // Progressive research durations: 50s -> 70s -> 90s -> 110s
+  assert.equal(getResearchDuration(1), 50);
+  assert.equal(getResearchDuration(2), 70);
+  assert.equal(getResearchDuration(3), 90);
+  assert.equal(getResearchDuration(4), 110);
+
+  // Queue validation: max 3, no duplicate upgrade stacking
+  const queue: ResearchQueueItem[] = [
+    { id: 'r1', upgradeId: 'meleeDamageLevel', name: 'Dégâts', targetLevel: 1, costFood: 50, duration: 50, remaining: 50 },
+  ];
+  assert.equal(canQueueResearch(queue, 'meleeDamageLevel', 0, 4, 500, 50).ok, false);
+  assert.equal(canQueueResearch(queue, 'globalArmorLevel', 0, 4, 500, 55).ok, true);
+
+  const fullQueue: ResearchQueueItem[] = [
+    { id: 'r1', upgradeId: 'meleeDamageLevel', name: 'Dégâts', targetLevel: 1, costFood: 50, duration: 50, remaining: 50 },
+    { id: 'r2', upgradeId: 'globalArmorLevel', name: 'Armure', targetLevel: 1, costFood: 55, duration: 50, remaining: 50 },
+    { id: 'r3', upgradeId: 'unitRegenLevel', name: 'Régén.', targetLevel: 1, costFood: 65, duration: 50, remaining: 50 },
+  ];
+  assert.equal(canQueueResearch(fullQueue, 'titanHpLevel', 0, 2, 500, 85).ok, false);
+
+  // Melee damage buffs Queen, Worker, Soldier, Titan, Guard — NEVER Spitter
+  const meleeUp: UpgradesState = { ...defaultUpgrades, meleeDamageLevel: 2, spitterDamageLevel: 0 };
+  assert.equal(calculateAntDamage('queen', meleeUp), 35 + 30);
+  assert.equal(calculateAntDamage('worker', meleeUp), 4 + 6);
+  assert.equal(calculateAntDamage('soldier', meleeUp), 18 + 12);
+  assert.equal(calculateAntDamage('titan', meleeUp), 42 + 28);
+  assert.equal(calculateAntDamage('spitter', meleeUp), 24);
+
+  // Spitter acid damage applies ONLY to Spitter
+  const acidUp: UpgradesState = { ...defaultUpgrades, spitterDamageLevel: 3 };
+  assert.equal(calculateAntDamage('spitter', acidUp), 24 + 24);
+  assert.equal(calculateAntDamage('soldier', acidUp), 18);
+
+  // Global armor = pure damage reduction on ALL units (Spitters included), NO maxHp change
+  const armorUp: UpgradesState = { ...defaultUpgrades, globalArmorLevel: 2 };
+  assert.equal(calculateAntMaxHp('worker', armorUp), 45);
+  assert.equal(calculateAntMaxHp('soldier', armorUp), 130);
+  assert.equal(calculateAntMaxHp('spitter', armorUp), 85);
+  assert.equal(calculateIncomingDamage(100, 'spitter', armorUp), Math.round(100 * Math.pow(0.88, 2)));
+  assert.equal(calculateIncomingDamage(100, 'worker', armorUp), Math.round(100 * Math.pow(0.88, 2)));
+  assert.equal(getArmorReductionPercent(2), 23);
+
+  // Soldier-only speed (+25% lvl 1)
+  const spdUp: UpgradesState = { ...defaultUpgrades, soldierSpeedLevel: 1 };
+  assert.equal(calculateAntSpeed('soldier', spdUp), Math.round(105 * 1.25));
+  assert.equal(calculateAntSpeed('worker', spdUp), 125);
+  assert.equal(calculateAntSpeed('spitter', spdUp), 95);
+
+  // Titan HP (+150 per level, max 2 = +300)
+  const titanUp: UpgradesState = { ...defaultUpgrades, titanHpLevel: 2 };
+  assert.equal(calculateAntMaxHp('titan', titanUp, 'standard'), 360 + 300);
+  assert.equal(calculateAntMaxHp('titan', titanUp, 'fire'), 260 + 300);
+
+  // Global passive unit regen (all units)
+  const regenUp: UpgradesState = { ...defaultUpgrades, unitRegenLevel: 2 };
+  assert.equal(calculateUnitRegenPerSec('queen', regenUp), 8);
+  assert.equal(calculateUnitRegenPerSec('titan', regenUp), 6);
+  assert.equal(calculateUnitRegenPerSec('soldier', regenUp), 3);
+  assert.equal(calculateUnitRegenPerSec('spitter', regenUp), 3);
+});
+
+test('calculateTurretStats calculates local per-turret damage, range, hp, and regeneration', () => {
+  const baseStats = calculateTurretStats({});
   assert.equal(baseStats.damage, 22);
   assert.equal(baseStats.range, 220);
   assert.equal(baseStats.maxHp, 350);
   assert.equal(baseStats.regenPerSec, 0);
 
-  const upgraded: UpgradesState = {
-    ...defaultUpgrades,
+  const stats = calculateTurretStats({
     turretDamageLevel: 2,
     turretRangeLevel: 1,
     turretHpLevel: 3,
     turretRegenLevel: 2,
-  };
-  const stats = calculateTurretStats(upgraded);
+  });
   assert.equal(stats.damage, 22 + 2 * 8);
   assert.equal(stats.range, 220 + 40);
   assert.equal(stats.maxHp, 350 + 3 * 100);

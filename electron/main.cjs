@@ -777,6 +777,38 @@ ipcMain.handle('desktop:open-external', (_event, url) => {
   }
   return false;
 });
+ipcMain.handle('desktop:apply-display-settings', (_event, opts) => {
+  if (!mainWindow || mainWindow.isDestroyed() || !opts || typeof opts !== 'object') {
+    return false;
+  }
+  const mode = opts.displayMode;
+  const width = Number(opts.width);
+  const height = Number(opts.height);
+
+  if (mode === 'fullscreen') {
+    mainWindow.setFullScreen(true);
+    return true;
+  }
+
+  if (mainWindow.isFullScreen()) {
+    mainWindow.setFullScreen(false);
+  }
+
+  if (mode === 'borderless') {
+    mainWindow.maximize();
+    return true;
+  }
+
+  // Windowed mode with optional explicit resolution
+  if (mainWindow.isMaximized()) {
+    mainWindow.unmaximize();
+  }
+  if (Number.isFinite(width) && Number.isFinite(height) && width >= 1024 && height >= 640) {
+    mainWindow.setContentSize(Math.round(width), Math.round(height));
+    mainWindow.center();
+  }
+  return true;
+});
 ipcMain.handle('desktop:quit-app', () => {
   app.quit();
 });

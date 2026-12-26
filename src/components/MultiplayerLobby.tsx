@@ -39,6 +39,7 @@ import {
   NetworkStats,
 } from '../game/multiplayer';
 import { QueenType } from '../game/types';
+import { FantasyButton } from './FantasyButton';
 
 interface MultiplayerLobbyProps {
   onStartGame: (options: {
@@ -257,37 +258,37 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
   const isHost = myPlayer?.isHost ?? false;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/90 font-sans text-neutral-100 animate-fadeIn">
-      <div className="relative w-full max-w-4xl bg-neutral-950 border-2 border-amber-900/90 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[94vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-[2px] font-sans text-stone-100 animate-fadeIn">
+      <div className="df-panel relative w-full max-w-4xl rounded-xl overflow-hidden flex flex-col max-h-[94vh]">
         {/* ======================================================== */}
         {/* 1. LOBBY TOP BAR                                         */}
         {/* ======================================================== */}
-        <div className="flex justify-between items-center px-4 py-3 bg-gradient-to-r from-neutral-900 via-neutral-950 to-neutral-900 border-b border-amber-900/80">
-          <div className="flex items-center gap-2 sm:gap-3">
-            <div className="w-8 h-8 rounded-lg bg-amber-500/10 border border-amber-600/60 flex items-center justify-center">
-              <Users className="w-4 h-4 text-amber-400" />
+        <div className="df-hud-header flex justify-between items-center px-4 py-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-md bg-gradient-to-b from-amber-950/90 to-[#140d09] border border-amber-500/60 shadow-[inset_0_1px_0_rgba(255,222,150,0.3)] flex items-center justify-center shrink-0">
+              <Users className="w-4 h-4 text-amber-300" />
             </div>
-            <div>
-              <h2 className="text-sm sm:text-base font-bold font-mono tracking-wider text-amber-300">
-                SALON MULTIJOUEUR PEER-TO-PEER
+            <div className="min-w-0">
+              <h2 className="font-display text-sm sm:text-base font-bold tracking-[0.14em] uppercase text-amber-200 truncate">
+                Salon Multijoueur Peer-to-Peer
               </h2>
-              <p className="text-[10px] sm:text-[11px] text-neutral-400 font-mono">
+              <p className="text-[10px] sm:text-[11px] text-stone-400 font-mono truncate">
                 Connectez-vous avec vos amis, choisissez votre colonie et lancez la guerre des terriers
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-2.5">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {/* Worldwide P2P Connection Status & Ping Indicator */}
             <div
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-mono border ${
+              className={`df-kbd flex items-center gap-1.5 px-2.5 py-1 rounded text-[10px] font-mono ${
                 transportType === 'reconnecting'
-                  ? 'bg-amber-950/80 border-amber-500 text-amber-300'
+                  ? 'text-amber-300 border-amber-500/70'
                   : isConnected
                   ? transportType === 'webrtc'
-                    ? 'bg-emerald-950/80 border-emerald-500 text-emerald-300'
-                    : 'bg-sky-950/80 border-sky-600/80 text-sky-300'
-                  : 'bg-red-950/80 border-red-600/80 text-red-300'
+                    ? 'text-emerald-300 border-emerald-500/70'
+                    : 'text-sky-300 border-sky-500/60'
+                  : 'text-rose-300 border-rose-500/70'
               }`}
               title={
                 transportType === 'webrtc'
@@ -298,7 +299,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               }
             >
               <Globe className="w-3 h-3 shrink-0" />
-              <span>
+              <span className="hidden sm:inline">
                 {transportType === 'reconnecting'
                   ? `Reconnexion (#${netStats.reconnectAttempt})...`
                   : !isConnected
@@ -313,7 +314,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               <button
                 type="button"
                 onClick={() => multiplayer.reconnectNow()}
-                className="px-2 py-1 bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/70 rounded text-[10px] font-mono font-bold text-amber-300 flex items-center gap-1 cursor-pointer transition-colors"
+                className="df-hud-btn df-hud-btn-gold px-2.5 py-1 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer"
                 title="Forcer une reconnexion P2P immédiate"
               >
                 <RefreshCw className="w-3 h-3" />
@@ -323,8 +324,9 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
             <button
               onClick={onClose}
-              className="p-1.5 text-neutral-400 hover:text-white hover:bg-neutral-800 rounded-lg transition-colors cursor-pointer"
+              className="df-btn-icon p-2 cursor-pointer"
               title="Fermer"
+              aria-label="Fermer"
             >
               <ArrowLeft className="w-4 h-4" />
             </button>
@@ -332,25 +334,27 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
         </div>
 
         {/* Global Pseudo Configuration Banner */}
-        <div className="px-4 py-2 bg-neutral-900/60 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+        <div className="px-4 py-2.5 bg-[#120d0a] border-b border-amber-900/40 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
           <div className="flex items-center gap-2">
-            <User className="w-4 h-4 text-amber-400" />
-            <span className="text-neutral-400 font-bold">VOTRE PSEUDO :</span>
+            <User className="w-4 h-4 text-amber-300" />
+            <span className="font-display text-[11px] text-amber-200/85 font-bold uppercase tracking-wider">
+              Pseudo :
+            </span>
             <input
               type="text"
               value={pseudo}
               onChange={(e) => handlePseudoChange(e.target.value)}
               placeholder="Pseudo de joueur"
               maxLength={16}
-              className="bg-neutral-950 border border-amber-700/60 rounded px-2.5 py-1 text-amber-300 font-bold text-xs focus:outline-none focus:border-amber-400"
+              className="bg-[#090605] border border-amber-800/60 rounded px-2.5 py-1 text-amber-200 font-bold text-xs focus:outline-none focus:border-amber-400 shadow-inner"
             />
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="text-neutral-500 text-[11px]">Pas d'amis en ligne ?</span>
+            <span className="text-stone-500 text-[11px]">Pas d'amis en ligne ?</span>
             <button
               onClick={onSoloStart}
-              className="px-3 py-1 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-amber-500 text-amber-300 rounded text-xs font-bold transition-colors cursor-pointer"
+              className="df-hud-btn px-3 py-1 text-amber-200 text-xs font-display font-bold tracking-wider uppercase cursor-pointer"
             >
               Partie Solo
             </button>
@@ -359,8 +363,8 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
         {/* Error notification */}
         {errorMessage && (
-          <div className="bg-red-950 border-b border-red-600 px-4 py-1.5 text-xs font-mono text-red-200 text-center animate-pulse">
-            ⚠️ {errorMessage}
+          <div className="bg-rose-950/90 border-b border-rose-500/70 px-4 py-1.5 text-xs font-mono text-rose-100 text-center">
+            {errorMessage}
           </div>
         )}
 
@@ -374,20 +378,22 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
             /* ====================================================== */
             <div className="flex flex-col gap-4 font-mono">
               {/* Room Banner & Mode Information */}
-              <div className="bg-gradient-to-r from-neutral-900 via-neutral-950 to-neutral-900 border border-amber-800/80 rounded-xl p-3 sm:p-4 shadow-xl flex flex-wrap justify-between items-center gap-3">
+              <div className="df-option p-3.5 sm:p-4 flex flex-wrap justify-between items-center gap-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <h3 className="text-lg font-bold text-amber-300">{currentRoom.name}</h3>
-                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-neutral-800 border border-neutral-700 text-neutral-300">
+                    <h3 className="font-display text-lg font-bold tracking-wider text-amber-200">
+                      {currentRoom.name}
+                    </h3>
+                    <span className="df-kbd px-2 py-0.5 rounded text-[10px] font-bold">
                       {currentRoom.players.length}/4 Joueurs
                     </span>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
-                    <span className="text-neutral-400">Code salon :</span>
+                    <span className="text-stone-400">Code salon :</span>
                     <button
                       onClick={copyRoomCode}
-                      className="px-2 py-0.5 bg-neutral-900 hover:bg-neutral-800 border border-amber-600/70 rounded text-amber-300 font-bold flex items-center gap-1 cursor-pointer"
+                      className="df-hud-btn px-2.5 py-1 text-amber-200 font-bold flex items-center gap-1.5 cursor-pointer"
                       title="Copier le code pour inviter un ami"
                     >
                       <span>{currentRoom.id}</span>
@@ -398,11 +404,11 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                     {/* Direct Invite Link Button for Remote Players outside Local Network */}
                     <button
                       onClick={copyShareLink}
-                      className="px-2.5 py-0.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/80 rounded text-amber-300 font-bold flex items-center gap-1.5 cursor-pointer transition-colors"
+                      className="df-hud-btn df-hud-btn-gold px-2.5 py-1 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                       title="Copier le lien direct d'invitation pour les amis distants (4G/5G, autre réseau Wi-Fi)"
                     >
-                      <Link className="w-3 h-3 text-amber-400" />
-                      <span>{copiedLink ? '✓ Lien copié !' : 'Copier le lien d’invitation direct'}</span>
+                      <Link className="w-3 h-3 text-amber-200" />
+                      <span>{copiedLink ? 'Lien copié !' : 'Copier le lien d’invitation'}</span>
                     </button>
                     {copiedLink && (
                       <span className="text-emerald-400 text-[10px]">
@@ -413,51 +419,45 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                 </div>
 
                 {/* Mode Selector for Host / Display for joined */}
-                <div className="flex flex-col items-end gap-1">
-                  <span className="text-[10px] text-neutral-400 uppercase tracking-wider">
+                <div className="flex flex-col items-end gap-1.5">
+                  <span className="text-[10px] text-stone-400 uppercase tracking-wider">
                     Mode configuré {isHost && '(Vous êtes hôte)'} :
                   </span>
 
                   {isHost ? (
-                    <div className="flex items-center gap-1 bg-neutral-900 p-1 rounded-lg border border-neutral-700">
+                    <div className="flex items-center gap-1.5">
                       <button
                         onClick={() => multiplayer.updateConfig({ mode: 'waves' })}
-                        className={`px-2 py-1 rounded text-xs flex items-center gap-1 font-bold cursor-pointer transition-colors ${
-                          currentRoom.config.mode === 'waves'
-                            ? 'bg-amber-600 text-neutral-950'
-                            : 'text-neutral-400 hover:text-amber-300'
+                        className={`df-hud-btn px-2.5 py-1 text-xs flex items-center gap-1 font-bold cursor-pointer ${
+                          currentRoom.config.mode === 'waves' ? 'df-hud-btn-gold' : 'text-stone-300'
                         }`}
                       >
                         <Waves className="w-3.5 h-3.5" />
-                        <span>Vagues d'Attaques</span>
+                        <span>Vagues</span>
                       </button>
 
                       <button
                         onClick={() => multiplayer.updateConfig({ mode: 'pvp' })}
-                        className={`px-2 py-1 rounded text-xs flex items-center gap-1 font-bold cursor-pointer transition-colors ${
-                          currentRoom.config.mode === 'pvp'
-                            ? 'bg-rose-600 text-white'
-                            : 'text-neutral-400 hover:text-rose-300'
+                        className={`df-hud-btn px-2.5 py-1 text-xs flex items-center gap-1 font-bold cursor-pointer ${
+                          currentRoom.config.mode === 'pvp' ? 'df-hud-btn-crimson' : 'text-stone-300'
                         }`}
                       >
                         <Swords className="w-3.5 h-3.5" />
-                        <span>Match à Mort (PvP)</span>
+                        <span>PvP</span>
                       </button>
 
                       <button
                         onClick={() => multiplayer.updateConfig({ mode: 'ctf' })}
-                        className={`px-2 py-1 rounded text-xs flex items-center gap-1 font-bold cursor-pointer transition-colors ${
-                          currentRoom.config.mode === 'ctf'
-                            ? 'bg-sky-600 text-white'
-                            : 'text-neutral-400 hover:text-sky-300'
+                        className={`df-hud-btn px-2.5 py-1 text-xs flex items-center gap-1 font-bold cursor-pointer ${
+                          currentRoom.config.mode === 'ctf' ? 'df-hud-btn-sky' : 'text-stone-300'
                         }`}
                       >
                         <Flag className="w-3.5 h-3.5" />
-                        <span>Capture Drapeau</span>
+                        <span>Drapeau</span>
                       </button>
                     </div>
                   ) : (
-                    <div className="px-3 py-1 bg-neutral-900 border border-amber-600/60 rounded-lg text-amber-300 font-bold text-xs flex items-center gap-1.5">
+                    <div className="df-kbd px-3 py-1 rounded text-amber-200 font-bold text-xs flex items-center gap-1.5">
                       {currentRoom.config.mode === 'waves' ? (
                         <>
                           <Waves className="w-4 h-4 text-amber-400" />
@@ -479,16 +479,14 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
                   {/* Mode-specific sub-options */}
                   {isHost && currentRoom.config.mode === 'waves' && (
-                    <div className="flex items-center gap-1 text-[11px] text-neutral-400 mt-1">
+                    <div className="flex items-center gap-1 text-[11px] text-stone-400 mt-1">
                       <span>Vagues :</span>
                       {[10, 20, 999].map((w) => (
                         <button
                           key={w}
                           onClick={() => multiplayer.updateConfig({ waveLimit: w })}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                            currentRoom.config.waveLimit === w
-                              ? 'bg-amber-600 text-neutral-950'
-                              : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300'
+                          className={`df-hud-btn px-2 py-0.5 text-[10px] font-bold cursor-pointer ${
+                            currentRoom.config.waveLimit === w ? 'df-hud-btn-gold' : 'text-stone-300'
                           }`}
                         >
                           {w === 999 ? 'Infini' : `${w} vagues`}
@@ -498,16 +496,14 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                   )}
 
                   {isHost && currentRoom.config.mode === 'ctf' && (
-                    <div className="flex items-center gap-1 text-[11px] text-neutral-400 mt-1">
+                    <div className="flex items-center gap-1 text-[11px] text-stone-400 mt-1">
                       <span>Points pour gagner :</span>
                       {[3, 5, 7].map((score) => (
                         <button
                           key={score}
                           onClick={() => multiplayer.updateConfig({ flagScoreLimit: score })}
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                            currentRoom.config.flagScoreLimit === score
-                              ? 'bg-sky-600 text-white'
-                              : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300'
+                          className={`df-hud-btn px-2 py-0.5 text-[10px] font-bold cursor-pointer ${
+                            currentRoom.config.flagScoreLimit === score ? 'df-hud-btn-sky' : 'text-stone-300'
                           }`}
                         >
                           {score} reliques
@@ -519,17 +515,17 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               </div>
 
               {/* Mode Rule Box */}
-              <div className="bg-neutral-900/60 border border-neutral-800 rounded-lg p-2.5 text-xs text-neutral-300 flex items-start gap-2.5">
-                <Sparkles className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="df-option p-3 text-xs text-stone-300 flex items-start gap-2.5">
+                <Sparkles className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-bold text-amber-300 block">
+                  <span className="font-display font-bold tracking-wider uppercase text-amber-200 block text-[11px]">
                     {currentRoom.config.mode === 'waves'
-                      ? '🌊 MODE VAGUES COOPÉRATIVES :'
+                      ? 'Mode Vagues Coopératives'
                       : currentRoom.config.mode === 'pvp'
-                      ? '⚔️ MODE MATCH À MORT (LES UNS CONTRE LES AUTRES) :'
-                      : '🚩 MODE CAPTURE DE DRAPEAU (CTF) :'}
+                      ? 'Mode Match à Mort (PvP)'
+                      : 'Mode Capture de Drapeau (CTF)'}
                   </span>
-                  <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                  <p className="text-[11px] text-stone-400 mt-0.5 leading-relaxed">
                     {currentRoom.config.mode === 'waves'
                       ? 'Rejoignez vos forces dans le terrier pour miner, récolter et défendre la Reine contre les vagues souterraines et les boss toutes les 5 vagues.'
                       : currentRoom.config.mode === 'pvp'
@@ -540,17 +536,17 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               </div>
 
               {/* Worldwide P2P Direct Connect Helper Card */}
-              <div className="bg-emerald-950/40 border border-emerald-600/50 rounded-xl p-2.5 sm:p-3 text-xs flex flex-wrap items-center justify-between gap-2.5 shadow">
+              <div className="df-option border-emerald-700/55 p-3 text-xs flex flex-wrap items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2.5">
-                  <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center shrink-0">
-                    <Globe className="w-4 h-4 text-emerald-400" />
+                  <div className="w-8 h-8 rounded bg-emerald-950/70 border border-emerald-500/45 flex items-center justify-center shrink-0">
+                    <Globe className="w-4 h-4 text-emerald-300" />
                   </div>
                   <div>
-                    <span className="font-bold text-emerald-300 block text-[11px] sm:text-xs">
+                    <span className="font-bold text-emerald-200 block text-[11px] sm:text-xs">
                       Partie ouverte à distance (4G/5G, box différentes, hors réseau local) :
                     </span>
-                    <p className="text-[10px] sm:text-[11px] text-emerald-200/80 mt-0.5">
-                      Partagez le <strong>lien d'invitation direct</strong> ou le code <strong>{currentRoom.id}</strong>. Connexion P2P WebRTC renforcée (STUN + relais TURN anti-NAT + reconnexion auto).
+                    <p className="text-[10px] sm:text-[11px] text-emerald-200/75 mt-0.5">
+                      Partagez le <strong>lien d'invitation direct</strong> ou le code <strong>{currentRoom.id}</strong>.
                     </p>
                   </div>
                 </div>
@@ -558,10 +554,10 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                 <button
                   type="button"
                   onClick={copyShareLink}
-                  className="px-3 py-1 bg-emerald-600/30 hover:bg-emerald-600/50 border border-emerald-500/80 rounded-lg text-emerald-200 font-bold text-xs shrink-0 cursor-pointer flex items-center gap-1.5 transition-colors"
+                  className="df-hud-btn df-hud-btn-emerald px-3 py-1.5 text-xs font-bold shrink-0 cursor-pointer flex items-center gap-1.5"
                 >
-                  <Share2 className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{copiedLink ? '✓ Lien copié !' : 'Partager l’invitation'}</span>
+                  <Share2 className="w-3.5 h-3.5 text-emerald-200" />
+                  <span>{copiedLink ? 'Lien copié !' : 'Partager l’invitation'}</span>
                 </button>
               </div>
 
@@ -569,9 +565,9 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {/* Left: Player Slots */}
                 <div className="flex flex-col gap-2">
-                  <span className="text-xs text-neutral-400 font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <Users className="w-3.5 h-3.5 text-amber-400" />
-                    Fourmis dans la partie ({currentRoom.players.length}/4) :
+                  <span className="font-display text-xs text-amber-200/85 font-bold uppercase tracking-[0.14em] flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-amber-300" />
+                    Fourmis dans la partie ({currentRoom.players.length}/4)
                   </span>
 
                   <div className="flex flex-col gap-2">
@@ -582,30 +578,34 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                         <div
                           key={p.id}
                           data-testid={`player-card-${p.id}`}
-                          className={`p-3 rounded-xl border flex flex-col gap-2.5 shadow ${
-                            TEAM_BG[p.team] || 'bg-neutral-900 border-neutral-700'
+                          className={`p-3 rounded-lg border flex flex-col gap-2.5 shadow ${
+                            TEAM_BG[p.team] || 'bg-[#16100c] border-amber-900/50'
                           }`}
                         >
                           <div className="flex justify-between items-center gap-2">
                             <div className="flex items-center gap-3 min-w-0">
-                              <div className="w-9 h-9 rounded-lg bg-neutral-950/80 border border-neutral-700 flex items-center justify-center font-bold text-base shrink-0">
-                                {currentQueen === 'fire' ? '🔥' : '🐜'}
+                              <div className="w-9 h-9 rounded bg-[#0c0806] border border-amber-800/55 flex items-center justify-center shrink-0">
+                                {currentQueen === 'fire' ? (
+                                  <Flame className="w-4 h-4 text-orange-400" />
+                                ) : (
+                                  <Crown className="w-4 h-4 text-amber-300" />
+                                )}
                               </div>
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="font-bold text-sm text-neutral-100 truncate">{p.pseudo}</span>
+                                  <span className="font-bold text-sm text-stone-100 truncate">{p.pseudo}</span>
                                   {p.isHost && (
-                                    <span className="px-1.5 py-0.2 bg-amber-500/20 text-amber-400 border border-amber-600/60 rounded text-[9px] font-bold flex items-center gap-0.5">
+                                    <span className="df-kbd px-1.5 py-0.2 text-amber-300 rounded text-[9px] font-bold flex items-center gap-0.5">
                                       <Crown className="w-2.5 h-2.5" /> HÔTE
                                     </span>
                                   )}
                                   {isMe && (
-                                    <span className="px-1.5 py-0.2 bg-emerald-500/20 text-emerald-300 border border-emerald-600/60 rounded text-[9px] font-bold">
+                                    <span className="df-kbd px-1.5 py-0.2 text-emerald-300 rounded text-[9px] font-bold">
                                       VOUS
                                     </span>
                                   )}
                                   {typeof p.pingMs === 'number' && p.pingMs > 0 && (
-                                    <span className="px-1.5 py-0.2 bg-neutral-900/90 text-emerald-300 border border-neutral-700 rounded text-[9px] font-mono tabular-nums">
+                                    <span className="df-kbd px-1.5 py-0.2 text-emerald-300 rounded text-[9px] font-mono tabular-nums">
                                       {p.pingMs}ms
                                     </span>
                                   )}
@@ -621,7 +621,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                                   aria-label="Choisir votre équipe"
                                   value={p.team}
                                   onChange={(e) => multiplayer.setTeam(e.target.value as any)}
-                                  className="bg-neutral-950 border border-neutral-700 rounded px-2 py-1 text-[11px] text-amber-300 font-bold focus:outline-none"
+                                  className="bg-[#0b0806] border border-amber-800/60 rounded px-2 py-1 text-[11px] text-amber-200 font-bold focus:outline-none"
                                 >
                                   <option value="red">Rouge</option>
                                   <option value="blue">Bleu</option>
@@ -632,21 +632,19 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
                               {/* Ready badge */}
                               <span
-                                className={`px-2 py-1 rounded text-xs font-bold border ${
-                                  p.isReady
-                                    ? 'bg-emerald-950 text-emerald-300 border-emerald-600'
-                                    : 'bg-neutral-900 text-neutral-400 border-neutral-700'
+                                className={`df-kbd px-2 py-1 rounded text-xs font-bold ${
+                                  p.isReady ? 'text-emerald-300 border-emerald-500/60' : 'text-stone-400'
                                 }`}
                               >
-                                {p.isReady ? '✓ Prêt' : 'En attente'}
+                                {p.isReady ? 'Prêt' : 'En attente'}
                               </span>
                             </div>
                           </div>
 
                           {/* Queen Selection directly on Player Card */}
                           <div className="pt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
-                            <span className="text-[10px] uppercase tracking-wider text-neutral-300/80 font-bold flex items-center gap-1">
-                              <Crown className="w-3 h-3 text-amber-400" />
+                            <span className="text-[10px] uppercase tracking-wider text-stone-300/80 font-bold flex items-center gap-1">
+                              <Crown className="w-3 h-3 text-amber-300" />
                               Reine :
                             </span>
 
@@ -656,48 +654,42 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                                   type="button"
                                   aria-pressed={currentQueen === 'standard'}
                                   onClick={() => multiplayer.setQueenType('standard')}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border flex items-center gap-1 transition-all cursor-pointer ${
-                                    currentQueen === 'standard'
-                                      ? 'bg-amber-600 text-neutral-950 border-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.35)]'
-                                      : 'bg-neutral-950/80 text-neutral-300 border-neutral-700 hover:border-amber-500/70 hover:text-amber-300'
+                                  className={`df-hud-btn px-2.5 py-1 text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                                    currentQueen === 'standard' ? 'df-hud-btn-gold' : 'text-stone-300'
                                   }`}
                                   title="Reine Standard : Titans CaC blindés et acide classique"
                                 >
                                   <Crown className="w-3 h-3" />
-                                  <span>Reine Standard</span>
+                                  <span>Standard</span>
                                 </button>
 
                                 <button
                                   type="button"
                                   aria-pressed={currentQueen === 'fire'}
                                   onClick={() => multiplayer.setQueenType('fire')}
-                                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border flex items-center gap-1 transition-all cursor-pointer ${
-                                    currentQueen === 'fire'
-                                      ? 'bg-orange-600 text-white border-orange-400 shadow-[0_0_10px_rgba(249,115,22,0.45)]'
-                                      : 'bg-neutral-950/80 text-neutral-300 border-neutral-700 hover:border-orange-500/70 hover:text-orange-300'
+                                  className={`df-hud-btn px-2.5 py-1 text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                                    currentQueen === 'fire' ? 'df-hud-btn-crimson' : 'text-stone-300'
                                   }`}
                                   title="Reine Fire : Titans Cracheurs (Météores) et boules de feu"
                                 >
                                   <Flame className="w-3 h-3" />
-                                  <span>Reine Fire</span>
+                                  <span>Reine de Feu</span>
                                 </button>
                               </div>
                             ) : (
                               <span
-                                className={`px-2 py-0.5 rounded text-[11px] font-bold border flex items-center gap-1 ${
-                                  currentQueen === 'fire'
-                                    ? 'bg-orange-950/90 text-orange-300 border-orange-600/70'
-                                    : 'bg-amber-950/90 text-amber-300 border-amber-600/70'
+                                className={`df-kbd px-2 py-0.5 rounded text-[11px] font-bold flex items-center gap-1 ${
+                                  currentQueen === 'fire' ? 'text-orange-300' : 'text-amber-300'
                                 }`}
                               >
                                 {currentQueen === 'fire' ? (
                                   <>
                                     <Flame className="w-3 h-3 text-orange-400" />
-                                    <span>Reine Fire</span>
+                                    <span>Reine de Feu</span>
                                   </>
                                 ) : (
                                   <>
-                                    <Crown className="w-3 h-3 text-amber-400" />
+                                    <Crown className="w-3 h-3 text-amber-300" />
                                     <span>Reine Standard</span>
                                   </>
                                 )}
@@ -712,19 +704,19 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                     {Array.from({ length: 4 - currentRoom.players.length }).map((_, idx) => (
                       <div
                         key={`empty_${idx}`}
-                        className="p-3 rounded-xl border border-dashed border-neutral-800 bg-neutral-950/40 flex items-center justify-center text-neutral-600 text-xs gap-2"
+                        className="p-3 rounded-lg border border-dashed border-amber-900/40 bg-[#0d0907]/60 flex items-center justify-center text-stone-500 text-xs gap-2"
                       >
-                        <User className="w-4 h-4 opacity-40" />
-                        <span>Emplacement libre pour un joueur ({currentRoom.id})</span>
+                        <User className="w-4 h-4 opacity-50" />
+                        <span>Emplacement libre ({currentRoom.id})</span>
                       </div>
                     ))}
                   </div>
                 </div>
 
                 {/* Right: Room Chat */}
-                <div className="flex flex-col bg-neutral-900/70 border border-neutral-800 rounded-xl overflow-hidden h-[260px] sm:h-[300px]">
-                  <div className="px-3 py-1.5 bg-neutral-900 border-b border-neutral-800 text-[11px] font-bold text-neutral-400 flex items-center gap-1.5">
-                    <Send className="w-3 h-3 text-amber-400" />
+                <div className="df-hud-panel flex flex-col overflow-hidden h-[260px] sm:h-[300px]">
+                  <div className="df-hud-header px-3 py-1.5 text-[11px] font-display font-bold tracking-wider uppercase text-amber-200 flex items-center gap-1.5">
+                    <Send className="w-3 h-3 text-amber-300" />
                     <span>Tchat du salon</span>
                   </div>
 
@@ -735,30 +727,30 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                         key={msg.id}
                         className={`p-1.5 rounded text-[11px] ${
                           msg.system
-                            ? 'bg-neutral-950/80 text-amber-300/80 italic text-center'
-                            : 'bg-neutral-950/60 border border-neutral-800/80'
+                            ? 'bg-[#0b0806]/90 text-amber-300/80 italic text-center'
+                            : 'bg-[#140e0a] border border-amber-900/35'
                         }`}
                       >
-                        {!msg.system && <strong className="text-amber-400 mr-1.5">{msg.sender} :</strong>}
+                        {!msg.system && <strong className="text-amber-300 mr-1.5">{msg.sender} :</strong>}
                         <span>{msg.text}</span>
                       </div>
                     ))}
                   </div>
 
                   {/* Chat input form */}
-                  <form onSubmit={handleSendChat} className="p-1.5 bg-neutral-950 border-t border-neutral-800 flex gap-1">
+                  <form onSubmit={handleSendChat} className="p-1.5 bg-[#0c0806] border-t border-amber-900/40 flex gap-1.5">
                     <input
                       type="text"
                       value={chatInput}
                       onChange={(e) => setChatInput(e.target.value)}
                       placeholder="Message aux membres du terrier..."
                       maxLength={180}
-                      className="flex-1 bg-neutral-900 border border-neutral-700 rounded px-2 py-1 text-xs text-neutral-200 focus:outline-none focus:border-amber-500"
+                      className="flex-1 bg-[#16100c] border border-amber-900/50 rounded px-2 py-1 text-xs text-stone-200 focus:outline-none focus:border-amber-400"
                     />
                     <button
                       type="submit"
                       disabled={!chatInput.trim()}
-                      className="px-3 py-1 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-neutral-950 rounded text-xs font-bold transition-colors cursor-pointer"
+                      className="df-hud-btn df-hud-btn-gold px-3 py-1 text-xs font-bold cursor-pointer"
                     >
                       Envoyer
                     </button>
@@ -767,38 +759,35 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
               </div>
 
               {/* Bottom Action Bar */}
-              <div className="flex flex-wrap justify-between items-center gap-3 pt-2 border-t border-neutral-800">
-                <button
+              <div className="flex flex-wrap justify-between items-center gap-3 pt-3 border-t border-amber-900/45">
+                <FantasyButton
+                  variant="iron"
+                  size="sm"
                   onClick={() => multiplayer.leaveRoom()}
-                  className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-300 hover:text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
                 >
                   Quitter le Salon
-                </button>
+                </FantasyButton>
 
-                <div className="flex items-center gap-2">
-                  {/* Ready Toggle Button */}
-                  <button
+                <div className="flex items-center gap-2.5">
+                  <FantasyButton
+                    variant={myPlayer?.isReady ? 'emerald' : 'iron'}
+                    size="sm"
                     onClick={() => multiplayer.toggleReady()}
-                    className={`px-4 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer border ${
-                      myPlayer?.isReady
-                        ? 'bg-emerald-950 text-emerald-300 border-emerald-600'
-                        : 'bg-neutral-900 hover:bg-neutral-800 text-amber-300 border-amber-600/70'
-                    }`}
                   >
-                    {myPlayer?.isReady ? '✓ Vous êtes Prêt' : 'Se déclarer Prêt'}
-                  </button>
+                    {myPlayer?.isReady ? 'Vous êtes Prêt' : 'Se déclarer Prêt'}
+                  </FantasyButton>
 
-                  {/* Start Game Button (Host Only) */}
                   {isHost ? (
-                    <button
+                    <FantasyButton
+                      variant="gold"
+                      size="md"
                       onClick={() => multiplayer.startGame()}
-                      className="px-6 py-2 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-neutral-950 font-bold rounded-lg text-sm shadow-xl flex items-center gap-2 transition-transform hover:scale-102 cursor-pointer"
+                      icon={<Play className="w-4 h-4 fill-current" />}
                     >
-                      <Play className="w-4 h-4 fill-current" />
-                      <span>LANCER LA PARTIE ({currentRoom.players.length} JOU.)</span>
-                    </button>
+                      Lancer ({currentRoom.players.length} jou.)
+                    </FantasyButton>
                   ) : (
-                    <div className="text-xs text-neutral-400 italic">
+                    <div className="text-xs text-stone-400 italic">
                       En attente que l'hôte lance la partie...
                     </div>
                   )}
@@ -811,25 +800,21 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
             /* ====================================================== */
             <div className="flex flex-col gap-4 font-mono">
               {/* Tab Selector */}
-              <div className="flex items-center gap-2 border-b border-neutral-800 pb-2">
+              <div className="flex items-center gap-2 border-b border-amber-900/40 pb-2.5">
                 <button
                   onClick={() => setActiveTab('browse')}
-                  className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    activeTab === 'browse'
-                      ? 'bg-amber-600 text-neutral-950'
-                      : 'text-neutral-400 hover:text-amber-300 bg-neutral-900/60'
+                  className={`df-hud-btn px-4 py-2 font-display text-xs font-bold tracking-wider uppercase flex items-center gap-2 cursor-pointer ${
+                    activeTab === 'browse' ? 'df-hud-btn-gold' : 'text-stone-300'
                   }`}
                 >
                   <Users className="w-4 h-4" />
-                  <span>Rejoindre une Partie ({availableRooms.length})</span>
+                  <span>Rejoindre ({availableRooms.length})</span>
                 </button>
 
                 <button
                   onClick={() => setActiveTab('create')}
-                  className={`px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    activeTab === 'create'
-                      ? 'bg-amber-600 text-neutral-950'
-                      : 'text-neutral-400 hover:text-amber-300 bg-neutral-900/60'
+                  className={`df-hud-btn px-4 py-2 font-display text-xs font-bold tracking-wider uppercase flex items-center gap-2 cursor-pointer ${
+                    activeTab === 'create' ? 'df-hud-btn-gold' : 'text-stone-300'
                   }`}
                 >
                   <Sparkles className="w-4 h-4" />
@@ -843,112 +828,119 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                   {/* Direct Code Join Form */}
                   <form
                     onSubmit={handleJoinByCode}
-                    className="p-3 bg-neutral-900/80 border border-neutral-800 rounded-xl flex flex-wrap items-center justify-between gap-2 shadow"
+                    className="df-option p-3 flex flex-wrap items-center justify-between gap-2.5"
                   >
                     <div className="flex items-center gap-2 flex-1 min-w-[240px]">
-                      <Radio className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span className="text-xs text-neutral-300 font-bold whitespace-nowrap">CODE SALON DIRECT :</span>
+                      <Radio className="w-4 h-4 text-amber-300 shrink-0" />
+                      <span className="font-display text-[11px] text-amber-200 font-bold tracking-wider uppercase whitespace-nowrap">
+                        Code Salon :
+                      </span>
                       <input
                         type="text"
                         value={joinCodeInput}
                         onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
                         placeholder="Ex: FOURMI-42"
-                        className="bg-neutral-950 border border-neutral-700 rounded px-2.5 py-1 text-xs text-amber-300 font-bold uppercase tracking-wider flex-1 focus:outline-none focus:border-amber-400"
+                        className="bg-[#090605] border border-amber-800/60 rounded px-2.5 py-1.5 text-xs text-amber-200 font-bold uppercase tracking-wider flex-1 focus:outline-none focus:border-amber-400"
                       />
                     </div>
-                    <button
+                    <FantasyButton
                       type="submit"
+                      variant="gold"
+                      size="sm"
                       disabled={!joinCodeInput.trim()}
-                      className="px-4 py-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-neutral-950 rounded text-xs font-bold transition-colors cursor-pointer"
                     >
                       Rejoindre le Code
-                    </button>
+                    </FantasyButton>
                   </form>
 
                   {/* Remote players connection notice */}
-                  <div className="bg-neutral-900/60 border border-neutral-800 rounded-xl p-2.5 sm:p-3 text-xs text-neutral-300 flex items-start gap-2.5">
+                  <div className="df-option p-3 text-xs text-stone-300 flex items-start gap-2.5">
                     <Globe className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                     <div>
-                      <span className="font-bold text-neutral-200 block text-xs">
-                        Connexion Multijoueur Mondiale (Peer-to-Peer STUN) :
+                      <span className="font-display font-bold text-amber-100 block text-xs tracking-wide uppercase">
+                        Connexion Multijoueur Mondiale (Peer-to-Peer)
                       </span>
-                      <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
-                        Vous pouvez jouer avec vos amis même s'ils sont hors de votre réseau local (en 4G/5G, sur une autre box ou à distance). Collez leur <strong>lien d'invitation direct</strong> ou tapez leur <strong>code de salon</strong> ci-dessus !
+                      <p className="text-[11px] text-stone-400 mt-0.5 leading-relaxed">
+                        Jouez avec vos amis hors réseau local (4G/5G ou autre box). Collez leur <strong>lien d'invitation direct</strong> ou saisissez leur <strong>code de salon</strong> ci-dessus.
                       </p>
                     </div>
                   </div>
 
                   {/* Active Rooms List */}
                   <div className="flex flex-col gap-2">
-                    <div className="flex justify-between items-center text-xs text-neutral-400">
-                      <span className="font-bold flex items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-amber-400" />
-                        SALONS PUBLICS EN COURS ({availableRooms.length}) :
+                    <div className="flex justify-between items-center text-xs text-stone-400">
+                      <span className="font-display font-bold tracking-wider uppercase text-amber-200/85 flex items-center gap-1.5">
+                        <Users className="w-3.5 h-3.5 text-amber-300" />
+                        Salons publics ({availableRooms.length})
                       </span>
                       <button
                         onClick={() => multiplayer.getRooms()}
-                        className="text-[11px] text-amber-400 hover:text-amber-300 flex items-center gap-1 cursor-pointer font-bold transition-colors bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 hover:border-amber-500/80 px-2 py-0.5 rounded shadow"
+                        className="df-hud-btn px-2.5 py-1 text-[11px] text-amber-200 flex items-center gap-1.5 cursor-pointer font-bold"
                         title="Actualiser la liste des salons"
                       >
-                        <RefreshCw className="w-3 h-3 text-amber-400" />
+                        <RefreshCw className="w-3 h-3 text-amber-300" />
                         <span>Actualiser</span>
                       </button>
                     </div>
 
                     {availableRooms.length === 0 ? (
-                      <div className="p-8 text-center bg-neutral-900/40 border border-dashed border-neutral-800 rounded-xl flex flex-col items-center gap-3">
-                        <Users className="w-8 h-8 text-neutral-600" />
+                      <div className="df-option p-8 text-center border-dashed flex flex-col items-center gap-3">
+                        <Users className="w-8 h-8 text-amber-700/60" />
                         <div>
-                          <p className="text-neutral-400 text-xs font-bold">Aucun salon public en attente pour le moment</p>
-                          <p className="text-neutral-500 text-[11px] mt-0.5">
-                            Créez votre propre salon et partagez le code avec vos amis pour commencer !
+                          <p className="font-display text-amber-200/90 text-xs font-bold uppercase tracking-wider">
+                            Aucun salon public en attente
+                          </p>
+                          <p className="text-stone-400 text-[11px] mt-1">
+                            Créez votre propre salon et partagez le code avec vos amis pour commencer.
                           </p>
                         </div>
-                        <button
+                        <FantasyButton
+                          variant="gold"
+                          size="sm"
                           onClick={() => setActiveTab('create')}
-                          className="px-4 py-1.5 bg-amber-600 hover:bg-amber-500 text-neutral-950 font-bold text-xs rounded transition-colors cursor-pointer"
                         >
                           Créer le premier salon
-                        </button>
+                        </FantasyButton>
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         {availableRooms.map((r) => (
                           <div
                             key={r.id}
-                            className="p-3 bg-neutral-900/90 hover:bg-neutral-900 border border-neutral-800 hover:border-amber-700/80 rounded-xl transition-all shadow flex flex-col justify-between gap-2.5"
+                            className="df-option p-3.5 flex flex-col justify-between gap-2.5"
                           >
-                            <div className="flex justify-between items-start">
+                            <div className="flex justify-between items-start gap-2">
                               <div>
-                                <h4 className="text-sm font-bold text-neutral-100">{r.name}</h4>
-                                <span className="text-[11px] text-neutral-400 block mt-0.5">
-                                  Hôte : <strong className="text-amber-400">{r.hostName}</strong> · Code :{' '}
-                                  <span className="text-amber-300 font-bold">{r.id}</span>
+                                <h4 className="font-display text-sm font-bold text-amber-100">{r.name}</h4>
+                                <span className="text-[11px] text-stone-400 block mt-0.5">
+                                  Hôte : <strong className="text-amber-300">{r.hostName}</strong> · Code :{' '}
+                                  <span className="text-amber-200 font-bold">{r.id}</span>
                                 </span>
                               </div>
                               <span
-                                className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                className={`df-kbd px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
                                   r.mode === 'waves'
-                                    ? 'bg-amber-950/80 border-amber-600 text-amber-300'
+                                    ? 'text-amber-300'
                                     : r.mode === 'pvp'
-                                    ? 'bg-rose-950/80 border-rose-600 text-rose-300'
-                                    : 'bg-sky-950/80 border-sky-600 text-sky-300'
+                                    ? 'text-rose-300'
+                                    : 'text-sky-300'
                                 }`}
                               >
-                                {r.mode === 'waves' ? '🌊 Vagues' : r.mode === 'pvp' ? '⚔️ PvP' : '🚩 CTF'}
+                                {r.mode === 'waves' ? 'Vagues' : r.mode === 'pvp' ? 'PvP' : 'CTF'}
                               </span>
                             </div>
 
-                            <div className="flex justify-between items-center border-t border-neutral-800/80 pt-2">
-                              <span className="text-[11px] text-neutral-400">
+                            <div className="flex justify-between items-center border-t border-amber-900/35 pt-2">
+                              <span className="text-[11px] text-stone-400">
                                 {r.playerCount}/{r.maxPlayers} joueurs
                               </span>
-                              <button
+                              <FantasyButton
+                                variant="gold"
+                                size="sm"
                                 onClick={() => multiplayer.joinRoom(r.id, pseudo)}
-                                className="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-neutral-950 rounded text-xs font-bold transition-colors cursor-pointer"
                               >
                                 Rejoindre
-                              </button>
+                              </FantasyButton>
                             </div>
                           </div>
                         ))}
@@ -960,22 +952,24 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                 /* Create Room Form */
                 <form onSubmit={handleCreateRoom} className="flex flex-col gap-4">
                   <div className="flex flex-col gap-1.5">
-                    <label className="text-xs text-neutral-300 font-bold">NOM DU SALON :</label>
+                    <label className="font-display text-xs text-amber-200 font-bold tracking-wider uppercase">
+                      Nom du Salon :
+                    </label>
                     <input
                       type="text"
                       value={createRoomName}
                       onChange={(e) => setCreateRoomName(e.target.value)}
                       placeholder={`Ex: La Guerre des Terriers de ${pseudo}`}
                       maxLength={32}
-                      className="bg-neutral-900 border border-neutral-700 rounded-lg px-3 py-2 text-sm text-neutral-100 focus:outline-none focus:border-amber-400 font-mono"
+                      className="bg-[#090605] border border-amber-800/60 rounded-md px-3 py-2 text-sm text-amber-100 focus:outline-none focus:border-amber-400 font-mono shadow-inner"
                     />
                   </div>
 
                   {/* Mode Configuration Cards */}
                   <div className="flex flex-col gap-2">
-                    <label className="text-xs text-neutral-300 font-bold flex items-center gap-1.5">
-                      <Settings className="w-3.5 h-3.5 text-amber-400" />
-                      CHOIX DU MODE DE JEU :
+                    <label className="font-display text-xs text-amber-200 font-bold tracking-wider uppercase flex items-center gap-1.5">
+                      <Settings className="w-3.5 h-3.5 text-amber-300" />
+                      Choix du Mode de Jeu
                     </label>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
@@ -983,32 +977,30 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                       <button
                         type="button"
                         onClick={() => setCreateMode('waves')}
-                        className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-all cursor-pointer ${
-                          createMode === 'waves'
-                            ? 'bg-amber-950/70 border-amber-500 shadow-lg'
-                            : 'bg-neutral-900/60 border-neutral-800 hover:border-neutral-700'
+                        className={`df-option p-3.5 text-left flex flex-col justify-between cursor-pointer ${
+                          createMode === 'waves' ? 'df-option-gold' : ''
                         }`}
                       >
                         <div>
-                          <div className="flex items-center gap-1.5 text-amber-400 font-bold text-sm mb-1">
+                          <div className="flex items-center gap-1.5 text-amber-300 font-display font-bold text-sm mb-1">
                             <Waves className="w-4 h-4" />
-                            <span>1. Vagues d'Attaques</span>
+                            <span>Vagues d'Attaques</span>
                           </div>
-                          <p className="text-[11px] text-neutral-400 leading-relaxed">
-                            Coopérez pour miner, vous étendre sur le mucus et repousser les invasions prédatrices souterraines (Boss à la vague 5).
+                          <p className="text-[11px] text-stone-400 leading-relaxed">
+                            Coopérez pour miner, vous étendre sur le mucus et repousser les invasions souterraines (Boss toutes les 5 vagues).
                           </p>
                         </div>
 
                         {createMode === 'waves' && (
-                          <div className="mt-3 pt-2 border-t border-amber-900/60 flex items-center justify-between text-[10px]">
-                            <span className="text-neutral-400">Objectif :</span>
+                          <div className="mt-3 pt-2 border-t border-amber-800/50 flex items-center justify-between text-[10px]">
+                            <span className="text-stone-400">Objectif :</span>
                             <div className="flex gap-1">
                               {[10, 20, 999].map((w) => (
                                 <span
                                   key={w}
                                   onClick={(e) => { e.stopPropagation(); setCreateWaveLimit(w); }}
-                                  className={`px-1.5 py-0.5 rounded cursor-pointer font-bold ${
-                                    createWaveLimit === w ? 'bg-amber-600 text-neutral-950' : 'bg-neutral-800 text-neutral-400'
+                                  className={`df-hud-btn px-1.5 py-0.5 cursor-pointer font-bold ${
+                                    createWaveLimit === w ? 'df-hud-btn-gold' : 'text-stone-400'
                                   }`}
                                 >
                                   {w === 999 ? 'Infini' : `${w} v.`}
@@ -1023,24 +1015,22 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                       <button
                         type="button"
                         onClick={() => setCreateMode('pvp')}
-                        className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-all cursor-pointer ${
-                          createMode === 'pvp'
-                            ? 'bg-rose-950/70 border-rose-500 shadow-lg'
-                            : 'bg-neutral-900/60 border-neutral-800 hover:border-neutral-700'
+                        className={`df-option p-3.5 text-left flex flex-col justify-between cursor-pointer ${
+                          createMode === 'pvp' ? 'df-option-crimson' : ''
                         }`}
                       >
                         <div>
-                          <div className="flex items-center gap-1.5 text-rose-400 font-bold text-sm mb-1">
+                          <div className="flex items-center gap-1.5 text-rose-300 font-display font-bold text-sm mb-1">
                             <Swords className="w-4 h-4" />
-                            <span>2. Les Uns Contre Les Autres</span>
+                            <span>Match à Mort</span>
                           </div>
-                          <p className="text-[11px] text-neutral-400 leading-relaxed">
+                          <p className="text-[11px] text-stone-400 leading-relaxed">
                             Chaque joueur défend son terrier et sa Reine. Récoltez en zone neutre, levez votre armée et abattez les Reines adverses !
                           </p>
                         </div>
 
-                        <div className="mt-3 pt-2 border-t border-neutral-800 text-[10px] text-rose-300 font-bold">
-                          ⚔️ Match à Mort (PvP total)
+                        <div className="mt-3 pt-2 border-t border-amber-900/40 text-[10px] text-rose-300 font-display uppercase tracking-wider font-bold">
+                          PvP Total
                         </div>
                       </button>
 
@@ -1048,35 +1038,33 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                       <button
                         type="button"
                         onClick={() => setCreateMode('ctf')}
-                        className={`p-3 rounded-xl border text-left flex flex-col justify-between transition-all cursor-pointer ${
-                          createMode === 'ctf'
-                            ? 'bg-sky-950/70 border-sky-500 shadow-lg'
-                            : 'bg-neutral-900/60 border-neutral-800 hover:border-neutral-700'
+                        className={`df-option p-3.5 text-left flex flex-col justify-between cursor-pointer ${
+                          createMode === 'ctf' ? 'border-sky-400 bg-sky-950/45' : ''
                         }`}
                       >
                         <div>
-                          <div className="flex items-center gap-1.5 text-sky-400 font-bold text-sm mb-1">
+                          <div className="flex items-center gap-1.5 text-sky-300 font-display font-bold text-sm mb-1">
                             <Flag className="w-4 h-4" />
-                            <span>3. Capture de Drapeau</span>
+                            <span>Capture Drapeau</span>
                           </div>
-                          <p className="text-[11px] text-neutral-400 leading-relaxed">
-                            La Relique Sacrée de Nectar est au centre. Récupérez-la avec vos ouvrières ou soldats et ramenez-la dans votre base !
+                          <p className="text-[11px] text-stone-400 leading-relaxed">
+                            La Relique Sacrée de Nectar est au centre. Récupérez-la avec vos combattants et ramenez-la dans votre base !
                           </p>
                         </div>
 
                         {createMode === 'ctf' && (
-                          <div className="mt-3 pt-2 border-t border-sky-900/60 flex items-center justify-between text-[10px]">
-                            <span className="text-neutral-400">Score pour gagner :</span>
+                          <div className="mt-3 pt-2 border-t border-sky-800/50 flex items-center justify-between text-[10px]">
+                            <span className="text-stone-400">Objectif :</span>
                             <div className="flex gap-1">
                               {[3, 5, 7].map((s) => (
                                 <span
                                   key={s}
                                   onClick={(e) => { e.stopPropagation(); setCreateFlagScore(s); }}
-                                  className={`px-1.5 py-0.5 rounded cursor-pointer font-bold ${
-                                    createFlagScore === s ? 'bg-sky-600 text-white' : 'bg-neutral-800 text-neutral-400'
+                                  className={`df-hud-btn px-1.5 py-0.5 cursor-pointer font-bold ${
+                                    createFlagScore === s ? 'df-hud-btn-sky' : 'text-stone-400'
                                   }`}
                                 >
-                                  {s} reliques
+                                  {s} rel.
                                 </span>
                               ))}
                             </div>
@@ -1086,13 +1074,15 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                     </div>
                   </div>
 
-                  <button
+                  <FantasyButton
                     type="submit"
-                    className="w-full py-3 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-neutral-950 font-bold rounded-xl text-sm shadow-xl flex items-center justify-center gap-2 cursor-pointer transition-transform hover:scale-101 mt-2"
+                    variant="gold"
+                    size="lg"
+                    icon={<Crown className="w-4 h-4" />}
+                    className="w-full mt-2"
                   >
-                    <Crown className="w-4 h-4" />
-                    <span>CRÉER ET OUVRIR LE SALON</span>
-                  </button>
+                    Créer et ouvrir le salon
+                  </FantasyButton>
                 </form>
               )}
             </div>

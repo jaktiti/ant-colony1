@@ -72,7 +72,7 @@ export interface AntEntity {
   tempLifetime?: number;
   isCloaked?: boolean;         // stealth camouflage mode
   energy?: number;             // Queen energy
-  maxEnergy?: number;          // Queen max energy (250)
+  maxEnergy?: number;          // Queen max energy (150)
   pathWaypoints?: Vector2D[];  // Real-time A* waypoints
   pathIndex?: number;          // Current waypoint index
   pathTimer?: number;          // Real-time path recalculation timer
@@ -215,7 +215,14 @@ export interface BuildingEntity {
   turretAttackTimer?: number;                  // For turret shooting
   turretRange?: number;
   turretDamage?: number;
-  regenTimer?: number;                         // For turret HP regeneration
+  turretDamageLevel?: number;                  // Local turret damage upgrade level (0..4)
+  turretRangeLevel?: number;                   // Local turret range upgrade level (0..3)
+  turretRegenLevel?: number;                   // Local turret regen upgrade level (0..2)
+  turretHpLevel?: number;                      // Local turret HP upgrade level (0..4)
+  buildingRegenLevel?: number;                 // Personal building regen upgrade level (0..2, all buildings)
+  defenseGuardLevel?: number;                  // Personal defense nest guard capacity level (0..3 -> 2..5 guards)
+  researchQueue?: ResearchQueueItem[];         // Local building research queue (max 3)
+  regenTimer?: number;                         // For personal building HP regeneration
   upkeepTimer?: number;                        // For mucus spreader upkeep (consumes 2 every 4s)
   isActive?: boolean;                          // If mucus spreader has food
   team?: 'red' | 'blue' | 'green' | 'purple';  // Colony team
@@ -323,52 +330,44 @@ export interface PheromoneBeacon {
   life: number;
 }
 
+export type QueenUpgradeId =
+  | 'meleeDamageLevel'
+  | 'globalArmorLevel'
+  | 'unitRegenLevel'
+  | 'queenEnergyRegenLevel'
+  | 'soldierSpeedLevel'
+  | 'spitterDamageLevel'
+  | 'titanHpLevel';
+
+export type TurretUpgradeId =
+  | 'turretDamageLevel'
+  | 'turretRangeLevel'
+  | 'turretRegenLevel'
+  | 'turretHpLevel';
+
+export type BuildingUpgradeId = TurretUpgradeId | 'buildingRegenLevel' | 'defenseGuardLevel';
+
+export interface ResearchQueueItem {
+  id: string;
+  upgradeId: QueenUpgradeId | BuildingUpgradeId;
+  name: string;
+  targetLevel: number;
+  costFood: number;
+  duration: number;
+  remaining: number;
+}
+
 export interface UpgradesState {
-  // 👑 Reine (Queen)
-  queenDamageLevel: number;
-  queenHpLevel: number;
-  queenRegenLevel: number;
-  diggingSpeedLevel: number;
-  queenEnergyRegenLevel: number;
+  // Générales (Colonie via Reine)
+  meleeDamageLevel: number;       // 0..4 (Reine + murs/rochers, Ouvrières, Soldats, Titans, Gardes)
+  globalArmorLevel: number;       // 0..4 (Réduction de dégâts sur TOUTES les unités)
+  unitRegenLevel: number;         // 0..3 (Régénération PV passive sur TOUTES les unités)
+  queenEnergyRegenLevel: number;  // 0..4 (Régénération d'énergie de la Reine)
 
-  // 🐜 Ouvrière (Worker)
-  workerSpeedLevel: number;
-  workerHarvestSpeedLevel: number;
-  workerArmorLevel: number;
-
-  // ⚔️ Soldat (Soldier)
-  soldierDamageLevel: number;
-  soldierArmorLevel: number;
-  soldierAttackSpeedLevel: number;
-
-  // 🧪 Cracheuse (Spitter)
-  spitterDamageLevel: number;
-  spitterRangeLevel: number;
-  spitterAttackSpeedLevel: number;
-
-  // ⚡ Vitesse de Production de Combat (Soldats & Cracheurs)
-  combatProductionSpeedLevel: number;
-
-  // 🛡️ Titan
-  titanHpLevel: number;
-  titanDamageLevel: number;
-  titanArmorLevel: number;
-
-  // 🏰 Tourelle (Turret)
-  turretDamageLevel: number;
-  turretRangeLevel: number;
-  turretRegenLevel: number;
-  turretHpLevel: number;
-
-  // 🕸️ Défense & Mucus
-  defenseSlowUpgrade: boolean;
-
-  // Legacy mappings for backwards compatibility
-  chitinArmorLevel?: number;
-  mandibleSharpeningLevel?: number;
-  acidPotencyLevel?: number;
-  incubationSpeedLevel?: number;
-  pheromoneEfficiencyLevel?: number;
+  // Spécialisées (via Reine)
+  soldierSpeedLevel: number;      // 0..1 (Vitesse de déplacement des Soldats uniquement)
+  spitterDamageLevel: number;     // 0..4 (Dégâts d'acide personnels des Cracheurs)
+  titanHpLevel: number;           // 0..2 (+150 PV max par niveau pour les Titans)
 }
 
 export interface WaveInfo {

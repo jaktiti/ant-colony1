@@ -7,12 +7,12 @@ import assert from 'node:assert/strict';
 import { AntColonyEngine, TILE_SIZE } from './engine';
 import {
   calculateAntMaxHp,
-  calculateAntRange,
-  calculateAntAttackCooldown,
-  calculateWorkerHarvestYield,
+  calculateAntDamage,
+  calculateAntSpeed,
   calculateFireTitanDamage,
   calculateProjectileDamageAfterArmor,
   calculateBatchSiphonCost,
+  createDefaultUpgrades,
 } from './rules';
 import { UpgradesState } from './types';
 
@@ -49,31 +49,7 @@ function createMockCanvas(): HTMLCanvasElement {
   } as unknown as HTMLCanvasElement;
 }
 
-const zeroUpgrades: UpgradesState = {
-  queenDamageLevel: 0,
-  queenHpLevel: 0,
-  queenRegenLevel: 0,
-  diggingSpeedLevel: 0,
-  queenEnergyRegenLevel: 0,
-  workerSpeedLevel: 0,
-  workerHarvestSpeedLevel: 0,
-  workerArmorLevel: 0,
-  soldierDamageLevel: 0,
-  soldierArmorLevel: 0,
-  soldierAttackSpeedLevel: 0,
-  spitterDamageLevel: 0,
-  spitterRangeLevel: 0,
-  spitterAttackSpeedLevel: 0,
-  titanHpLevel: 0,
-  titanDamageLevel: 0,
-  titanArmorLevel: 0,
-  turretDamageLevel: 0,
-  turretRangeLevel: 0,
-  turretRegenLevel: 0,
-  turretHpLevel: 0,
-  defenseSlowUpgrade: false,
-  combatProductionSpeedLevel: 0,
-};
+const zeroUpgrades: UpgradesState = createDefaultUpgrades();
 
 test('Adjacent Forager Nests are individually selectable without padding steal and batch-convert to Siphon cleanly', () => {
   const engine = new AntColonyEngine(createMockCanvas(), {
@@ -82,7 +58,6 @@ test('Adjacent Forager Nests are individually selectable without padding steal a
     onVictory: () => {},
   });
 
-  // Clear a 2x2 grid of mucus tiles at (2,2), (3,2), (2,3), (3,3)
   const coords = [
     [2, 2],
     [3, 2],
@@ -101,7 +76,6 @@ test('Adjacent Forager Nests are individually selectable without padding steal a
   }
   assert.equal(engine.buildings.length, 4);
 
-  // Clicking near the left edge of adjacent nest (3,2) must select (3,2), NOT (2,2)!
   const edgeX = 3 * TILE_SIZE + 5;
   const edgeY = 2 * TILE_SIZE + 30;
   const clicked = engine.getBuildingAtWorld(edgeX, edgeY, 24);
@@ -109,7 +83,6 @@ test('Adjacent Forager Nests are individually selectable without padding steal a
   assert.equal(clicked.gridX, 3);
   assert.equal(clicked.gridY, 2);
 
-  // Batch-convert ALL 4 Forager Nests to Siphon mode (10 + 11 + 12 + 13 = 46 N)
   assert.equal(calculateBatchSiphonCost(0, 4), 46);
   const foodBefore = engine.colonyResources.food;
   const converted = engine.specializeAllHarvestersToSiphon();
@@ -121,7 +94,6 @@ test('Adjacent Forager Nests are individually selectable without padding steal a
     true
   );
 
-  // destroyBuilding works even with a shallow-cloned selectedBuilding object
   const clone = { ...engine.buildings[0] };
   engine.destroyBuilding(clone);
   assert.equal(engine.buildings.length, 3);
@@ -129,30 +101,45 @@ test('Adjacent Forager Nests are individually selectable without padding steal a
   engine.stop();
 });
 
-test('Turret upgraded range projectiles reach max range, Defense Nest avoids walls, and enemy projectiles destroy buildings', () => {
+test('Local Turret upgrades isolate per turret, disable firing while upgrading, and Defense Nest slow is local & instant', () => {
   const engine = new AntColonyEngine(createMockCanvas(), {
     onStateUpdate: () => {},
     onGameOver: () => {},
     onVictory: () => {},
   });
 
-  // Prepare mucus tile at (5,5)
-  const tile = engine.getTile(5, 5)!;
-  tile.blocked = false;
-  tile.hasMucus = true;
-  engine.colonyResources.food = 1000;
+  for (const [c, r] of [[5, 5], [7, 5], [5, 7], [7, 7]]) {
+    const t = engine.getTile(c, r)!;
+    t.blocked = false;
+    t.hasMucus = true;
+  }
+  engine.colonyResources.food = 1500;
   assert.equal(engine.constructBuilding('turret', 5, 5), true);
-  const turret = engine.buildings[0];
+  assert.equal(engine.constructBuilding('turret', 7, 5), true);
+  assert.equal(engine.constructBuilding('defense_nest', 5, 7), true);
+  assert.equal(engine.constructBuilding('defense_nest', 7, 7), true);
 
-  // Upgrade turret range to max (level 3 -> 340px)
-  engine.upgrades.turretRangeLevel = 3;
-  // Place enemy at 320px away (within 340px range)
+  const turretA = engine.buildings[0];
+  const turretB = engine.buildings[1];
+  const nestA = engine.buildings[2];
+  const nestB = engine.buildings[3];
+
+  // Defense Nest Slow Slime is instant & applies ONLY to nestA (not nestB)
+  const foodBeforeSlow = engine.colonyResources.food;
+  assert.equal(engine.upgradeDefenseNestSlow(nestA.id), true);
+  assert.equal(engine.colonyResources.food, foodBeforeSlow - 70);
+  assert.equal(nestA.hasSlowUpgrade, true);
+  assert.equal(nestB.hasSlowUpgrade, false);
+  // Buying twice on same nest fails
+  assert.equal(engine.upgradeDefenseNestSlow(nestA.id), false);
+
+  // Place enemy inside turretA range
   engine.enemies.push({
-    id: 'enemy_far',
+    id: 'enemy_near',
     type: 'termite',
     name: 'Termite',
-    x: turret.worldX + 320,
-    y: turret.worldY,
+    x: turretA.worldX + 120,
+    y: turretA.worldY,
     vx: 0,
     vy: 0,
     targetPos: null,
@@ -175,20 +162,39 @@ test('Turret upgraded range projectiles reach max range, Defense Nest avoids wal
     targetBuildingId: null,
   });
 
-  // Trigger turret fire
-  turret.turretAttackTimer = 1.0;
+  // Queue local range upgrade on turretA -> turretA CANNOT fire while upgrading!
+  assert.equal(engine.queueTurretUpgrade(turretA.id, 'turretRangeLevel'), true);
+  // Duplicate stacking on same turret is rejected
+  assert.equal(engine.queueTurretUpgrade(turretA.id, 'turretRangeLevel'), false);
+  turretA.turretAttackTimer = 2.0;
+  // @ts-expect-error accessing updateBuildings for test verification
+  engine.updateBuildings(0.1);
+  assert.equal(engine.projectiles.some((p) => p.type === 'spine'), false, 'Turret must NOT fire while upgrading');
+
+  // Complete turretA range upgrade (50s) -> ONLY turretA gains turretRangeLevel = 1 (turretB stays 0)
+  turretA.researchQueue![0].remaining = 0.05;
+  // @ts-expect-error accessing updateBuildings for test verification
+  engine.updateBuildings(0.1);
+  assert.equal(turretA.turretRangeLevel, 1);
+  assert.equal(turretB.turretRangeLevel, 0);
+  assert.equal(turretA.researchQueue!.length, 0);
+
+  // Now set turretA to max local range (3 -> 340px) and verify firing resumes and reaches 320px enemy
+  turretA.turretRangeLevel = 3;
+  engine.enemies[0].x = turretA.worldX + 320;
+  turretA.turretAttackTimer = 1.0;
   // @ts-expect-error accessing updateBuildings for test verification
   engine.updateBuildings(0.1);
   const spine = engine.projectiles.find((p) => p.type === 'spine');
-  assert.ok(spine, 'Turret should fire a spine projectile at 320px enemy');
+  assert.ok(spine, 'Turret must resume firing after upgrade finishes');
   assert.ok(spine.speed * spine.maxLife >= 340, 'Upgraded turret spine must travel past max range (340px)');
 
-  // Enemy projectile reducing turret HP to <= 0 must destroy the building cleanly
-  turret.hp = 10;
+  // Enemy projectile reducing turretA HP to <= 0 must destroy the building cleanly
+  turretA.hp = 10;
   engine.projectiles.push({
     id: 'enemy_acid_kill',
-    x: turret.worldX,
-    y: turret.worldY,
+    x: turretA.worldX,
+    y: turretA.worldY,
     vx: 0,
     vy: 0,
     speed: 260,
@@ -200,7 +206,7 @@ test('Turret upgraded range projectiles reach max range, Defense Nest avoids wal
   });
   // @ts-expect-error accessing updateProjectiles for test verification
   engine.updateProjectiles(0.016);
-  assert.equal(engine.buildings.length, 0, 'Building killed by enemy projectile must be destroyed');
+  assert.equal(engine.buildings.some((b) => b.id === turretA.id), false);
 
   engine.stop();
 });
@@ -226,45 +232,33 @@ test('Titan Chamber reserves population during incubation so 200 N Titan always 
   const popBefore = engine.colonyResources.population;
   assert.equal(engine.buyTitan(chamber.id), true);
   engine.updateColonyPopulation();
-  assert.equal(engine.colonyResources.population, popBefore + 1, 'In-progress Titan reserves 1 population slot');
+  assert.equal(engine.colonyResources.population, popBefore + 1);
 
-  // Complete incubation
   chamber.titanProductionTimer = 0.05;
   // @ts-expect-error accessing updateBuildings for test verification
   engine.updateBuildings(0.1);
   assert.equal(chamber.isProducingTitan, false);
-  assert.ok(engine.ants.some((a) => a.caste === 'titan'), 'Paid Titan must spawn when production finishes');
+  assert.ok(engine.ants.some((a) => a.caste === 'titan'));
 
   engine.stop();
 });
 
-test('Unit upgrades apply cleanly and Standard Titan vs Fire Titan stats are balanced', () => {
-  // Pure math checks
+test('Queen 3-slot research queue enforces timer, lock, 100% cancel refund, and applies upgrades to living units', () => {
   const upgraded: UpgradesState = {
     ...zeroUpgrades,
-    workerArmorLevel: 2,
-    workerHarvestSpeedLevel: 2,
-    soldierArmorLevel: 2,
-    soldierAttackSpeedLevel: 2,
-    spitterRangeLevel: 2,
-    spitterAttackSpeedLevel: 2,
+    meleeDamageLevel: 2,
+    spitterDamageLevel: 2,
+    soldierSpeedLevel: 1,
     titanHpLevel: 2,
-    titanDamageLevel: 2,
   };
-
-  assert.equal(calculateAntMaxHp('worker', upgraded), 45 + 30);
-  assert.equal(calculateAntMaxHp('soldier', upgraded), 130 + 70);
-  assert.equal(calculateAntMaxHp('titan', upgraded, 'standard'), 360 + 200);
-  assert.equal(calculateAntMaxHp('titan', upgraded, 'fire'), 260 + 170);
-  assert.ok(calculateAntMaxHp('titan', upgraded, 'standard') > calculateAntMaxHp('titan', upgraded, 'fire'));
-  assert.equal(calculateAntRange('spitter', upgraded), 160 + 50);
-  assert.ok(calculateAntAttackCooldown('soldier', upgraded) < 0.7);
-  assert.ok(calculateAntAttackCooldown('spitter', upgraded) < 1.2);
-  assert.equal(calculateWorkerHarvestYield(10, upgraded), 14);
+  assert.equal(calculateAntMaxHp('titan', upgraded, 'standard'), 360 + 300);
+  assert.equal(calculateAntMaxHp('titan', upgraded, 'fire'), 260 + 300);
+  assert.equal(calculateAntDamage('soldier', upgraded), 18 + 12);
+  assert.equal(calculateAntDamage('spitter', upgraded), 24 + 16);
+  assert.equal(calculateAntSpeed('soldier', upgraded), Math.round(105 * 1.25));
   assert.equal(calculateFireTitanDamage(zeroUpgrades), Math.round(42 * 1.15));
   assert.equal(calculateProjectileDamageAfterArmor(24, 10), 19);
 
-  // Retroactive application on living units in engine
   const engine = new AntColonyEngine(createMockCanvas(), {
     onStateUpdate: () => {},
     onGameOver: () => {},
@@ -275,12 +269,39 @@ test('Unit upgrades apply cleanly and Standard Titan vs Fire Titan stats are bal
   const spitter = engine.createAnt('spitter', 420, 400);
   engine.ants.push(soldier, spitter);
 
-  assert.equal(engine.purchaseUpgrade('soldierArmorLevel'), true);
-  assert.equal(soldier.maxHp, 165);
-  assert.equal(engine.purchaseUpgrade('spitterRangeLevel'), true);
-  assert.equal(spitter.range, 185);
-  assert.equal(engine.purchaseUpgrade('soldierAttackSpeedLevel'), true);
-  assert.ok(soldier.attackCooldown < 0.7);
+  // Queue 3 different upgrades
+  assert.equal(engine.queueQueenUpgrade('meleeDamageLevel'), true);
+  // Cannot stack same upgrade while active
+  assert.equal(engine.queueQueenUpgrade('meleeDamageLevel'), false);
+  assert.equal(engine.queueQueenUpgrade('soldierSpeedLevel'), true);
+  assert.equal(engine.queueQueenUpgrade('spitterDamageLevel'), true);
+  // 4th upgrade rejected (queue max = 3)
+  assert.equal(engine.queueQueenUpgrade('titanHpLevel'), false);
+  assert.equal(engine.queenResearchQueue.length, 3);
+  assert.equal(engine.queenResearchQueue[0].duration, 50);
+
+  // Cancel 3rd item (spitterDamageLevel) -> 100% refund & unlocked
+  const foodBeforeCancel = engine.colonyResources.food;
+  const thirdCost = engine.queenResearchQueue[2].costFood;
+  assert.equal(engine.cancelQueenResearch(2), true);
+  assert.equal(engine.colonyResources.food, foodBeforeCancel + thirdCost);
+  assert.equal(engine.queenResearchQueue.length, 2);
+
+  // Finish item #1 (meleeDamageLevel) -> Soldier gains +6 dmg, Spitter stays 24 dmg!
+  engine.queenResearchQueue[0].remaining = 0.05;
+  // @ts-expect-error accessing updateQueenResearch for test verification
+  engine.updateQueenResearch(0.1);
+  assert.equal(engine.upgrades.meleeDamageLevel, 1);
+  assert.equal(soldier.damage, 24);
+  assert.equal(spitter.damage, 24);
+
+  // Finish item #2 (soldierSpeedLevel) -> Soldier speed increases +25%, Spitter unchanged
+  engine.queenResearchQueue[0].remaining = 0.05;
+  // @ts-expect-error accessing updateQueenResearch for test verification
+  engine.updateQueenResearch(0.1);
+  assert.equal(engine.upgrades.soldierSpeedLevel, 1);
+  assert.equal(soldier.speed, Math.round(105 * 1.25));
+  assert.equal(spitter.speed, 95);
 
   engine.stop();
 });

@@ -46,6 +46,11 @@ export interface DesktopBridge {
   startDownload?: () => Promise<boolean>;
   installUpdateNow: () => Promise<boolean>;
   openExternal?: (url: string) => Promise<boolean>;
+  applyDisplaySettings?: (opts: {
+    displayMode: 'windowed' | 'borderless' | 'fullscreen';
+    width?: number | null;
+    height?: number | null;
+  }) => Promise<boolean>;
   quitApp: () => Promise<void>;
   onUpdateState: (callback: (state: DesktopUpdateState) => void) => () => void;
 }

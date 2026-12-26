@@ -7,6 +7,7 @@ import React from 'react';
 import { Crown, RotateCcw, Home, Trophy, Bug, Sparkles, Swords, Clock } from 'lucide-react';
 import { RunStats } from '../game/types';
 import { calculateScore } from '../game/rules';
+import { FantasyButton } from './FantasyButton';
 
 interface VictoryModalProps {
   stats: RunStats;
@@ -163,31 +164,37 @@ export const VictoryModal: React.FC<VictoryModalProps> = ({
         {/* Action Buttons */}
         <div className="flex flex-col gap-2.5">
           {onContinueEndless && (
-            <button
+            <FantasyButton
+              variant="amethyst"
+              size="lg"
+              icon={<Sparkles className="w-4 h-4" />}
               onClick={onContinueEndless}
-              className="w-full py-3 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-amber-50 font-black tracking-wider uppercase rounded text-sm flex items-center justify-center gap-2 cursor-pointer shadow-[0_0_20px_rgba(168,85,247,0.4)] border border-purple-400/50"
+              className="w-full"
             >
-              <Sparkles className="w-4 h-4 text-purple-200" />
-              <span>Continuer en Mode Infini (Sans Fin)</span>
-            </button>
+              Continuer en Survie Infinie
+            </FantasyButton>
           )}
 
-          <button
+          <FantasyButton
+            variant="gold"
+            size="lg"
             data-start="true"
+            icon={<RotateCcw className="w-4 h-4" />}
             onClick={onPlayAgain}
-            className="w-full py-3 bg-gradient-to-r from-amber-500 to-amber-400 hover:from-amber-400 hover:to-amber-300 text-neutral-950 font-black tracking-wider uppercase rounded text-sm flex items-center justify-center gap-2 cursor-pointer shadow-[0_0_20px_rgba(245,158,11,0.4)]"
+            className="w-full"
           >
-            <RotateCcw className="w-4 h-4" />
-            <span>Rejouer une partie</span>
-          </button>
+            Rejouer une partie
+          </FantasyButton>
 
-          <button
+          <FantasyButton
+            variant="iron"
+            size="sm"
+            icon={<Home className="w-4 h-4" />}
             onClick={onReturnTitle}
-            className="w-full py-2 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-400 hover:text-neutral-200 font-bold uppercase rounded text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="w-full"
           >
-            <Home className="w-4 h-4" />
-            <span>Menu principal</span>
-          </button>
+            Menu principal
+          </FantasyButton>
         </div>
       </div>
     </div>

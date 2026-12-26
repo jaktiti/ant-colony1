@@ -51,8 +51,29 @@ export const Minimap: React.FC<MinimapProps> = ({
   const lastAttackedCountRef = useRef<number>(0);
   const orderPingRef = useRef<{ x: number; y: number; time: number } | null>(null);
 
+  const [isShortViewport, setIsShortViewport] = useState<boolean>(
+    () => typeof window !== 'undefined' && window.innerHeight <= 540
+  );
+
+  useEffect(() => {
+    const onResize = () => setIsShortViewport(window.innerHeight <= 540);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   // Minimap pixel dimensions (strictly 1:1 square to match the square map layout)
-  const mapSize = isExpanded ? 232 : isFloatingMobile ? 128 : 158;
+  const mapSize = isExpanded
+    ? isFloatingMobile
+      ? isShortViewport
+        ? 172
+        : 216
+      : 232
+    : isFloatingMobile
+      ? isShortViewport
+        ? 124
+        : 156
+      : 158;
+  const isCompactFloating = isFloatingMobile && !isExpanded;
 
   const clientToWorldPos = useCallback(
     (clientX: number, clientY: number) => {
@@ -112,8 +133,9 @@ export const Minimap: React.FC<MinimapProps> = ({
     setIsDragging(false);
   };
 
-  // Touch handlers for mobile click & drag
+  // Touch handlers for mobile click & drag (stop propagation so game canvas never receives stray taps)
   const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.stopPropagation();
     if (e.touches.length > 0) {
       setIsDragging(true);
       panToScreenPos(e.touches[0].clientX, e.touches[0].clientY);
@@ -121,12 +143,14 @@ export const Minimap: React.FC<MinimapProps> = ({
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.stopPropagation();
     if (isDragging && e.touches.length > 0) {
       panToScreenPos(e.touches[0].clientX, e.touches[0].clientY);
     }
   };
 
-  const handleTouchEnd = () => {
+  const handleTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    e.stopPropagation();
     setIsDragging(false);
   };
 
@@ -530,17 +554,23 @@ export const Minimap: React.FC<MinimapProps> = ({
   return (
     <div
       ref={containerRef}
-      className={`pointer-events-auto bg-[#0e0a08]/95 border border-amber-800/55 rounded-lg shadow-[0_12px_36px_rgba(0,0,0,0.72)] p-1.5 flex flex-col font-mono select-none transition-[width] duration-200 ${className}`}
+      className={`pointer-events-auto df-hud-panel p-1.5 flex flex-col font-mono select-none transition-[width] duration-200 overflow-hidden ${className}`}
       style={{ width: mapSize + 14 }}
     >
       {/* Top Header: Tactical Title, Threat Status & Size Toggle */}
-      <div className="flex items-center justify-between text-[10px] pb-1 mb-1 border-b border-amber-950/80 px-0.5">
-        <div className="flex items-center gap-1.5">
-          <Radar className="w-3 h-3 text-amber-400" />
-          <span className="font-bold text-amber-200/95 tracking-widest uppercase">TACTIQUE</span>
+      <div className="df-hud-header -mx-1.5 -mt-1.5 px-2 py-1 mb-1.5 flex items-center justify-between gap-1 text-[10px]">
+        <div className="flex items-center gap-1 min-w-0">
+          <Radar className="w-3 h-3 text-amber-400 shrink-0" />
+          <span
+            className={`font-display font-bold text-amber-200 uppercase truncate ${
+              isCompactFloating ? 'text-[9px] tracking-[0.1em]' : 'tracking-[0.16em]'
+            }`}
+          >
+            Tactique
+          </span>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           {enemyThreatCount > 0 ? (
             <span
               className="text-[10px] font-bold text-rose-400 flex items-center gap-0.5 tabular-nums"
@@ -550,9 +580,11 @@ export const Minimap: React.FC<MinimapProps> = ({
               <span>{enemyThreatCount}</span>
             </span>
           ) : (
-            <span className="text-[9px] text-emerald-400/90 font-semibold tracking-wide" title="Secteur dégagé">
-              CALME
-            </span>
+            !isCompactFloating && (
+              <span className="text-[9px] text-emerald-400/90 font-semibold tracking-wider uppercase" title="Secteur dégagé">
+                Calme
+              </span>
+            )
           )}
 
           <button
@@ -561,17 +593,50 @@ export const Minimap: React.FC<MinimapProps> = ({
               e.currentTarget.blur();
               setIsExpanded(!isExpanded);
             }}
-            className="p-0.5 hover:bg-amber-950/60 text-stone-400 hover:text-amber-300 rounded cursor-pointer transition-colors"
+            className="df-hud-btn p-1 text-amber-300/90 cursor-pointer shrink-0"
             title={isExpanded ? 'Réduire la minicarte' : 'Agrandir la minicarte'}
             aria-label="Agrandir ou réduire la minicarte"
           >
-            {isExpanded ? <Minimize2 className="w-3 h-3" /> : <Maximize2 className="w-3 h-3" />}
+            {isExpanded ? <Minimize2 className="w-2.5 h-2.5" /> : <Maximize2 className="w-2.5 h-2.5" />}
           </button>
         </div>
       </div>
 
+      {/* Top Quick Action Navigation Bar (Reine & Armée above radar) */}
+      <div className={`flex items-center mb-1.5 ${isCompactFloating ? 'gap-1 text-[9px]' : 'gap-1.5 text-[10px]'}`}>
+        <button
+          tabIndex={-1}
+          onClick={(e) => {
+            e.currentTarget.blur();
+            engine?.selectQueen(true);
+          }}
+          className={`df-hud-btn df-hud-btn-gold flex-1 min-w-0 py-1 font-display font-bold uppercase flex items-center justify-center cursor-pointer ${
+            isCompactFloating ? 'px-1 gap-0.5 tracking-normal' : 'px-1.5 gap-1 tracking-wider'
+          }`}
+          title="Sélectionner et centrer sur la Reine [Espace / ² / F1]"
+        >
+          <Crown className={`${isCompactFloating ? 'w-2.5 h-2.5' : 'w-3 h-3'} text-amber-200 shrink-0`} />
+          <span className="truncate">Reine</span>
+        </button>
+
+        <button
+          tabIndex={-1}
+          onClick={(e) => {
+            e.currentTarget.blur();
+            engine?.selectAllArmy(true);
+          }}
+          className={`df-hud-btn df-hud-btn-crimson flex-1 min-w-0 py-1 font-display font-bold uppercase flex items-center justify-center cursor-pointer ${
+            isCompactFloating ? 'px-1 gap-0.5 tracking-normal' : 'px-1.5 gap-1 tracking-wider'
+          }`}
+          title="Sélectionner et centrer sur l’armée (Soldats, Cracheurs, Titans) [F]"
+        >
+          <Swords className={`${isCompactFloating ? 'w-2.5 h-2.5' : 'w-3 h-3'} text-rose-200 shrink-0`} />
+          <span className="truncate">Armée</span>
+        </button>
+      </div>
+
       {/* Interactive Minimap Canvas */}
-      <div className="relative rounded overflow-hidden border border-stone-800/90 bg-[#0b0806]">
+      <div className="relative rounded overflow-hidden border border-amber-800/55 bg-[#090605] shadow-[inset_0_0_12px_rgba(0,0,0,0.85)]">
         <canvas
           ref={canvasRef}
           width={mapSize}
@@ -583,7 +648,7 @@ export const Minimap: React.FC<MinimapProps> = ({
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
-          className={`block ${isDragging ? 'cursor-grabbing' : 'cursor-crosshair'}`}
+          className={`block touch-none ${isDragging ? 'cursor-grabbing' : 'cursor-crosshair'}`}
           title="Clic Gauche : caméra · Clic Droit : ordre tactique"
         />
 
@@ -593,35 +658,6 @@ export const Minimap: React.FC<MinimapProps> = ({
             <span className="truncate">Bâtiment attaqué</span>
           </div>
         )}
-      </div>
-
-      {/* Quick Action Navigation Bar */}
-      <div className="flex items-center gap-1 mt-1 pt-1 border-t border-amber-950/70 text-[10px]">
-        <button
-          tabIndex={-1}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            engine?.selectQueen(true);
-          }}
-          className="flex-1 px-1.5 py-0.5 bg-[#19120d] hover:bg-amber-950/80 border border-amber-800/50 rounded text-amber-200 font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
-          title="Sélectionner et centrer sur la Reine [F1 / Espace]"
-        >
-          <Crown className="w-3 h-3 text-amber-400" />
-          <span>Reine</span>
-        </button>
-
-        <button
-          tabIndex={-1}
-          onClick={(e) => {
-            e.currentTarget.blur();
-            engine?.centerOnArmy();
-          }}
-          className="flex-1 px-1.5 py-0.5 bg-[#19120d] hover:bg-rose-950/70 border border-rose-800/50 rounded text-rose-200 font-semibold flex items-center justify-center gap-1 cursor-pointer transition-colors"
-          title="Centrer sur l'armée [F x2]"
-        >
-          <Swords className="w-3 h-3 text-rose-400" />
-          <span>Armée</span>
-        </button>
       </div>
     </div>
   );

@@ -1,0 +1,758 @@
+/**
+ * Ant Colony - Dark Fantasy Full Settings Modal
+ * Controls Display & Graphics, Gameplay & Audio, and Interactive Keybind Rebinding.
+ * All settings persist in localStorage and apply live to ThreeWorldRenderer, Engine, Audio & Electron/Browser.
+ */
+
+import React, { useEffect, useState } from 'react';
+import {
+  Settings,
+  Monitor,
+  Sliders,
+  Keyboard,
+  X,
+  RotateCcw,
+  Volume2,
+  VolumeX,
+  Play,
+  Check,
+  AlertCircle,
+} from 'lucide-react';
+import {
+  DisplayMode,
+  GameSettings,
+  GraphicsQualityPreset,
+  HOTKEY_ACTION_LIST,
+  HotkeyActionId,
+  ParticleDensity,
+  RESOLUTION_OPTIONS,
+  ResolutionPreset,
+  CameraPresetSetting,
+  applyQualityPreset,
+  createDefaultSettings,
+  formatKeyCode,
+  rebindHotkey,
+} from '../game/settings';
+import { sound } from '../game/audio';
+import { FantasyButton } from './FantasyButton';
+
+type SettingsTab = 'graphics' | 'gameplay' | 'keybinds';
+
+interface SettingsModalProps {
+  settings: GameSettings;
+  onChange: (next: GameSettings, meta?: { displayChanged?: boolean; syncFogOfWar?: boolean }) => void;
+  onClose: () => void;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  onChange,
+  onClose,
+}) => {
+  const [activeTab, setActiveTab] = useState<SettingsTab>('graphics');
+  const [capturingAction, setCapturingAction] = useState<HotkeyActionId | null>(null);
+  const [keybindFeedback, setKeybindFeedback] = useState<{
+    tone: 'info' | 'warn';
+    text: string;
+  } | null>(null);
+
+  const isDesktopHost =
+    typeof window !== 'undefined' && Boolean(window.antDesktop?.isDesktop);
+
+  // Capture physical keyboard key when rebinding an action
+  useEffect(() => {
+    if (!capturingAction) return;
+
+    const handleCaptureKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.code === 'Escape') {
+        setCapturingAction(null);
+        setKeybindFeedback(null);
+        return;
+      }
+
+      const result = rebindHotkey(settings.keybinds, capturingAction, e.code);
+      if (result.rejectedReason) {
+        setKeybindFeedback({ tone: 'warn', text: result.rejectedReason });
+        return;
+      }
+
+      const nextSettings: GameSettings = {
+        ...settings,
+        keybinds: result.keybinds,
+      };
+      onChange(nextSettings);
+      setCapturingAction(null);
+
+      if (result.swappedWith) {
+        const swappedMeta = HOTKEY_ACTION_LIST.find((a) => a.id === result.swappedWith);
+        setKeybindFeedback({
+          tone: 'info',
+          text: `Touche ${formatKeyCode(e.code)} assignée · échangée avec « ${swappedMeta?.label ?? result.swappedWith} ».`,
+        });
+      } else {
+        setKeybindFeedback({
+          tone: 'info',
+          text: `Touche ${formatKeyCode(e.code)} enregistrée.`,
+        });
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKey, true);
+    return () => window.removeEventListener('keydown', handleCaptureKey, true);
+  }, [capturingAction, settings, onChange]);
+
+  // Cancel capture when switching tabs
+  const handleSelectTab = (tab: SettingsTab) => {
+    setCapturingAction(null);
+    setKeybindFeedback(null);
+    setActiveTab(tab);
+  };
+
+  const handleResetDefaults = () => {
+    setCapturingAction(null);
+    setKeybindFeedback({
+      tone: 'info',
+      text: 'Paramètres par défaut restaurés.',
+    });
+    const defaults = createDefaultSettings();
+    onChange(defaults, { displayChanged: true, syncFogOfWar: true });
+  };
+
+  const updatePartial = (
+    patch: Partial<GameSettings>,
+    meta?: { displayChanged?: boolean; syncFogOfWar?: boolean }
+  ) => {
+    onChange({ ...settings, ...patch }, meta);
+  };
+
+  const renderToggleRow = (
+    id: string,
+    label: string,
+    description: string,
+    checked: boolean,
+    onToggle: (next: boolean) => void
+  ) => (
+    <div className="flex items-center justify-between gap-4 py-2 border-b border-amber-900/30 last:border-b-0">
+      <div className="min-w-0">
+        <label
+          htmlFor={id}
+          className="block text-xs sm:text-sm font-semibold text-amber-100 cursor-pointer"
+        >
+          {label}
+        </label>
+        <p className="text-[11px] text-stone-400 leading-snug mt-0.5">{description}</p>
+      </div>
+      <button
+        id={id}
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        onClick={() => onToggle(!checked)}
+        className={`df-hud-btn shrink-0 min-w-[92px] px-3 py-1.5 text-[11px] font-mono font-bold uppercase tracking-wider cursor-pointer transition-colors ${
+          checked ? 'df-hud-btn-emerald text-emerald-200' : 'text-stone-400'
+        }`}
+      >
+        {checked ? 'Actif' : 'Désactivé'}
+      </button>
+    </div>
+  );
+
+  const groupedKeybinds: Array<{
+    category: 'selection' | 'orders' | 'buildings';
+    title: string;
+    accent: string;
+  }> = [
+    { category: 'selection', title: 'Sélection & Caméra', accent: 'text-amber-300' },
+    { category: 'orders', title: 'Ordres Tactiques', accent: 'text-rose-300' },
+    { category: 'buildings', title: 'Construction (Reine)', accent: 'text-sky-300' },
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/82 p-3 sm:p-5 select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="settings-modal-title"
+      data-testid="settings-modal"
+      onClick={() => {
+        if (!capturingAction) onClose();
+      }}
+    >
+      <div
+        className="df-panel w-full max-w-3xl max-h-[90vh] rounded-xl flex flex-col overflow-hidden text-amber-50"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Top Modal Header */}
+        <div className="df-hud-header flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Settings className="w-5 h-5 text-amber-300 shrink-0" />
+            <h2
+              id="settings-modal-title"
+              className="font-display text-base sm:text-lg font-black tracking-[0.12em] uppercase text-amber-200 truncate"
+            >
+              Paramètres
+            </h2>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="df-btn-icon w-9 h-9 flex items-center justify-center cursor-pointer shrink-0"
+            aria-label="Fermer les paramètres"
+            title="Fermer [Échap]"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Category Tabs */}
+        <div
+          role="tablist"
+          aria-label="Catégories de paramètres"
+          className="grid grid-cols-3 gap-1.5 px-4 sm:px-6 pt-2.5 pb-2.5 bg-[#0c0907]/90 border-b border-amber-900/45 shrink-0"
+        >
+          {(
+            [
+              { id: 'graphics', label: 'Affichage & 3D', shortLabel: 'Graphismes', icon: Monitor },
+              { id: 'gameplay', label: 'Gameplay & Audio', shortLabel: 'Gameplay', icon: Sliders },
+              { id: 'keybinds', label: 'Raccourcis', shortLabel: 'Raccourcis', icon: Keyboard },
+            ] as const
+          ).map(({ id, label, shortLabel, icon: Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`settings-tab-${id}`}
+                onClick={() => handleSelectTab(id)}
+                className={`df-hud-btn min-h-[42px] px-1.5 sm:px-3 py-1.5 sm:py-2 flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 font-display text-[10px] sm:text-xs font-bold tracking-normal sm:tracking-wider uppercase cursor-pointer ${
+                  active ? 'df-hud-btn-gold text-amber-100' : 'text-stone-400 hover:text-amber-100'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="hidden sm:inline whitespace-nowrap">{label}</span>
+                <span className="sm:hidden whitespace-nowrap leading-none">{shortLabel}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Scrollable Content Body */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-3.5 space-y-3.5">
+          {/* =============================================================== */}
+          {/* TAB 1: AFFICHAGE & GRAPHISMES                                    */}
+          {/* =============================================================== */}
+          {activeTab === 'graphics' && (
+            <div className="space-y-3.5">
+              {/* Display Mode */}
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <span className="font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-200">
+                    Mode d’affichage
+                  </span>
+                  <span className="text-[11px] font-mono text-stone-400">
+                    {isDesktopHost ? 'Fenêtre Windows native' : 'Navigateur & Plein écran'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'windowed', label: 'Fenêtré' },
+                      { id: 'borderless', label: 'Sans bordure' },
+                      { id: 'fullscreen', label: 'Plein écran' },
+                    ] as Array<{ id: DisplayMode; label: string }>
+                  ).map((mode) => {
+                    const active = settings.displayMode === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        data-testid={`display-mode-${mode.id}`}
+                        onClick={() =>
+                          updatePartial({ displayMode: mode.id }, { displayChanged: true })
+                        }
+                        className={`df-option min-h-[44px] px-2.5 py-2 text-center font-display text-xs font-bold tracking-wide cursor-pointer ${
+                          active
+                            ? 'df-option-gold text-amber-100'
+                            : 'text-stone-400 hover:text-amber-100'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Resolution + Graphics Quality Preset */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="settings-resolution"
+                    className="block font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-200 mb-2"
+                  >
+                    Résolution
+                  </label>
+                  <select
+                    id="settings-resolution"
+                    data-testid="settings-resolution-select"
+                    value={settings.resolution}
+                    onChange={(e) =>
+                      updatePartial(
+                        { resolution: e.target.value as ResolutionPreset },
+                        { displayChanged: true }
+                      )
+                    }
+                    className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#120d0a] border border-amber-800/65 text-sm font-mono text-amber-100 focus:outline-none focus:border-amber-400 cursor-pointer"
+                  >
+                    {RESOLUTION_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id} className="bg-[#120d0a] text-amber-100">
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-stone-400 mt-1.5">
+                    {isDesktopHost
+                      ? 'Redimensionne la fenêtre en mode Fenêtré et calibre le rendu 3D.'
+                      : 'Calibre la netteté interne du moteur 3D WebGL.'}
+                  </p>
+                </div>
+
+                <div>
+                  <span className="block font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-200 mb-2">
+                    Qualité graphique
+                  </span>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        { id: 'low', label: 'Faible' },
+                        { id: 'medium', label: 'Moy.' },
+                        { id: 'high', label: 'Haute' },
+                        { id: 'ultra', label: 'Ultra' },
+                      ] as Array<{ id: GraphicsQualityPreset; label: string }>
+                    ).map((preset) => {
+                      const active = settings.qualityPreset === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          data-testid={`quality-preset-${preset.id}`}
+                          onClick={() => onChange(applyQualityPreset(settings, preset.id))}
+                          className={`df-option min-h-[44px] px-1.5 py-2 text-center font-display text-[11px] font-bold tracking-wide cursor-pointer ${
+                            active
+                              ? 'df-option-gold text-amber-100'
+                              : 'text-stone-400 hover:text-amber-100'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[11px] text-stone-400 mt-1.5">
+                    Ajuste automatiquement l’échelle 3D, les ombres et les particules.
+                  </p>
+                </div>
+              </div>
+
+              {/* Render Scale Slider */}
+              <div className="p-3 rounded-lg bg-[#100c09]/90 border border-amber-900/45 space-y-2.5">
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="settings-render-scale"
+                      className="text-xs sm:text-sm font-semibold text-amber-100"
+                    >
+                      Échelle de rendu 3D
+                    </label>
+                    <span className="font-mono text-xs font-bold text-amber-300 tabular-nums">
+                      {Math.round(settings.renderScale * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="settings-render-scale"
+                    type="range"
+                    min={50}
+                    max={150}
+                    step={5}
+                    value={Math.round(settings.renderScale * 100)}
+                    onChange={(e) =>
+                      updatePartial({ renderScale: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-amber-500 cursor-pointer"
+                  />
+                  <div className="flex justify-between text-[10px] font-mono text-stone-500 mt-0.5">
+                    <span>50% (Fluide)</span>
+                    <span>100% (Natif)</span>
+                    <span>150% (Super-net)</span>
+                  </div>
+                </div>
+
+                {/* Particle Density */}
+                <div className="pt-2 border-t border-amber-900/35">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="text-xs sm:text-sm font-semibold text-amber-100">
+                      Densité des particules & effets
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        { id: 'low', label: 'Faible' },
+                        { id: 'medium', label: 'Moyenne' },
+                        { id: 'high', label: 'Élevée' },
+                      ] as Array<{ id: ParticleDensity; label: string }>
+                    ).map((opt) => {
+                      const active = settings.particleDensity === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updatePartial({ particleDensity: opt.id })}
+                          className={`df-option min-h-[38px] px-2 py-1.5 text-center font-mono text-xs font-semibold cursor-pointer ${
+                            active
+                              ? 'df-option-gold text-amber-100'
+                              : 'text-stone-400 hover:text-amber-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Default 3D Camera Angle */}
+                <div className="pt-2 border-t border-amber-900/35">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <span className="text-xs sm:text-sm font-semibold text-amber-100">
+                      Angle caméra 3D par défaut
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'tactical', label: 'Tactique (62° · Vue large)' },
+                        { id: 'cinematic', label: 'Cinématique (40° · Plongée)' },
+                      ] as Array<{ id: CameraPresetSetting; label: string }>
+                    ).map((opt) => {
+                      const active = settings.cameraPreset === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => updatePartial({ cameraPreset: opt.id })}
+                          className={`df-option min-h-[38px] px-2.5 py-1.5 text-center font-mono text-xs font-semibold cursor-pointer ${
+                            active
+                              ? 'df-option-gold text-amber-100'
+                              : 'text-stone-400 hover:text-amber-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Graphics Toggles */}
+              <div className="px-3.5 py-1 rounded-lg bg-[#100c09]/90 border border-amber-900/45">
+                {renderToggleRow(
+                  'settings-shadows',
+                  'Ombres 3D dynamiques',
+                  'Ombres portées en temps réel sur les fourmis, parois et structures.',
+                  settings.shadows,
+                  (shadows) => updatePartial({ shadows })
+                )}
+                {renderToggleRow(
+                  'settings-screen-shake',
+                  'Secousses d’écran',
+                  'Impacts lors des bris de murs, attaques de Titans et chutes de boss.',
+                  settings.screenShake,
+                  (screenShake) => updatePartial({ screenShake })
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* =============================================================== */}
+          {/* TAB 2: GAMEPLAY & AUDIO                                          */}
+          {/* =============================================================== */}
+          {activeTab === 'gameplay' && (
+            <div className="space-y-5">
+              {/* Camera Controls */}
+              <div className="p-3.5 rounded-lg bg-[#100c09]/90 border border-amber-900/45 space-y-4">
+                <h3 className="font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-300">
+                  Caméra & Contrôles RTS
+                </h3>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="settings-pan-speed"
+                      className="text-xs sm:text-sm font-semibold text-amber-100"
+                    >
+                      Vitesse de déplacement caméra
+                    </label>
+                    <span className="font-mono text-xs font-bold text-amber-300 tabular-nums">
+                      {Math.round(settings.cameraPanSpeed * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="settings-pan-speed"
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={10}
+                    value={Math.round(settings.cameraPanSpeed * 100)}
+                    onChange={(e) =>
+                      updatePartial({ cameraPanSpeed: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-amber-500 cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="settings-zoom-sens"
+                      className="text-xs sm:text-sm font-semibold text-amber-100"
+                    >
+                      Sensibilité du zoom molette
+                    </label>
+                    <span className="font-mono text-xs font-bold text-amber-300 tabular-nums">
+                      {Math.round(settings.zoomSensitivity * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="settings-zoom-sens"
+                    type="range"
+                    min={50}
+                    max={200}
+                    step={10}
+                    value={Math.round(settings.zoomSensitivity * 100)}
+                    onChange={(e) =>
+                      updatePartial({ zoomSensitivity: Number(e.target.value) / 100 })
+                    }
+                    className="w-full accent-amber-500 cursor-pointer"
+                  />
+                </div>
+
+                <div className="pt-1 border-t border-amber-900/35">
+                  {renderToggleRow(
+                    'settings-edge-pan',
+                    'Défilement aux bords de l’écran',
+                    'Déplace la caméra lorsque le curseur touche les bords de la fenêtre.',
+                    settings.edgePanning,
+                    (edgePanning) => updatePartial({ edgePanning })
+                  )}
+                  {renderToggleRow(
+                    'settings-fog-default',
+                    'Brouillard de guerre actif par défaut',
+                    'Masque les zones non explorées au lancement et dans la partie en cours.',
+                    settings.fogOfWarDefault,
+                    (fogOfWarDefault) =>
+                      updatePartial({ fogOfWarDefault }, { syncFogOfWar: true })
+                  )}
+                </div>
+              </div>
+
+              {/* Audio */}
+              <div className="p-3.5 rounded-lg bg-[#100c09]/90 border border-amber-900/45 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-300">
+                    Audio
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.setMasterVolume(settings.masterVolume);
+                      if (settings.muted) {
+                        updatePartial({ muted: false });
+                        sound.setMuted(false);
+                      }
+                      sound.playUpgrade();
+                    }}
+                    className="df-hud-btn px-2.5 py-1 text-[11px] font-mono font-semibold text-amber-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Play className="w-3 h-3 fill-current" />
+                    <span>Tester</span>
+                  </button>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="settings-volume"
+                      className="text-xs sm:text-sm font-semibold text-amber-100 flex items-center gap-2"
+                    >
+                      {settings.muted || settings.masterVolume === 0 ? (
+                        <VolumeX className="w-4 h-4 text-rose-400" />
+                      ) : (
+                        <Volume2 className="w-4 h-4 text-amber-300" />
+                      )}
+                      <span>Volume principal</span>
+                    </label>
+                    <span className="font-mono text-xs font-bold text-amber-300 tabular-nums">
+                      {settings.muted ? 'Muet' : `${settings.masterVolume}%`}
+                    </span>
+                  </div>
+                  <input
+                    id="settings-volume"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={settings.masterVolume}
+                    onChange={(e) => {
+                      const vol = Number(e.target.value);
+                      updatePartial({
+                        masterVolume: vol,
+                        muted: vol === 0 ? true : false,
+                      });
+                    }}
+                    className="w-full accent-amber-500 cursor-pointer"
+                  />
+                </div>
+
+                <div className="pt-1 border-t border-amber-900/35">
+                  {renderToggleRow(
+                    'settings-muted',
+                    'Couper tous les sons',
+                    'Désactive immédiatement les effets sonores de la colonie.',
+                    settings.muted,
+                    (muted) => updatePartial({ muted })
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* =============================================================== */}
+          {/* TAB 3: RACCOURCIS CLAVIER                                        */}
+          {/* =============================================================== */}
+          {activeTab === 'keybinds' && (
+            <div className="space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg bg-[#100c09]/95 border border-amber-800/50 text-xs">
+                <span className="text-stone-300">
+                  Cliquez sur une touche pour la modifier. Appuyez sur{' '}
+                  <kbd className="df-kbd px-1.5 py-0.5 rounded text-amber-200 font-mono text-[10px]">
+                    Échap
+                  </kbd>{' '}
+                  pour annuler.
+                </span>
+                <span className="text-[11px] font-mono text-stone-400 shrink-0">
+                  Caméra : ZQSD / Flèches
+                </span>
+              </div>
+
+              {keybindFeedback && (
+                <div
+                  role="status"
+                  className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-mono border ${
+                    keybindFeedback.tone === 'warn'
+                      ? 'bg-rose-950/75 border-rose-500/60 text-rose-200'
+                      : 'bg-emerald-950/70 border-emerald-500/55 text-emerald-200'
+                  }`}
+                >
+                  {keybindFeedback.tone === 'warn' ? (
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <Check className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>{keybindFeedback.text}</span>
+                </div>
+              )}
+
+              <div className="space-y-4">
+                {groupedKeybinds.map((group) => {
+                  const items = HOTKEY_ACTION_LIST.filter((a) => a.category === group.category);
+                  return (
+                    <div
+                      key={group.category}
+                      className="rounded-lg bg-[#100c09]/90 border border-amber-900/45 overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2 bg-[#16100b] border-b border-amber-900/40">
+                        <h3
+                          className={`font-display text-[11px] font-bold uppercase tracking-[0.14em] ${group.accent}`}
+                        >
+                          {group.title}
+                        </h3>
+                      </div>
+
+                      <div className="divide-y divide-amber-900/25">
+                        {items.map((item) => {
+                          const isCapturing = capturingAction === item.id;
+                          const code = settings.keybinds[item.id];
+                          return (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-3 px-3.5 py-2"
+                            >
+                              <span className="text-xs sm:text-[13px] text-amber-50/95 truncate">
+                                {item.label}
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`rebind-${item.id}`}
+                                onClick={() => {
+                                  setKeybindFeedback(null);
+                                  setCapturingAction(isCapturing ? null : item.id);
+                                }}
+                                className={`df-hud-btn min-w-[96px] min-h-[34px] px-3 py-1 font-mono text-xs font-bold cursor-pointer shrink-0 ${
+                                  isCapturing
+                                    ? 'df-hud-btn-gold text-amber-100 ring-1 ring-amber-400'
+                                    : 'text-amber-200'
+                                }`}
+                                aria-label={`Modifier le raccourci : ${item.label}`}
+                              >
+                                {isCapturing ? 'Appuyez…' : formatKeyCode(code)}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Footer Actions */}
+        <div className="px-4 sm:px-6 py-3.5 bg-[#0c0907]/95 border-t border-amber-900/45 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <FantasyButton
+            variant="iron"
+            size="sm"
+            data-testid="settings-reset-btn"
+            icon={<RotateCcw className="w-3.5 h-3.5" />}
+            onClick={handleResetDefaults}
+          >
+            Réinitialiser
+          </FantasyButton>
+
+          <div className="flex items-center gap-3 ml-auto">
+            <span className="hidden sm:inline text-[11px] font-mono text-stone-400">
+              Sauvegardé automatiquement
+            </span>
+            <FantasyButton
+              variant="gold"
+              size="sm"
+              data-testid="settings-close-btn"
+              onClick={onClose}
+            >
+              Fermer
+            </FantasyButton>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

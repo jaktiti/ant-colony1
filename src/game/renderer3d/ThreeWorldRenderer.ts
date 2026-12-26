@@ -25,6 +25,7 @@ import {
   ResourceNode,
 } from '../types';
 import { FogOfWarManager, FogState } from '../fogOfWar';
+import { computeEffectivePixelRatio, ResolutionPreset } from '../settings';
 
 const TILE_SIZE = 60;
 import {
@@ -176,11 +177,13 @@ export class ThreeWorldRenderer {
   private readonly ctfFlagGroup: THREE.Group;
   private readonly ctfBannerMesh: THREE.Mesh;
 
-  // Camera state
+  // Camera & graphics state
   private viewWidth = 1280;
   private viewHeight = 800;
   private viewPreset: CameraViewPreset = 'tactical';
   private currentPitchDeg = CAMERA_PRESET_PITCH.tactical;
+  private renderScale = 1.0;
+  private resolutionPreset: ResolutionPreset = 'auto';
 
   // Disposables created directly by world renderer
   private readonly localGeometries: THREE.BufferGeometry[] = [];
@@ -511,10 +514,47 @@ export class ThreeWorldRenderer {
     this.buildingRigs.clear();
   }
 
+  public applyGraphicsSettings(opts: {
+    renderScale: number;
+    resolution: ResolutionPreset;
+    shadows: boolean;
+  }) {
+    if (this.disposed) return;
+    this.renderScale = opts.renderScale;
+    this.resolutionPreset = opts.resolution;
+
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const pixelRatio = computeEffectivePixelRatio(
+      dpr,
+      this.renderScale,
+      this.resolutionPreset,
+      this.viewWidth,
+      this.viewHeight,
+      this.isSoftwareGl
+    );
+    this.renderer.setPixelRatio(pixelRatio);
+    this.renderer.setSize(this.viewWidth, this.viewHeight, false);
+
+    const enableShadows = !this.isSoftwareGl && opts.shadows;
+    this.renderer.shadowMap.enabled = enableShadows;
+    this.keyLight.castShadow = enableShadows;
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
   public resize(width: number, height: number) {
     if (this.disposed) return;
     this.viewWidth = Math.max(1, width);
     this.viewHeight = Math.max(1, height);
+    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const pixelRatio = computeEffectivePixelRatio(
+      dpr,
+      this.renderScale,
+      this.resolutionPreset,
+      this.viewWidth,
+      this.viewHeight,
+      this.isSoftwareGl
+    );
+    this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(this.viewWidth, this.viewHeight, false);
     this.camera.aspect = this.viewWidth / this.viewHeight;
     this.camera.updateProjectionMatrix();

@@ -1,8 +1,11 @@
 /**
  * Ant Colony - StarCraft II Arcade Sim
  * Subterranean Command Console HUD (Desktop + Mobile/Touch)
- * High-contrast obsidian & chitin interface with zero mid-screen clutter,
- * conflict-free RTS hotkeys, 1-button-per-unit caste selection, and collapsible build deck.
+ * Ergonomic RTS Layout:
+ * - Clean Top Perimeter Bar (Queen Plaque, Economy/Wave Strip, Utility Controls — no Evolution button)
+ * - Bottom-Left Tactical Minimap (Reine & Armée quick buttons at top)
+ * - Bottom-Center 2-Column Inspector (Stats Left + 3-Slot Research Queue Right)
+ * - Bottom-Right 5x3 Contextual Forged Command Card Grid
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -15,24 +18,31 @@ import {
   GameMode,
   QueenType,
   AntCaste,
+  ResearchQueueItem,
 } from '../game/types';
 import { AntColonyEngine } from '../game/engine';
 import {
   BUILDING_CONFIGS,
-  UPGRADE_CONFIGS,
-  getUpgradeCost,
-  UpgradeCategory,
-  getStealthUpgradeCost,
-  getPassiveUpgradeCost,
-  getBuildingAntUpgradeCost,
+  DEFENSE_GUARD_MAX_UPGRADE_LEVEL,
+  calculateBuildingRegenPerSec,
+  calculateDefenseNestMaxGuards,
+  calculateTurretStats,
+  calculateUnitRegenPerSec,
+  getArmorReductionPercent,
 } from '../game/rules';
 import { Minimap } from './Minimap';
+import { CommandCard, CommandSubmenu } from './CommandCard';
+import { ResearchQueuePanel } from './ResearchQueuePanel';
+import {
+  CameraPresetSetting,
+  DEFAULT_KEYBINDS,
+  KeybindMap,
+  formatKeyCode,
+} from '../game/settings';
 import {
   Volume2,
   VolumeX,
   Pause,
-  Shield,
-  Swords,
   Zap,
   Crown,
   Flame,
@@ -41,13 +51,10 @@ import {
   Crosshair,
   Hand,
   BoxSelect,
-  Plus,
-  Minus,
   MousePointerClick,
   Map as MapIcon,
   ChevronDown,
   ChevronUp,
-  Sparkles,
   Flag,
   Maximize,
   Minimize,
@@ -55,17 +62,16 @@ import {
   EyeOff,
   ListOrdered,
   Keyboard,
-  OctagonX,
-  Focus,
-  Trash2,
   X,
   Bug,
-  Pickaxe,
-  Dna,
   Navigation,
+  Pickaxe,
   Repeat,
   Video,
+  ShieldAlert,
 } from 'lucide-react';
+
+export type { CommandSubmenu };
 
 interface HUDProps {
   engine: AntColonyEngine | null;
@@ -74,6 +80,9 @@ interface HUDProps {
   selectedAnts: AntEntity[];
   selectedBuilding: BuildingEntity | null;
   upgrades: UpgradesState;
+  queenResearchQueue: ResearchQueueItem[];
+  commandSubmenu: CommandSubmenu;
+  onChangeCommandSubmenu: (submenu: CommandSubmenu) => void;
   queenHp: number;
   maxQueenHp: number;
   queenEnergy: number;
@@ -83,7 +92,6 @@ interface HUDProps {
   isMuted: boolean;
   onToggleMute: () => void;
   onPause: () => void;
-  onOpenEvolution: (tab?: UpgradeCategory | 'all') => void;
   showControlsHelp?: boolean;
   onToggleControlsHelp?: () => void;
   gameMode?: GameMode;
@@ -100,9 +108,13 @@ interface HUDProps {
     isPlayer: boolean;
   }>;
   queenType?: QueenType;
-  commandCursor?: 'attack_move' | 'patrol' | 'move' | null;
+  queenMiningMode?: boolean;
+  commandCursor?: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
   pendingBuildsCount?: number;
   controlGroups?: Record<number, number>;
+  keybinds?: KeybindMap;
+  cameraPresetSetting?: CameraPresetSetting;
+  fogOfWarDefault?: boolean;
 }
 
 const TEAM_COLORS: Record<string, { label: string; text: string; bg: string; border: string }> = {
@@ -114,46 +126,14 @@ const TEAM_COLORS: Record<string, { label: string; text: string; bg: string; bor
 
 const CASTE_META: Record<
   AntCaste,
-  { label: string; fireLabel?: string; color: string; border: string; activeBg: string }
+  { label: string; fireLabel?: string; color: string }
 > = {
-  worker: {
-    label: 'Ouvrière',
-    color: 'text-emerald-300',
-    border: 'border-emerald-700/60',
-    activeBg: 'bg-emerald-950/80 border-emerald-400/90 text-emerald-100',
-  },
-  soldier: {
-    label: 'Soldat',
-    color: 'text-rose-300',
-    border: 'border-rose-700/60',
-    activeBg: 'bg-rose-950/80 border-rose-400/90 text-rose-100',
-  },
-  spitter: {
-    label: 'Cracheuse',
-    color: 'text-lime-300',
-    border: 'border-lime-700/60',
-    activeBg: 'bg-lime-950/80 border-lime-400/90 text-lime-100',
-  },
-  titan: {
-    label: 'Titan',
-    fireLabel: 'Titan Cracheur',
-    color: 'text-indigo-300',
-    border: 'border-indigo-700/60',
-    activeBg: 'bg-indigo-950/80 border-indigo-400/90 text-indigo-100',
-  },
-  queen: {
-    label: 'Reine',
-    fireLabel: 'Reine de Feu',
-    color: 'text-amber-300',
-    border: 'border-amber-600/70',
-    activeBg: 'bg-amber-950/80 border-amber-400/90 text-amber-100',
-  },
-  temp_guard: {
-    label: 'Garde',
-    color: 'text-purple-300',
-    border: 'border-purple-700/60',
-    activeBg: 'bg-purple-950/80 border-purple-400/90 text-purple-100',
-  },
+  worker: { label: 'Ouvrière', color: 'text-emerald-300' },
+  soldier: { label: 'Soldat', color: 'text-rose-300' },
+  spitter: { label: 'Cracheuse', color: 'text-lime-300' },
+  titan: { label: 'Titan', fireLabel: 'Titan Cracheur', color: 'text-indigo-300' },
+  queen: { label: 'Reine', fireLabel: 'Reine de Feu', color: 'text-amber-300' },
+  temp_guard: { label: 'Garde', color: 'text-purple-300' },
 };
 
 export const HUD: React.FC<HUDProps> = ({
@@ -163,6 +143,9 @@ export const HUD: React.FC<HUDProps> = ({
   selectedAnts,
   selectedBuilding,
   upgrades,
+  queenResearchQueue,
+  commandSubmenu,
+  onChangeCommandSubmenu,
   queenHp,
   maxQueenHp,
   queenEnergy,
@@ -172,7 +155,6 @@ export const HUD: React.FC<HUDProps> = ({
   isMuted,
   onToggleMute,
   onPause,
-  onOpenEvolution,
   showControlsHelp = false,
   onToggleControlsHelp,
   gameMode = 'waves',
@@ -181,23 +163,47 @@ export const HUD: React.FC<HUDProps> = ({
   flagCarrierTeam = null,
   pvpQueens = [],
   queenType = 'standard',
+  queenMiningMode = true,
   commandCursor = null,
   pendingBuildsCount = 0,
   controlGroups = {},
+  keybinds = DEFAULT_KEYBINDS,
+  cameraPresetSetting,
+  fogOfWarDefault,
 }) => {
   const isFireQueen = queenType === 'fire';
   const [touchMode, setTouchMode] = useState<'action' | 'select' | 'pan'>('action');
-  const [isBuildDeckOpen, setIsBuildDeckOpen] = useState<boolean>(true);
-  const [mobileTab, setMobileTab] = useState<'build' | 'selection' | 'units' | 'minimap'>('build');
+  const [mobileTab, setMobileTab] = useState<'commands' | 'info' | 'units'>('commands');
   const [isMobileDockCollapsed, setIsMobileDockCollapsed] = useState<boolean>(false);
   const [showMobileMinimap, setShowMobileMinimap] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
-  const [isFogActive, setIsFogActive] = useState<boolean>(engine?.isFogOfWarEnabled ?? true);
+  const [isFogActive, setIsFogActive] = useState<boolean>(engine?.isFogOfWarEnabled ?? fogOfWarDefault ?? true);
   const [cameraPreset, setCameraPreset] = useState<'tactical' | 'cinematic'>(
-    engine?.getCameraViewPreset?.() ?? 'tactical'
+    engine?.getCameraViewPreset?.() ?? cameraPresetSetting ?? 'tactical'
   );
   const [isShiftQueueActive, setIsShiftQueueActive] = useState<boolean>(false);
   const lastCasteClickRef = useRef<{ key: string; time: number }>({ key: '', time: 0 });
+
+  const hasQueenSelected = !selectedBuilding && selectedAnts.some((a) => a.caste === 'queen');
+
+  useEffect(() => {
+    if (cameraPresetSetting) {
+      setCameraPreset(cameraPresetSetting);
+    }
+  }, [cameraPresetSetting]);
+
+  useEffect(() => {
+    if (fogOfWarDefault !== undefined) {
+      setIsFogActive(fogOfWarDefault);
+    }
+  }, [fogOfWarDefault]);
+
+  // Auto-reset Queen submenu when selection leaves the Queen or switches to a building
+  useEffect(() => {
+    if (!hasQueenSelected && commandSubmenu !== 'root') {
+      onChangeCommandSubmenu('root');
+    }
+  }, [hasQueenSelected, commandSubmenu, onChangeCommandSubmenu]);
 
   // Sync fullscreen status
   useEffect(() => {
@@ -223,13 +229,6 @@ export const HUD: React.FC<HUDProps> = ({
       window.removeEventListener('keyup', onShiftUp);
     };
   }, [engine]);
-
-  // Auto-switch mobile tab when selecting a building or ant
-  useEffect(() => {
-    if (selectedBuilding || selectedAnts.length > 0) {
-      setMobileTab('selection');
-    }
-  }, [selectedBuilding?.id, selectedAnts.length]);
 
   const blurThen = (fn: () => void) => (e: React.MouseEvent<HTMLButtonElement>) => {
     e.currentTarget.blur();
@@ -271,7 +270,6 @@ export const HUD: React.FC<HUDProps> = ({
     engine?.setTouchMode(mode);
   };
 
-  // Dedicated caste selector button handler (click = select, double-click = select + center camera!)
   const handleSelectCasteButton = (caste: AntCaste) => {
     if (!engine) return;
     const now = Date.now();
@@ -305,7 +303,7 @@ export const HUD: React.FC<HUDProps> = ({
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  // Live colony caste counts for player team
+  // Live colony caste counts for player team (used in mobile unit picker & idle readout)
   const playerAnts = (engine?.ants || []).filter(
     (a) => a.hp > 0 && (gameMode === 'waves' || !a.team || a.team === playerTeam)
   );
@@ -319,7 +317,6 @@ export const HUD: React.FC<HUDProps> = ({
   const queenEnergyPct = Math.max(0, Math.min(100, (queenEnergy / Math.max(1, maxQueenEnergy)) * 100));
   const canQueenBreak = queenEnergy >= 20;
 
-  const selectedQueen = selectedAnts.find((a) => a.caste === 'queen');
   const selectedCasteCounts = selectedAnts.reduce<Partial<Record<AntCaste, number>>>((acc, ant) => {
     acc[ant.caste] = (acc[ant.caste] || 0) + 1;
     return acc;
@@ -329,342 +326,239 @@ export const HUD: React.FC<HUDProps> = ({
     selectedAnts.length > 0 && selectedAnts.every((a) => a.caste === caste);
 
   const activeBuildConfig = engine?.buildMode ? BUILDING_CONFIGS[engine.buildMode] : null;
-  const stealthCost = getStealthUpgradeCost(stealthHarvesterCount);
-  const passiveCost = getPassiveUpgradeCost(passiveHarvesterCount);
+  const armorReductionPct = getArmorReductionPercent(upgrades.globalArmorLevel);
 
-  const renderBuildingInspector = (b: BuildingEntity) => {
+  // =========================================================================
+  // CENTER CONSOLE INSPECTOR (Left: Stats · Right: 3-Slot Research Queue)
+  // =========================================================================
+  const renderBuildingCenterPanel = (b: BuildingEntity, compact = false) => {
     const hpPct = Math.max(0, Math.min(100, (b.hp / Math.max(1, b.maxHp)) * 100));
-    const purchased = b.purchasedUnitCount || 0;
-    const nextAntCost = getBuildingAntUpgradeCost(purchased);
-    const unitTotal = purchased + 1;
+    const unitTotal = (b.purchasedUnitCount || 0) + 1;
+    const isTurret = b.type === 'turret';
+    const localQueue = b.researchQueue || [];
+    const isTurretUpgrading = isTurret && localQueue.length > 0;
+    const turretStats = isTurret ? calculateTurretStats(b) : null;
+    const buildingRegenPerSec = calculateBuildingRegenPerSec(b);
+
+    const showRightQueue = isTurret || localQueue.length > 0 || (b.type === 'titan_chamber' && b.isProducingTitan);
 
     return (
-      <div className="flex flex-col gap-2 h-full justify-between">
-        {/* Top Row: Name, HP & Destroy */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="text-xs font-bold text-amber-200 tracking-wide truncate">{b.name}</span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1b130e] border border-amber-900/50 text-stone-300 tabular-nums shrink-0">
-              {b.tileWidth}x{b.tileHeight}
+      <div
+        className={
+          !compact && showRightQueue
+            ? 'grid grid-cols-[1fr_204px] gap-3 h-full items-stretch'
+            : 'flex flex-col gap-2 h-full justify-between'
+        }
+      >
+        {/* Left: Building Identity, Vitality & Live Stats */}
+        <div className="flex flex-col justify-between gap-2 min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="font-display text-xs font-bold text-amber-200 tracking-wider uppercase truncate">
+                {b.name.replace(/\s*\([^)]*\)/g, '')}
+              </span>
+              <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded tabular-nums shrink-0">
+                {b.tileWidth}×{b.tileHeight}
+              </span>
+              {!isTurret && buildingRegenPerSec > 0 && (
+                <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded text-emerald-300 border-emerald-500/45 tabular-nums shrink-0">
+                  +{buildingRegenPerSec} PV/s
+                </span>
+              )}
+            </div>
+            <span className="text-[11px] font-mono font-bold text-emerald-300 tabular-nums shrink-0">
+              {Math.ceil(b.hp)}/{b.maxHp} PV
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="flex items-center gap-1.5">
-              <div className="w-20 h-1.5 bg-stone-900 rounded-full overflow-hidden border border-stone-700/60">
-                <div
-                  className={`h-full transition-all ${hpPct > 50 ? 'bg-emerald-500' : hpPct > 25 ? 'bg-amber-500' : 'bg-rose-500'}`}
-                  style={{ width: `${hpPct}%` }}
-                />
-              </div>
-              <span className="text-[10px] font-mono text-stone-300 tabular-nums">
-                {Math.ceil(b.hp)}/{b.maxHp}
-              </span>
-            </div>
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.destroyBuilding(b))}
-              className="p-1 rounded bg-rose-950/50 hover:bg-rose-900/70 border border-rose-800/60 text-rose-300 cursor-pointer transition-colors"
-              title="Détruire ce bâtiment"
-              aria-label="Détruire ce bâtiment"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+
+          {/* HP Progress Bar */}
+          <div className="df-hud-bar w-full h-2.5 rounded-full overflow-hidden">
+            <div
+              className={`h-full transition-all ${
+                hpPct > 50
+                  ? 'bg-gradient-to-r from-emerald-600 to-emerald-400'
+                  : hpPct > 25
+                    ? 'bg-gradient-to-r from-amber-600 to-amber-400'
+                    : 'bg-gradient-to-r from-rose-700 to-rose-400'
+              }`}
+              style={{ width: `${hpPct}%` }}
+            />
           </div>
-        </div>
 
-        {/* Context Actions & Upgrades */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          {b.type === 'harvester' && (() => {
-            const batchSiphon = engine?.getBatchSiphonSummary() ?? { count: 0, totalCost: 0 };
-            const unspecializedNestsCount = batchSiphon.count;
-            const batchSiphonCost = batchSiphon.totalCost;
-            return (
-              <>
-                {b.specialization !== 'passive_siphon' && (
-                  <button
-                    tabIndex={-1}
-                    onClick={blurThen(() => engine?.selectBuildingUnits(b.id))}
-                    className="px-2 py-1 rounded bg-[#1c1510] hover:bg-emerald-950/70 border border-emerald-700/60 text-emerald-200 text-[11px] font-semibold cursor-pointer transition-colors"
-                  >
-                    Ouvrier
-                  </button>
-                )}
-                {(!b.specialization || b.specialization === 'none') && (
-                  <>
-                    <button
-                      tabIndex={-1}
-                      disabled={resources.food < stealthCost}
-                      onClick={blurThen(() => engine?.specializeHarvester(b.id, 'stealth_worker'))}
-                      className="px-2 py-1 rounded bg-cyan-950/60 hover:bg-cyan-900/70 disabled:opacity-40 border border-cyan-600/70 text-cyan-200 text-[11px] font-semibold cursor-pointer transition-colors tabular-nums"
-                      title="Ouvrier souterrain furtif sans collision (choix définitif)"
-                    >
-                      Furtif · {stealthCost} N
-                    </button>
-                    <button
-                      tabIndex={-1}
-                      disabled={resources.food < passiveCost}
-                      onClick={blurThen(() => engine?.specializeHarvester(b.id, 'passive_siphon'))}
-                      className="px-2 py-1 rounded bg-purple-950/60 hover:bg-purple-900/70 disabled:opacity-40 border border-purple-600/70 text-purple-200 text-[11px] font-semibold cursor-pointer transition-colors tabular-nums"
-                      title="Siphon passif (+2 N / 4s, choix définitif)"
-                    >
-                      Siphon · {passiveCost} N
-                    </button>
-                  </>
-                )}
-                {unspecializedNestsCount >= 2 && (
-                  <button
-                    tabIndex={-1}
-                    disabled={resources.food < passiveCost}
-                    onClick={blurThen(() => engine?.specializeAllHarvestersToSiphon())}
-                    className="px-2 py-1 rounded bg-fuchsia-950/70 hover:bg-fuchsia-900/80 disabled:opacity-40 border border-fuchsia-500/70 text-fuchsia-100 text-[11px] font-semibold cursor-pointer transition-colors tabular-nums"
-                    title={`Passer tous les ${unspecializedNestsCount} Forager Nests standards en mode Siphon (total : ${batchSiphonCost} N)`}
-                  >
-                    Tous en Siphon ({unspecializedNestsCount}) · {batchSiphonCost} N
-                  </button>
-                )}
-                {b.specialization === 'stealth_worker' && (
-                  <span className="text-[11px] text-cyan-300 font-mono px-2 py-1 rounded bg-cyan-950/40 border border-cyan-800/50">
-                    Furtif souterrain actif
-                  </span>
-                )}
-                {b.specialization === 'passive_siphon' && (
-                  <span className="text-[11px] text-purple-300 font-mono px-2 py-1 rounded bg-purple-950/40 border border-purple-800/50">
-                    Siphon actif · +2 N/4s
-                  </span>
-                )}
-                <button
-                  tabIndex={-1}
-                  onClick={blurThen(() => onOpenEvolution('worker'))}
-                  className="px-2 py-1 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/70 text-amber-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Ouvrir les améliorations d'Ouvrières"
-                >
-                  <Dna className="w-3 h-3 text-amber-300" />
-                  <span>Amélior.</span>
-                </button>
-              </>
-            );
-          })()}
-
-          {(b.type === 'soldier_chamber' || b.type === 'spitter_den') && (
-            <>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => engine?.selectBuildingUnits(b.id))}
-                className="px-2 py-1 rounded bg-[#1c1510] hover:bg-amber-950/70 border border-amber-700/60 text-amber-200 text-[11px] font-semibold cursor-pointer transition-colors"
-              >
-                Escouade ({unitTotal})
-              </button>
-              <button
-                tabIndex={-1}
-                disabled={purchased >= 10 || resources.food < nextAntCost || resources.population >= resources.maxPopulation}
-                onClick={blurThen(() => engine?.upgradeBuildingAntCapacity(b.id))}
-                className="px-2 py-1 rounded bg-rose-950/60 hover:bg-rose-900/70 disabled:opacity-40 border border-rose-600/70 text-rose-100 text-[11px] font-semibold cursor-pointer transition-colors tabular-nums"
-                title={resources.population >= resources.maxPopulation ? 'Population maximale atteinte' : undefined}
-              >
-                {purchased >= 10
-                  ? 'Max (11/11)'
-                  : `+1 ${b.type === 'soldier_chamber' ? 'Soldat' : 'Cracheuse'} · ${nextAntCost} N (${unitTotal}/11)`}
-              </button>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => onOpenEvolution(b.type === 'soldier_chamber' ? 'soldier' : 'spitter'))}
-                className="px-2 py-1 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/70 text-amber-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title={`Ouvrir les améliorations de ${b.type === 'soldier_chamber' ? 'Soldats' : 'Cracheuses'}`}
-              >
-                <Dna className="w-3 h-3 text-amber-300" />
-                <span>Amélior.</span>
-              </button>
-            </>
-          )}
-
-          {b.type === 'titan_chamber' && (
-            <>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => engine?.selectBuildingUnits(b.id))}
-                className="px-2 py-1 rounded bg-[#1c1510] hover:bg-indigo-950/70 border border-indigo-700/60 text-indigo-200 text-[11px] font-semibold cursor-pointer transition-colors"
-              >
-                Titans
-              </button>
-              {b.isProducingTitan ? (
-                <div className="flex-1 min-w-[140px] flex items-center gap-2 px-2 py-1 rounded bg-indigo-950/50 border border-indigo-600/60">
-                  <span className="text-[11px] text-indigo-200 font-semibold whitespace-nowrap">
-                    Éclosion {isFireQueen ? 'Titan Feu' : 'Titan'}
-                  </span>
-                  <div className="flex-1 h-2 bg-stone-900 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-indigo-400 transition-all"
-                      style={{
-                        width: `${Math.min(100, (1 - (b.titanProductionTimer || 0) / (b.titanProductionDuration || 15)) * 100)}%`,
-                      }}
-                    />
-                  </div>
+          {/* Building Specific Telemetry */}
+          {isTurret && turretStats && (
+            <div className="flex flex-col gap-1.5">
+              {isTurretUpgrading && (
+                <div className="flex items-center gap-1.5 px-2 py-1 rounded bg-rose-950/85 border border-rose-500/65 text-rose-200 text-[10px] font-mono font-bold">
+                  <ShieldAlert className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                  <span className="truncate">AMÉLIORATION · TIR DÉSACTIVÉ</span>
                 </div>
-              ) : (
-                <button
-                  tabIndex={-1}
-                  disabled={resources.food < 200 || resources.population >= resources.maxPopulation}
-                  onClick={blurThen(() => engine?.buyTitan(b.id))}
-                  className={`px-2.5 py-1 rounded disabled:opacity-40 border text-[11px] font-semibold cursor-pointer transition-colors ${
-                    isFireQueen
-                      ? 'bg-orange-950/70 hover:bg-orange-900/70 border-orange-500/70 text-orange-100'
-                      : 'bg-indigo-950/70 hover:bg-indigo-900/70 border-indigo-500/70 text-indigo-100'
-                  }`}
-                >
-                  Forger {isFireQueen ? 'Titan Cracheur' : 'Titan'} · 200 N
-                </button>
               )}
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => onOpenEvolution('titan'))}
-                className="px-2 py-1 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/70 text-amber-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-                title="Ouvrir les améliorations de Titans"
-              >
-                <Dna className="w-3 h-3 text-amber-300" />
-                <span>Amélior.</span>
-              </button>
-            </>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-stone-400 tabular-nums">
+                <span>
+                  DGT <strong className="text-sky-200">{turretStats.damage}</strong>
+                </span>
+                <span>
+                  PORTÉE <strong className="text-sky-200">{turretStats.range}</strong>
+                </span>
+                <span>
+                  RÉGÉN <strong className="text-emerald-300">+{turretStats.regenPerSec}/s</strong>
+                </span>
+              </div>
+            </div>
           )}
 
           {b.type === 'defense_nest' && (
-            <>
-              <button
-                tabIndex={-1}
-                disabled={upgrades.defenseSlowUpgrade || resources.food < 70}
-                onClick={blurThen(() => engine?.purchaseUpgrade('defenseSlowUpgrade'))}
-                className="px-2.5 py-1 rounded bg-purple-950/60 hover:bg-purple-900/70 disabled:opacity-40 border border-purple-600/70 text-purple-100 text-[11px] font-semibold cursor-pointer transition-colors"
+            <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono tabular-nums">
+              <span className="df-kbd px-2 py-1 rounded text-amber-200 border-amber-500/45">
+                GARDES{' '}
+                <strong className="text-amber-100">
+                  {b.spawnedUnitIds?.length ?? 0}/{calculateDefenseNestMaxGuards(b)}
+                </strong>
+              </span>
+              <span
+                className={`df-kbd px-2 py-1 rounded ${
+                  b.hasSlowUpgrade ? 'text-purple-200 border-purple-500/60' : 'text-stone-300'
+                }`}
               >
-                {upgrades.defenseSlowUpgrade ? 'Bave ralentissante active' : 'Bave ralentissante · 70 N'}
-              </button>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => onOpenEvolution('defense'))}
-                className="px-2 py-1 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/70 text-amber-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-              >
-                <Dna className="w-3 h-3 text-amber-300" />
-                <span>Amélior.</span>
-              </button>
-            </>
+                {b.hasSlowUpgrade ? 'Bave ralentissante active' : 'Sans bave'}
+              </span>
+            </div>
           )}
 
-          {b.type === 'turret' && (
-            <>
-              {(
-                [
-                  { id: 'turretDamageLevel' as const, label: 'DGT' },
-                  { id: 'turretRangeLevel' as const, label: 'Portée' },
-                  { id: 'turretRegenLevel' as const, label: 'Régén.' },
-                  { id: 'turretHpLevel' as const, label: 'PV' },
-                ] as const
-              ).map((item) => {
-                const cfg = UPGRADE_CONFIGS.find((u) => u.id === item.id);
-                if (!cfg) return null;
-                const lvl = (upgrades[item.id] as number) || 0;
-                const isMax = lvl >= cfg.maxLevel;
-                const cost = getUpgradeCost(cfg, lvl).food;
-                return (
-                  <button
-                    key={item.id}
-                    tabIndex={-1}
-                    disabled={isMax || resources.food < cost}
-                    onClick={blurThen(() => engine?.purchaseUpgrade(item.id))}
-                    className="px-2 py-1 rounded bg-sky-950/60 hover:bg-sky-900/70 disabled:opacity-40 border border-sky-600/70 text-sky-100 text-[10px] font-mono font-semibold cursor-pointer transition-colors tabular-nums"
-                    title={`${cfg.name} (${lvl}/${cfg.maxLevel})`}
-                  >
-                    {item.label} {lvl}/{cfg.maxLevel} {isMax ? 'MAX' : `· ${cost}N`}
-                  </button>
-                );
-              })}
-            </>
+          {b.type === 'harvester' && (
+            <div className="flex items-center gap-2 text-[10px] font-mono">
+              <span
+                className={`df-kbd px-2 py-1 rounded ${
+                  b.specialization === 'stealth_worker'
+                    ? 'text-cyan-300'
+                    : b.specialization === 'passive_siphon'
+                      ? 'text-purple-300'
+                      : 'text-emerald-300'
+                }`}
+              >
+                {b.specialization === 'stealth_worker'
+                  ? 'Spécialisation : Ouvrier furtif souterrain'
+                  : b.specialization === 'passive_siphon'
+                    ? 'Spécialisation : Siphon passif (+2 N / 4s)'
+                    : 'Forager Nest standard · 1 ouvrière'}
+              </span>
+            </div>
+          )}
+
+          {(b.type === 'soldier_chamber' || b.type === 'spitter_den') && (
+            <div className="flex items-center gap-3 text-[10px] font-mono text-stone-400 tabular-nums">
+              <span>
+                CAPACITÉ <strong className="text-amber-100">{unitTotal}/11</strong>
+              </span>
+              <span>
+                TYPE{' '}
+                <strong className={b.type === 'soldier_chamber' ? 'text-rose-300' : 'text-lime-300'}>
+                  {b.type === 'soldier_chamber' ? 'Soldats' : 'Cracheuses'}
+                </strong>
+              </span>
+            </div>
+          )}
+
+          {b.type === 'titan_chamber' && (
+            <div className="flex items-center gap-3 text-[10px] font-mono text-stone-400">
+              <span>
+                COLOSSE{' '}
+                <strong className={isFireQueen ? 'text-orange-300' : 'text-indigo-300'}>
+                  {isFireQueen ? 'Titan Cracheur' : 'Garde Titan'}
+                </strong>
+              </span>
+              {!b.isProducingTitan && <span className="text-stone-500">Prêt à forger (200 N)</span>}
+            </div>
           )}
 
           {b.type === 'mucus_spreader' && (
-            <span
-              className={`text-[11px] font-mono px-2.5 py-1 rounded border ${
-                b.isActive === false
-                  ? 'text-amber-300 bg-amber-950/50 border-amber-700/60'
-                  : 'text-fuchsia-300 bg-fuchsia-950/40 border-fuchsia-800/50'
-              }`}
-            >
-              {b.isActive === false
-                ? 'En pause (Nourr. < 2) · Rayon 3,5 blocs'
-                : 'Mucus actif · Rayon 3,5 blocs · 2 N/4s'}
-            </span>
+            <div className="text-[10px] font-mono">
+              <span
+                className={`df-kbd px-2 py-1 rounded ${
+                  b.isActive === false ? 'text-amber-300' : 'text-fuchsia-300'
+                }`}
+              >
+                {b.isActive === false
+                  ? 'En pause (Nourr. < 2) · Rayon 3,5 blocs'
+                  : 'Mucus actif · Rayon 3,5 blocs · 2 N / 4s'}
+              </span>
+            </div>
           )}
         </div>
 
-        {/* Bottom quick focus bar */}
-        <div className="flex items-center justify-between pt-1 border-t border-amber-950/60 text-[10px] text-stone-400">
-          <span>Bâtiment actif · Cliquez ailleurs pour désélectionner</span>
-          <button
-            tabIndex={-1}
-            onClick={blurThen(() => engine?.centerOn(b.worldX, b.worldY))}
-            className="px-2 py-0.5 rounded bg-[#1b130e] hover:bg-amber-950/70 border border-amber-800/50 text-amber-200 font-semibold cursor-pointer flex items-center gap-1"
+        {/* Right: Local Research Queue (Turret or Any Building researching Regen) or Titan Incubation */}
+        {(isTurret || localQueue.length > 0) && (
+          <ResearchQueuePanel
+            title={isTurret ? 'Amélior. Tourelle' : 'Amélior. Bâtiment'}
+            queue={localQueue}
+            onCancel={(idx) => engine?.cancelBuildingResearch(b.id, idx)}
+            accent={isTurret ? 'sky' : 'gold'}
+            emptyLabel="Tourelle opérationnelle"
+            compact={compact}
+          />
+        )}
+
+        {b.type === 'titan_chamber' && b.isProducingTitan && localQueue.length === 0 && (
+          <div
+            className={`flex flex-col justify-center gap-2 ${
+              compact ? 'pt-2 border-t border-amber-900/40' : 'pl-3 border-l border-amber-900/45'
+            }`}
           >
-            <Focus className="w-3 h-3" /> Centrer [R]
-          </button>
-        </div>
+            <div className="flex items-center justify-between text-[10px] font-mono">
+              <span className="font-display font-bold uppercase tracking-wider text-indigo-300">
+                Éclosion {isFireQueen ? 'Titan Feu' : 'Titan'}
+              </span>
+              <span className="text-indigo-200 font-bold tabular-nums">
+                {Math.ceil(b.titanProductionTimer || 0)}s
+              </span>
+            </div>
+            <div className="df-hud-bar w-full h-2.5 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-indigo-600 to-purple-300 transition-all"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    (1 - (b.titanProductionTimer || 0) / (b.titanProductionDuration || 15)) * 100
+                  )}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
       </div>
     );
   };
 
-  const renderUnitInspector = () => {
+  const renderUnitCenterPanel = (compact = false) => {
     if (selectedAnts.length === 0) {
       return (
-        <div className="flex flex-col justify-between h-full">
-          <div className="flex items-center justify-between text-xs text-stone-300">
-            <span className="font-semibold text-amber-200/90">Aucune unité sélectionnée</span>
-            <span className="text-[10px] font-mono text-stone-400">
-              {playerAnts.length} fourmis actives
+        <div className="flex flex-col justify-between h-full gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-display text-xs font-bold tracking-[0.14em] uppercase text-amber-200/95">
+              Aucune sélection
+            </span>
+            <span className="df-kbd px-2 py-0.5 rounded text-[10px] font-mono text-amber-200/90 tabular-nums">
+              {playerAnts.length} unités actives
             </span>
           </div>
           <p className="text-[11px] text-stone-400 leading-relaxed">
-            Cliquez sur une fourmi, tracez un cadre ou utilisez <span className="text-amber-300 font-mono">[1-4]</span> pour commander chaque caste. Glissez au <span className="text-stone-200">Clic Droit</span> pour déplacer la caméra.
+            Appuyez sur <kbd className="df-kbd px-1.5 py-0.5 rounded text-[10px] text-amber-200">{formatKeyCode(keybinds.selectQueen)}</kbd> ou{' '}
+            <kbd className="df-kbd px-1.5 py-0.5 rounded text-[10px] text-amber-200">{formatKeyCode(keybinds.selectQueenAlt)}</kbd> pour sélectionner la Reine, bâtir et lancer vos améliorations.
           </p>
-          <div className="flex items-center justify-between pt-1.5 border-t border-amber-950/60">
-            <div className="flex items-center gap-1.5">
-              <button
-                tabIndex={-1}
-                onClick={blurThen(handleToggleShift)}
-                className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                  isShiftQueueActive
-                    ? 'bg-cyan-950/80 border-cyan-400 text-cyan-200'
-                    : 'bg-[#19120d] hover:bg-[#241a13] border-stone-700/70 text-stone-300'
-                }`}
-                title="Enchaîner plusieurs ordres [Maj]"
-              >
-                <ListOrdered className="w-3 h-3" />
-                <span>File [Maj]</span>
-              </button>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => onToggleControlsHelp?.())}
-                className="px-2 py-1 rounded bg-[#19120d] hover:bg-[#241a13] border border-stone-700/70 text-stone-300 text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-colors"
-              >
-                <Keyboard className="w-3 h-3 text-amber-400" />
-                <span>Commandes [?]</span>
-              </button>
-            </div>
-            <div className="flex items-center gap-1">
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => engine?.zoomOut())}
-                className="p-1 rounded bg-[#19120d] hover:bg-[#261c14] border border-stone-700/70 text-stone-300 cursor-pointer"
-                title="Dézoomer"
-                aria-label="Dézoomer"
-              >
-                <Minus className="w-3 h-3" />
-              </button>
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => engine?.zoomIn())}
-                className="p-1 rounded bg-[#19120d] hover:bg-[#261c14] border border-stone-700/70 text-stone-300 cursor-pointer"
-                title="Zoomer"
-                aria-label="Zoomer"
-              >
-                <Plus className="w-3 h-3" />
-              </button>
-            </div>
+          <div className="flex items-center gap-3 text-[10px] font-mono text-stone-400 tabular-nums">
+            <span>
+              OUVR. <strong className="text-emerald-300">{workerCount}</strong>
+            </span>
+            <span>
+              SOLD. <strong className="text-rose-300">{soldierCount}</strong>
+            </span>
+            <span>
+              CRACH. <strong className="text-lime-300">{spitterCount}</strong>
+            </span>
+            <span>
+              TITANS <strong className="text-indigo-300">{titanCount}</strong>
+            </span>
           </div>
         </div>
       );
@@ -680,19 +574,30 @@ export const HUD: React.FC<HUDProps> = ({
             ? `${singleMeta.label} Furtive`
             : singleMeta.label
         : '';
-
     const queuedCount = selectedAnts.reduce((sum, a) => sum + (a.orderQueue?.length || 0), 0);
+    const singleRegen = single ? calculateUnitRegenPerSec(single.caste, upgrades) : 0;
 
     return (
-      <div className="flex flex-col justify-between h-full gap-1.5">
+      <div
+        className={
+          !compact && hasQueenSelected
+            ? 'grid grid-cols-[1fr_204px] gap-3 h-full items-stretch'
+            : 'flex flex-col justify-between h-full gap-2'
+        }
+      >
+        {/* Left: Unit / Squad Stats */}
         {single ? (
-          <div className="flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className={`text-xs font-bold tracking-wide ${singleMeta?.color || 'text-amber-200'}`}>
+          <div className="flex flex-col justify-between gap-2 min-w-0">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`font-display text-xs font-bold tracking-wider uppercase truncate ${
+                    singleMeta?.color || 'text-amber-200'
+                  }`}
+                >
                   {singleName}
                 </span>
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1b130e] border border-stone-700/60 text-stone-300 uppercase">
+                <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded uppercase shrink-0">
                   {single.commandMode === 'hold'
                     ? 'TENIR'
                     : single.commandMode === 'patrol'
@@ -706,36 +611,98 @@ export const HUD: React.FC<HUDProps> = ({
                             : single.state}
                 </span>
                 {queuedCount > 0 && (
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-600/60 text-cyan-300 tabular-nums">
+                  <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded text-cyan-300 tabular-nums shrink-0">
                     +{queuedCount} file
                   </span>
                 )}
               </div>
-              <div className="flex items-center gap-3 mt-1 text-[10px] font-mono text-stone-400 tabular-nums">
-                <span>DGT <strong className="text-stone-200">{Math.round(single.damage)}</strong></span>
-                <span>VIT <strong className="text-stone-200">{Math.round(single.speed)}</strong></span>
-                <span>PORTÉE <strong className="text-stone-200">{Math.round(single.range)}</strong></span>
-              </div>
+              <span className="text-[11px] font-mono font-bold text-emerald-300 tabular-nums shrink-0">
+                {Math.ceil(single.hp)}/{single.maxHp} PV
+              </span>
             </div>
 
-            <div className="flex flex-col items-end gap-1 shrink-0">
-              <div className="flex items-center gap-1.5">
-                <span className="text-[10px] font-mono text-emerald-300 tabular-nums">
-                  {Math.ceil(single.hp)}/{single.maxHp} PV
-                </span>
-              </div>
-              <div className="w-24 h-1.5 bg-stone-900 rounded-full overflow-hidden border border-stone-700/60">
+            {/* HP & Queen Energy Bars */}
+            <div className="flex flex-col gap-1.5">
+              <div className="df-hud-bar w-full h-2 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-emerald-500 transition-all"
-                  style={{ width: `${Math.max(0, Math.min(100, (single.hp / Math.max(1, single.maxHp)) * 100))}%` }}
+                  className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 transition-all"
+                  style={{
+                    width: `${Math.max(0, Math.min(100, (single.hp / Math.max(1, single.maxHp)) * 100))}%`,
+                  }}
                 />
               </div>
+
+              {single.caste === 'queen' && (
+                <div className="flex items-center gap-2">
+                  <div className="df-hud-bar flex-1 h-1.5 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-cyan-600 to-sky-300 transition-all"
+                      style={{ width: `${queenEnergyPct}%` }}
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono font-bold text-cyan-200 tabular-nums shrink-0">
+                    {Math.floor(queenEnergy)}/{maxQueenEnergy} ÉN
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Stat Telemetry Row */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-stone-400 tabular-nums">
+              <span>
+                DGT <strong className="text-amber-100">{Math.round(single.damage)}</strong>
+              </span>
+              <span>
+                VIT{' '}
+                <strong
+                  className={
+                    single.caste === 'queen' && single.speed > 45
+                      ? 'text-fuchsia-300'
+                      : 'text-amber-100'
+                  }
+                >
+                  {Math.round(single.speed)}
+                </strong>
+                {single.caste === 'queen' && single.speed > 45 && (
+                  <span className="ml-1 text-[9px] text-fuchsia-300/90">(mucus)</span>
+                )}
+              </span>
+              <span>
+                PORTÉE <strong className="text-amber-100">{Math.round(single.range)}</strong>
+              </span>
+              <span>
+                ARM{' '}
+                <strong
+                  className={
+                    (single.caste === 'temp_guard'
+                      ? getArmorReductionPercent(
+                          Math.min(DEFENSE_GUARD_MAX_UPGRADE_LEVEL, upgrades.globalArmorLevel)
+                        )
+                      : armorReductionPct) > 0
+                      ? 'text-sky-300'
+                      : 'text-stone-300'
+                  }
+                >
+                  -
+                  {single.caste === 'temp_guard'
+                    ? getArmorReductionPercent(
+                        Math.min(DEFENSE_GUARD_MAX_UPGRADE_LEVEL, upgrades.globalArmorLevel)
+                      )
+                    : armorReductionPct}
+                  %
+                </strong>
+              </span>
+              {singleRegen > 0 && (
+                <span>
+                  RÉGÉN <strong className="text-emerald-300">+{singleRegen}/s</strong>
+                </span>
+              )}
             </div>
           </div>
         ) : (
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-bold text-amber-200 tabular-nums">
+          <div className="flex flex-col justify-between gap-2 min-w-0">
+            <div className="flex items-center justify-between text-xs gap-2">
+              <span className="font-display font-bold tracking-wider uppercase text-amber-200 tabular-nums">
                 Escouade · {selectedAnts.length} unités
               </span>
               {queuedCount > 0 && (
@@ -744,7 +711,7 @@ export const HUD: React.FC<HUDProps> = ({
                 </span>
               )}
             </div>
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap gap-1.5">
               {selectedCastesList.map(([caste, count]) => {
                 const meta = CASTE_META[caste];
                 const label = isFireQueen && meta.fireLabel ? meta.fireLabel : meta.label;
@@ -753,7 +720,7 @@ export const HUD: React.FC<HUDProps> = ({
                     key={caste}
                     tabIndex={-1}
                     onClick={blurThen(() => engine?.selectAllOfCaste(caste, false))}
-                    className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold cursor-pointer transition-colors bg-[#1a120d] hover:bg-[#271b13] ${meta.border} ${meta.color} tabular-nums`}
+                    className={`df-hud-btn px-2 py-1 text-[10px] font-mono font-semibold cursor-pointer ${meta.color} tabular-nums`}
                     title={`Isoler uniquement les ${label}s`}
                   >
                     {label} ×{count}
@@ -761,253 +728,35 @@ export const HUD: React.FC<HUDProps> = ({
                 );
               })}
             </div>
+            <div className="flex items-center gap-3 text-[10px] font-mono text-stone-400 tabular-nums">
+              <span>
+                ARMURE{' '}
+                <strong className={armorReductionPct > 0 ? 'text-sky-300' : 'text-stone-300'}>
+                  {armorReductionPct > 0 ? `-${armorReductionPct}%` : '0%'}
+                </strong>
+              </span>
+              {upgrades.unitRegenLevel > 0 && (
+                <span>
+                  RÉGÉN <strong className="text-emerald-300">Niv.{upgrades.unitRegenLevel}</strong>
+                </span>
+              )}
+            </div>
           </div>
         )}
 
-        {/* StarCraft II Direct Tactical Order Bar */}
-        <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-amber-950/60">
-          <div className="flex items-center flex-wrap gap-1">
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.setCommandCursor(commandCursor === 'attack_move' ? null : 'attack_move'))}
-              className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                commandCursor === 'attack_move'
-                  ? 'bg-rose-900/90 border-rose-400 text-rose-100'
-                  : 'bg-[#1b130e] hover:bg-rose-950/70 border-rose-800/60 text-rose-200'
-              }`}
-              title="Attaque-Mouvement : avance et engage tout ennemi en route [Q / A sur AZERTY]"
-            >
-              <Crosshair className="w-3 h-3 text-rose-400" />
-              <span>Att.-Mouv.</span>
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[Q]</kbd>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.setCommandCursor(commandCursor === 'move' ? null : 'move'))}
-              className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                commandCursor === 'move'
-                  ? 'bg-emerald-900/90 border-emerald-400 text-emerald-100'
-                  : 'bg-[#1b130e] hover:bg-emerald-950/70 border-emerald-800/60 text-emerald-200'
-              }`}
-              title="Déplacement strict / Dégager du combat immédiatement sans re-cibler [M ou Clic Droit]"
-            >
-              <Navigation className="w-3 h-3 text-emerald-400" />
-              <span>Dégager</span>
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[M]</kbd>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.holdPositionSelectedUnits())}
-              className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                selectedAnts.some((a) => a.commandMode === 'hold')
-                  ? 'bg-amber-900/90 border-amber-400 text-amber-100'
-                  : 'bg-[#1b130e] hover:bg-amber-950/70 border-amber-800/60 text-amber-200'
-              }`}
-              title="Tenir la position : attaque à portée sans jamais poursuivre [H]"
-            >
-              <Shield className="w-3 h-3 text-amber-400" />
-              <span>Tenir</span>
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[H]</kbd>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.setCommandCursor(commandCursor === 'patrol' ? null : 'patrol'))}
-              className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                commandCursor === 'patrol'
-                  ? 'bg-sky-900/90 border-sky-400 text-sky-100'
-                  : 'bg-[#1b130e] hover:bg-sky-950/70 border-sky-800/60 text-sky-200'
-              }`}
-              title="Patrouille aller-retour avec engagement automatique [P]"
-            >
-              <Repeat className="w-3 h-3 text-sky-400" />
-              <span>Patr.</span>
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[P]</kbd>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.stopSelectedUnits())}
-              className="px-2 py-1 rounded bg-[#1b130e] hover:bg-stone-800/80 border border-stone-700/70 text-stone-200 text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-              title="Stopper les unités et vider leur file d'ordres [X]"
-            >
-              <OctagonX className="w-3 h-3 text-stone-400" />
-              <span>Halte</span>
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[X]</kbd>
-            </button>
-
-            {selectedQueen && (
-              <button
-                tabIndex={-1}
-                disabled={!canQueenBreak}
-                onClick={blurThen(() => engine?.queenInstantBreakTarget())}
-                className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-40 ${
-                  canQueenBreak
-                    ? isFireQueen
-                      ? 'bg-orange-950/80 hover:bg-orange-900/80 border-orange-500/80 text-orange-100'
-                      : 'bg-amber-950/80 hover:bg-amber-900/80 border-amber-500/80 text-amber-100'
-                    : 'bg-[#1b130e] border-stone-700 text-stone-400'
-                }`}
-                title="Briser instantanément le mur le plus proche (20 ÉN) [E]"
-              >
-                <Pickaxe className="w-3 h-3" />
-                <span>Briser Mur</span>
-                <kbd className="hidden lg:inline text-[9px] opacity-80">[E]</kbd>
-              </button>
-            )}
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(handleToggleShift)}
-              className={`px-2 py-1 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
-                isShiftQueueActive
-                  ? 'bg-cyan-950/80 border-cyan-400 text-cyan-200'
-                  : 'bg-[#1b130e] hover:bg-[#251b14] border-stone-700/70 text-stone-300'
-              }`}
-              title="Activer/désactiver la file d'ordres [Maj]"
-            >
-              <ListOrdered className="w-3 h-3" />
-              <span>File</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => {
-                const primaryCaste = selectedAnts[0]?.caste;
-                const tab: UpgradeCategory | 'all' =
-                  primaryCaste === 'worker' ||
-                  primaryCaste === 'soldier' ||
-                  primaryCaste === 'spitter' ||
-                  primaryCaste === 'titan' ||
-                  primaryCaste === 'queen'
-                    ? primaryCaste
-                    : 'all';
-                onOpenEvolution(tab);
-              })}
-              className="px-2 py-1 rounded bg-amber-950/75 hover:bg-amber-900/85 border border-amber-500/70 text-amber-100 text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-              title="Améliorations génétiques de cette unité [T]"
-            >
-              <Dna className="w-3 h-3 text-amber-300" />
-              <span>Amélior.</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.centerOnSelection())}
-              className="px-2 py-1 rounded bg-[#1b130e] hover:bg-amber-950/60 border border-stone-700/70 text-stone-200 text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition-colors"
-              title="Centrer la caméra sur la sélection [R]"
-            >
-              <Focus className="w-3 h-3 text-amber-400" />
-              <kbd className="hidden lg:inline text-[9px] text-stone-400">[R]</kbd>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.zoomOut())}
-              className="p-1 rounded bg-[#19120d] hover:bg-[#261c14] border border-stone-700/70 text-stone-300 cursor-pointer"
-              title="Dézoomer"
-              aria-label="Dézoomer"
-            >
-              <Minus className="w-3 h-3" />
-            </button>
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => engine?.zoomIn())}
-              className="p-1 rounded bg-[#19120d] hover:bg-[#261c14] border border-stone-700/70 text-stone-300 cursor-pointer"
-              title="Zoomer"
-              aria-label="Zoomer"
-            >
-              <Plus className="w-3 h-3" />
-            </button>
-          </div>
-        </div>
+        {/* Right: Queen 3-Slot Colony Research Queue */}
+        {hasQueenSelected && (
+          <ResearchQueuePanel
+            title="Recherches"
+            queue={queenResearchQueue}
+            onCancel={(idx) => engine?.cancelQueenResearch(idx)}
+            accent="gold"
+            emptyLabel="Aucune recherche"
+            compact={compact}
+          />
+        )}
       </div>
     );
-  };
-
-  const affordableUpgradesCount = UPGRADE_CONFIGS.filter((u) => {
-    const lvl =
-      typeof upgrades[u.id] === 'boolean' ? (upgrades[u.id] ? 1 : 0) : (upgrades[u.id] as number) || 0;
-    if (lvl >= u.maxLevel) return false;
-    return resources.food >= getUpgradeCost(u, lvl).food;
-  }).length;
-
-  const buildItemsEconomy = [
-    {
-      type: 'harvester' as const,
-      name: 'Forager Nest',
-      key: 'B',
-      cost: BUILDING_CONFIGS.harvester.costFood,
-      meta: '1x1 · Ouvrier',
-      accent: 'text-emerald-300',
-      activeBorder: 'border-emerald-400 bg-emerald-950/50',
-    },
-    {
-      type: 'mucus_spreader' as const,
-      name: 'Diffuseur',
-      key: 'J',
-      cost: BUILDING_CONFIGS.mucus_spreader.costFood,
-      meta: '1x1 · Mucus +3',
-      accent: 'text-fuchsia-300',
-      activeBorder: 'border-fuchsia-400 bg-fuchsia-950/50',
-    },
-    {
-      type: 'defense_nest' as const,
-      name: 'Nid Défensif',
-      key: 'N',
-      cost: BUILDING_CONFIGS.defense_nest.costFood,
-      meta: '1x1 · Gardes',
-      accent: 'text-purple-300',
-      activeBorder: 'border-purple-400 bg-purple-950/50',
-    },
-    {
-      type: 'turret' as const,
-      name: 'Tourelle',
-      key: 'U',
-      cost: BUILDING_CONFIGS.turret.costFood,
-      meta: '1x1 · Épines',
-      accent: 'text-sky-300',
-      activeBorder: 'border-sky-400 bg-sky-950/50',
-    },
-  ];
-
-  const buildItemsMilitary = [
-    {
-      type: 'soldier_chamber' as const,
-      name: 'Caserne',
-      key: 'C',
-      cost: BUILDING_CONFIGS.soldier_chamber.costFood,
-      meta: '1x1 · Soldat',
-      accent: 'text-rose-300',
-      activeBorder: 'border-rose-400 bg-rose-950/50',
-    },
-    {
-      type: 'spitter_den' as const,
-      name: 'Repaire',
-      key: 'V',
-      cost: BUILDING_CONFIGS.spitter_den.costFood,
-      meta: '2x1 · Cracheuse',
-      accent: 'text-lime-300',
-      activeBorder: 'border-lime-400 bg-lime-950/50',
-    },
-    {
-      type: 'titan_chamber' as const,
-      name: 'Ch. Titans',
-      key: 'G',
-      cost: BUILDING_CONFIGS.titan_chamber.costFood,
-      meta: isFireQueen ? '2x2 · Titan Feu' : '2x2 · Titan',
-      accent: isFireQueen ? 'text-orange-300' : 'text-indigo-300',
-      activeBorder: isFireQueen ? 'border-orange-400 bg-orange-950/50' : 'border-indigo-400 bg-indigo-950/50',
-    },
-  ];
-
-  const toggleBuild = (type: typeof buildItemsEconomy[number]['type'] | typeof buildItemsMilitary[number]['type']) => {
-    if (!engine) return;
-    engine.setBuildMode(engine.buildMode === type ? null : type);
   };
 
   return (
@@ -1020,21 +769,19 @@ export const HUD: React.FC<HUDProps> = ({
         <button
           tabIndex={-1}
           onClick={blurThen(handleSelectQueenButton)}
-          className={`pointer-events-auto flex items-center gap-3 px-3 py-1.5 rounded-lg bg-[#0e0a08]/94 border shadow-[0_8px_28px_rgba(0,0,0,0.65)] cursor-pointer transition-colors whitespace-nowrap ${
-            isFireQueen
-              ? 'border-orange-600/60 hover:border-orange-400/80'
-              : 'border-amber-700/55 hover:border-amber-500/80'
+          className={`pointer-events-auto df-hud-panel flex items-center gap-3 px-3.5 py-2 cursor-pointer transition-all hover:brightness-110 active:translate-y-px whitespace-nowrap ${
+            isFireQueen ? 'border-orange-500/70' : 'border-amber-600/70'
           }`}
-          title="Sélectionner et centrer la Reine [F1 / Espace]"
+          title="Sélectionner et centrer la Reine [Espace / ² / F1]"
         >
           <div className="flex items-center gap-1.5">
             {isFireQueen ? (
               <Flame className="w-4 h-4 text-orange-400 shrink-0" />
             ) : (
-              <Crown className="w-4 h-4 text-amber-400 shrink-0" />
+              <Crown className="w-4 h-4 text-amber-300 shrink-0" />
             )}
             <span
-              className={`text-xs font-bold tracking-wider uppercase ${
+              className={`font-display text-xs font-bold tracking-[0.14em] uppercase ${
                 isFireQueen ? 'text-orange-200' : 'text-amber-200'
               }`}
             >
@@ -1042,24 +789,24 @@ export const HUD: React.FC<HUDProps> = ({
             </span>
           </div>
 
-          <div className="h-5 w-px bg-amber-950/90" />
+          <div className="h-5 w-px bg-amber-800/50" />
 
           {/* HP bar */}
           <div className="flex items-center gap-1.5">
-            <span className="text-[10px] font-mono text-stone-400">PV</span>
-            <div className="w-20 h-2 bg-stone-900 rounded-full overflow-hidden border border-stone-700/60">
+            <span className="text-[10px] font-mono text-amber-300/75 uppercase">PV</span>
+            <div className="df-hud-bar w-20 h-2 rounded-full overflow-hidden">
               <div
                 className={`h-full transition-all duration-150 ${
                   isFireQueen
-                    ? 'bg-gradient-to-r from-orange-500 to-amber-400'
+                    ? 'bg-gradient-to-r from-orange-600 to-amber-400'
                     : queenHpPct > 35
-                      ? 'bg-gradient-to-r from-emerald-500 to-lime-400'
-                      : 'bg-rose-500'
+                      ? 'bg-gradient-to-r from-emerald-600 to-lime-400'
+                      : 'bg-gradient-to-r from-rose-700 to-rose-400'
                 }`}
                 style={{ width: `${queenHpPct}%` }}
               />
             </div>
-            <span className="text-[11px] font-mono font-semibold text-stone-100 tabular-nums">
+            <span className="text-[11px] font-mono font-bold text-amber-50 tabular-nums">
               {Math.ceil(queenHp)}/{maxQueenHp}
             </span>
           </div>
@@ -1067,48 +814,50 @@ export const HUD: React.FC<HUDProps> = ({
           {/* Energy bar */}
           <div className="flex items-center gap-1.5">
             <Zap className={`w-3 h-3 shrink-0 ${canQueenBreak ? 'text-cyan-400' : 'text-stone-500'}`} />
-            <div className="w-16 h-2 bg-stone-900 rounded-full overflow-hidden border border-stone-700/60">
+            <div className="df-hud-bar w-16 h-2 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-cyan-500 to-sky-300 transition-all duration-150"
+                className="h-full bg-gradient-to-r from-cyan-600 to-sky-300 transition-all duration-150"
                 style={{ width: `${queenEnergyPct}%` }}
               />
             </div>
-            <span className="text-[11px] font-mono font-semibold text-cyan-200 tabular-nums">
+            <span className="text-[11px] font-mono font-bold text-cyan-200 tabular-nums">
               {Math.floor(queenEnergy)}/{maxQueenEnergy}
             </span>
           </div>
         </button>
 
         {/* Center: Economy & Match Objective Strip */}
-        <div className="pointer-events-auto flex items-center gap-3.5 px-4 py-1.5 rounded-lg bg-[#0e0a08]/94 border border-amber-800/50 shadow-[0_8px_28px_rgba(0,0,0,0.65)] whitespace-nowrap">
+        <div className="pointer-events-auto df-hud-panel flex items-center gap-3.5 px-4 py-2 whitespace-nowrap">
           {/* Food hero counter */}
           <div className="flex items-center gap-1.5" title="Nourriture de la colonie">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-emerald-400/90">Nourr.</span>
-            <span className="text-sm font-mono font-bold text-emerald-300 tabular-nums">
+            <span className="font-display text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-300/90">
+              Nourr.
+            </span>
+            <span className="text-sm font-mono font-bold text-emerald-300 tabular-nums" data-testid="hud-food">
               {Math.floor(resources.food)} N
             </span>
           </div>
 
-          <div className="h-4 w-px bg-amber-950/90" />
+          <div className="h-4 w-px bg-amber-800/50" />
 
           {/* Population */}
           <div className="flex items-center gap-1.5" title="Population de fourmis">
-            <Bug className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="text-xs font-mono font-bold text-amber-200 tabular-nums">
+            <Bug className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+            <span className="text-xs font-mono font-bold text-amber-100 tabular-nums">
               {resources.population} / {resources.maxPopulation}
             </span>
           </div>
 
-          <div className="h-4 w-px bg-amber-950/90" />
+          <div className="h-4 w-px bg-amber-800/50" />
 
           {/* Mode Readout */}
           {gameMode === 'waves' && (
             <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-              <span className="text-stone-300 font-semibold">
-                VAGUE {wave.waveNumber}/{wave.totalWaves}
+              <span className="font-display text-amber-200 font-bold tracking-wider uppercase text-[11px]">
+                Vague {wave.waveNumber}/{wave.totalWaves}
               </span>
               {wave.isWaveActive ? (
-                <span className="px-1.5 py-0.5 rounded bg-rose-950/90 border border-rose-500/70 text-rose-200 text-[11px] font-bold flex items-center gap-1">
+                <span className="px-2 py-0.5 rounded bg-rose-950/90 border border-rose-500/70 text-rose-200 text-[11px] font-bold flex items-center gap-1 shadow-inner">
                   <AlertTriangle className="w-3 h-3 text-rose-400" />
                   {wave.enemyCount} ennemis
                 </span>
@@ -1156,7 +905,7 @@ export const HUD: React.FC<HUDProps> = ({
                 );
               })}
               {flagCarrierTeam && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-950/80 border border-amber-500/60 text-amber-200">
+                <span className="df-kbd text-[10px] px-1.5 py-0.5 rounded text-amber-200">
                   Porteur : {TEAM_COLORS[flagCarrierTeam]?.label || flagCarrierTeam}
                 </span>
               )}
@@ -1164,31 +913,13 @@ export const HUD: React.FC<HUDProps> = ({
           )}
         </div>
 
-        {/* Right: Utility Buttons */}
+        {/* Right: Clean Utility Buttons (No Evolution button — all upgrades go via Queen/Buildings) */}
         <div className="pointer-events-auto flex items-center gap-1.5">
           <button
             tabIndex={-1}
-            onClick={blurThen(() => onOpenEvolution())}
-            className="px-2.5 py-1.5 rounded-lg bg-amber-950/92 hover:bg-amber-900/95 border border-amber-500/80 text-amber-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors shadow-[0_6px_20px_rgba(0,0,0,0.5)] whitespace-nowrap"
-            title="Ouvrir la Chambre d'Évolution & Améliorations [T]"
-          >
-            <Dna className="w-3.5 h-3.5 text-amber-300" />
-            <span>Améliorations</span>
-            {affordableUpgradesCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded bg-amber-500 text-stone-950 text-[10px] font-mono font-black tabular-nums">
-                {affordableUpgradesCount}
-              </span>
-            )}
-            <kbd className="text-[10px] font-mono text-amber-300/90">[T]</kbd>
-          </button>
-
-          <button
-            tabIndex={-1}
             onClick={blurThen(toggleCameraAngle)}
-            className={`px-2 py-1.5 rounded-lg border text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer transition-colors shadow whitespace-nowrap ${
-              cameraPreset === 'cinematic'
-                ? 'bg-sky-950/92 hover:bg-sky-900/95 border-sky-400/80 text-sky-100'
-                : 'bg-[#0e0a08]/94 hover:bg-[#1a130e] border-amber-700/60 text-amber-200'
+            className={`df-hud-btn px-2.5 py-2 text-[11px] font-mono font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              cameraPreset === 'cinematic' ? 'df-hud-btn-sky' : 'text-amber-200'
             }`}
             title="Basculer l'angle de la caméra 3D (Tactique 62° / Cinématique 40°)"
             aria-label="Angle caméra 3D"
@@ -1200,10 +931,8 @@ export const HUD: React.FC<HUDProps> = ({
           <button
             tabIndex={-1}
             onClick={blurThen(toggleFog)}
-            className={`p-2 rounded-lg border cursor-pointer transition-colors shadow ${
-              isFogActive
-                ? 'bg-[#0e0a08]/94 hover:bg-[#1a130e] border-emerald-700/60 text-emerald-300'
-                : 'bg-[#0e0a08]/94 hover:bg-[#1a130e] border-stone-700/70 text-stone-500'
+            className={`df-btn-icon p-2 cursor-pointer ${
+              isFogActive ? 'text-emerald-300' : 'text-stone-500'
             }`}
             title={isFogActive ? 'Brouillard de guerre : Actif' : 'Brouillard de guerre : Désactivé'}
             aria-label="Brouillard de guerre"
@@ -1214,10 +943,8 @@ export const HUD: React.FC<HUDProps> = ({
           <button
             tabIndex={-1}
             onClick={blurThen(() => onToggleControlsHelp?.())}
-            className={`p-2 rounded-lg border cursor-pointer transition-colors shadow ${
-              showControlsHelp
-                ? 'bg-amber-950/90 border-amber-400 text-amber-200'
-                : 'bg-[#0e0a08]/94 hover:bg-[#1a130e] border-amber-900/50 text-stone-300 hover:text-amber-200'
+            className={`df-btn-icon p-2 cursor-pointer ${
+              showControlsHelp ? 'border-amber-400 text-amber-200' : ''
             }`}
             title="Afficher les raccourcis clavier [? / F9]"
             aria-label="Raccourcis clavier"
@@ -1228,7 +955,7 @@ export const HUD: React.FC<HUDProps> = ({
           <button
             tabIndex={-1}
             onClick={blurThen(toggleFullscreen)}
-            className="p-2 rounded-lg bg-[#0e0a08]/94 hover:bg-[#1a130e] border border-amber-900/50 text-stone-300 hover:text-amber-200 cursor-pointer transition-colors shadow"
+            className="df-btn-icon p-2 cursor-pointer"
             title={isFullscreen ? 'Quitter le plein écran' : 'Plein écran'}
             aria-label="Plein écran"
           >
@@ -1238,7 +965,7 @@ export const HUD: React.FC<HUDProps> = ({
           <button
             tabIndex={-1}
             onClick={blurThen(onToggleMute)}
-            className="p-2 rounded-lg bg-[#0e0a08]/94 hover:bg-[#1a130e] border border-amber-900/50 text-stone-300 hover:text-amber-200 cursor-pointer transition-colors shadow"
+            className="df-btn-icon p-2 cursor-pointer"
             title={isMuted ? 'Activer le son' : 'Couper le son'}
             aria-label="Son"
           >
@@ -1248,7 +975,7 @@ export const HUD: React.FC<HUDProps> = ({
           <button
             tabIndex={-1}
             onClick={blurThen(onPause)}
-            className="p-2 rounded-lg bg-[#0e0a08]/94 hover:bg-[#1a130e] border border-amber-900/50 text-stone-300 hover:text-amber-200 cursor-pointer transition-colors shadow"
+            className="df-btn-icon p-2 cursor-pointer"
             title="Pause [Échap / F10]"
             aria-label="Pause"
           >
@@ -1264,61 +991,69 @@ export const HUD: React.FC<HUDProps> = ({
         <button
           tabIndex={-1}
           onClick={blurThen(handleSelectQueenButton)}
-          className="pointer-events-auto flex items-center gap-1.5 px-2 py-1.5 rounded-lg bg-[#0e0a08]/94 border border-amber-800/60 text-[10px] font-mono tabular-nums whitespace-nowrap shrink-0"
+          className="pointer-events-auto df-hud-panel flex items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 text-[10px] font-mono tabular-nums whitespace-nowrap shrink-0 cursor-pointer"
         >
           {isFireQueen ? (
             <Flame className="w-3.5 h-3.5 text-orange-400 shrink-0" />
           ) : (
-            <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
           )}
           <span className="text-emerald-300 font-bold">{Math.floor(resources.food)}N</span>
-          <span className="text-stone-600">·</span>
-          <span className="text-amber-200">
+          <span className="text-amber-700/80">·</span>
+          <span className="text-amber-200 font-semibold">
             {resources.population}/{resources.maxPopulation}
           </span>
-          <span className="text-stone-600">·</span>
-          <span className="text-cyan-300">{Math.floor(queenEnergy)}ÉN</span>
+          <span className="text-amber-700/80">·</span>
+          <span className="text-cyan-300 font-semibold">{Math.floor(queenEnergy)}ÉN</span>
         </button>
 
         <div className="pointer-events-auto flex items-center gap-1 shrink-0">
           {gameMode === 'waves' && (
-            <span className="px-1.5 py-1.5 rounded-lg bg-[#0e0a08]/94 border border-amber-900/50 text-[10px] font-mono text-amber-200 tabular-nums whitespace-nowrap">
+            <span className="df-hud-panel px-2 py-1.5 text-[10px] font-mono font-bold text-amber-200 tabular-nums whitespace-nowrap">
               V{wave.waveNumber} {wave.isWaveActive ? `${wave.enemyCount}!` : formatTime(wave.timeRemaining)}
             </span>
           )}
           <button
             tabIndex={-1}
-            onClick={blurThen(() => onOpenEvolution())}
-            className="px-2 py-1.5 rounded-lg bg-amber-950/92 border border-amber-500/80 text-amber-100 text-[10px] font-mono font-bold flex items-center gap-1 whitespace-nowrap"
-            aria-label="Améliorations"
+            onClick={blurThen(toggleCameraAngle)}
+            className={`df-btn-icon p-1.5 cursor-pointer ${
+              cameraPreset === 'cinematic' ? 'text-sky-300 border-sky-500/70' : 'text-amber-200'
+            }`}
+            title="Basculer l'angle de la caméra 3D"
+            aria-label="Angle caméra 3D"
           >
-            <Dna className="w-3.5 h-3.5 text-amber-300" />
-            <span>Amél.</span>
-            {affordableUpgradesCount > 0 && (
-              <span className="px-1 rounded bg-amber-500 text-stone-950 text-[9px] font-black tabular-nums">
-                {affordableUpgradesCount}
-              </span>
-            )}
+            <Video className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           </button>
           <button
             tabIndex={-1}
             onClick={blurThen(toggleFog)}
-            className={`p-1.5 rounded-lg border ${
-              isFogActive
-                ? 'bg-[#0e0a08]/94 border-emerald-700/60 text-emerald-300'
-                : 'bg-[#0e0a08]/94 border-stone-700 text-stone-500'
+            className={`df-btn-icon p-1.5 cursor-pointer ${
+              isFogActive ? 'text-emerald-300' : 'text-stone-500'
             }`}
             aria-label="Brouillard de guerre"
           >
-            {isFogActive ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+            {isFogActive ? <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4" /> : <EyeOff className="w-3.5 h-3.5 sm:w-4 sm:h-4" />}
+          </button>
+          <button
+            tabIndex={-1}
+            onClick={blurThen(onToggleMute)}
+            className="df-btn-icon p-1.5 cursor-pointer"
+            title={isMuted ? 'Activer le son' : 'Couper le son'}
+            aria-label="Son"
+          >
+            {isMuted ? (
+              <VolumeX className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-rose-400" />
+            ) : (
+              <Volume2 className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
+            )}
           </button>
           <button
             tabIndex={-1}
             onClick={blurThen(onPause)}
-            className="p-1.5 rounded-lg bg-[#0e0a08]/94 border border-amber-900/60 text-stone-200"
+            className="df-btn-icon p-1.5 cursor-pointer"
             aria-label="Pause"
           >
-            <Pause className="w-4 h-4" />
+            <Pause className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
           </button>
         </div>
       </header>
@@ -1328,20 +1063,25 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {(activeBuildConfig || commandCursor || pendingBuildsCount > 0) && (
         <div
-          className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-3 max-w-[96vw] flex flex-col items-center gap-1.5"
-          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.5rem)' }}
+          className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-2 max-w-[96vw] flex flex-col items-center gap-1"
+          style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.1rem)' }}
         >
           {activeBuildConfig && (
-            <div className="pointer-events-auto flex items-center gap-3 px-3.5 py-1.5 rounded-lg bg-[#16100b]/95 border border-amber-500/80 shadow-[0_10px_28px_rgba(0,0,0,0.75)] text-xs whitespace-nowrap">
-              <Hammer className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="font-bold text-amber-200">{activeBuildConfig.name}</span>
-              <span className="hidden md:inline text-[11px] text-stone-300 font-mono">
+            <div className="pointer-events-auto df-hud-panel flex items-center gap-2 lg:gap-3 px-2.5 lg:px-3.5 py-1 lg:py-1.5 border-amber-500/80 text-[11px] lg:text-xs whitespace-nowrap">
+              <Hammer className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              <span className="font-display font-bold tracking-wider uppercase text-amber-200">
+                {activeBuildConfig.name}
+              </span>
+              <span className="inline lg:hidden text-[10px] text-stone-300 font-mono">
+                Touchez la carte
+              </span>
+              <span className="hidden lg:inline text-[11px] text-stone-300 font-mono">
                 La Reine se déplacera pour bâtir · Maj + Clic : enchaîner · Clic D / Échap : annuler
               </span>
               <button
                 tabIndex={-1}
                 onClick={blurThen(() => engine?.cancelBuildMode())}
-                className="px-2 py-0.5 rounded bg-rose-950/80 hover:bg-rose-900 border border-rose-600/70 text-rose-200 text-[11px] font-semibold cursor-pointer"
+                className="df-hud-btn df-hud-btn-crimson px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer"
               >
                 Annuler
               </button>
@@ -1350,43 +1090,73 @@ export const HUD: React.FC<HUDProps> = ({
 
           {!activeBuildConfig && commandCursor && (
             <div
-              className={`pointer-events-auto flex items-center gap-3 px-3.5 py-1.5 rounded-lg bg-[#16100b]/95 border shadow-[0_10px_28px_rgba(0,0,0,0.75)] text-xs whitespace-nowrap ${
-                commandCursor === 'attack_move'
-                  ? 'border-rose-500/80'
-                  : commandCursor === 'patrol'
-                    ? 'border-sky-500/80'
-                    : 'border-emerald-500/80'
+              data-testid="command-cursor-banner"
+              className={`pointer-events-auto df-hud-panel flex items-center gap-2 lg:gap-3 px-2.5 lg:px-3.5 py-1 lg:py-1.5 text-[11px] lg:text-xs whitespace-nowrap ${
+                commandCursor === 'break_wall'
+                  ? 'border-amber-500/85'
+                  : commandCursor === 'attack_move'
+                    ? 'border-rose-500/80'
+                    : commandCursor === 'patrol'
+                      ? 'border-sky-500/80'
+                      : 'border-emerald-500/80'
               }`}
             >
+              {commandCursor === 'break_wall' && <Pickaxe className="w-3.5 h-3.5 text-amber-300 shrink-0" />}
               {commandCursor === 'attack_move' && <Crosshair className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
               {commandCursor === 'patrol' && <Repeat className="w-3.5 h-3.5 text-sky-400 shrink-0" />}
               {commandCursor === 'move' && <Navigation className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
               <span
-                className={`font-bold ${
-                  commandCursor === 'attack_move'
-                    ? 'text-rose-200'
-                    : commandCursor === 'patrol'
-                      ? 'text-sky-200'
-                      : 'text-emerald-200'
+                className={`font-display font-bold tracking-wider uppercase ${
+                  commandCursor === 'break_wall'
+                    ? 'text-amber-200'
+                    : commandCursor === 'attack_move'
+                      ? 'text-rose-200'
+                      : commandCursor === 'patrol'
+                        ? 'text-sky-200'
+                        : 'text-emerald-200'
                 }`}
               >
-                {commandCursor === 'attack_move'
-                  ? 'Attaque-Mouvement [Q]'
-                  : commandCursor === 'patrol'
-                    ? 'Patrouille [P]'
-                    : 'Dégager / Mouvement [M]'}
+                <span className="lg:hidden">
+                  {commandCursor === 'break_wall'
+                    ? 'Briser un Mur'
+                    : commandCursor === 'attack_move'
+                      ? 'Attaque-Mouv.'
+                      : commandCursor === 'patrol'
+                        ? 'Patrouille'
+                        : 'Dégager'}
+                </span>
+                <span className="hidden lg:inline">
+                  {commandCursor === 'break_wall'
+                    ? `Mode Briser un Mur [${formatKeyCode(keybinds.queenBreakWall)}]`
+                    : commandCursor === 'attack_move'
+                      ? `Attaque-Mouvement [${formatKeyCode(keybinds.attackMove)}]`
+                      : commandCursor === 'patrol'
+                        ? `Patrouille [${formatKeyCode(keybinds.patrol)}]`
+                        : `Dégager / Mouvement [${formatKeyCode(keybinds.moveDisengage)}]`}
+                </span>
               </span>
-              <span className="hidden md:inline text-[11px] text-stone-300 font-mono">
-                {commandCursor === 'attack_move'
-                  ? 'Clic Gauche : attaquer en avançant · Clic D / Échap : annuler'
-                  : commandCursor === 'patrol'
-                    ? 'Clic Gauche : point de ronde · Clic D / Échap : annuler'
-                    : 'Clic Gauche : dégager du combat sans riposter · Clic D / Échap : annuler'}
+              <span className="inline lg:hidden text-[10px] text-stone-300 font-mono">
+                {commandCursor === 'break_wall'
+                  ? 'Touchez un mur'
+                  : commandCursor === 'attack_move'
+                    ? 'Touchez la cible'
+                    : commandCursor === 'patrol'
+                      ? 'Touchez le point'
+                      : 'Touchez la zone'}
+              </span>
+              <span className="hidden lg:inline text-[11px] text-stone-300 font-mono">
+                {commandCursor === 'break_wall'
+                  ? 'Clic Gauche sur un mur pour le briser · Maj+Clic : enchaîner · Clic D / Échap : annuler'
+                  : commandCursor === 'attack_move'
+                    ? 'Clic Gauche : attaquer en avançant · Clic D / Échap : annuler'
+                    : commandCursor === 'patrol'
+                      ? 'Clic Gauche : point de ronde · Clic D / Échap : annuler'
+                      : 'Clic Gauche : dégager du combat sans riposter · Clic D / Échap : annuler'}
               </span>
               <button
                 tabIndex={-1}
                 onClick={blurThen(() => engine?.setCommandCursor(null))}
-                className="px-2 py-0.5 rounded bg-stone-900 hover:bg-stone-800 border border-stone-600/70 text-stone-200 text-[11px] font-semibold cursor-pointer"
+                className="df-hud-btn px-2 lg:px-2.5 py-0.5 text-stone-200 text-[10px] lg:text-[11px] font-semibold cursor-pointer"
               >
                 Annuler
               </button>
@@ -1394,15 +1164,15 @@ export const HUD: React.FC<HUDProps> = ({
           )}
 
           {pendingBuildsCount > 0 && (
-            <div className="pointer-events-auto flex items-center gap-2.5 px-3 py-1 rounded-lg bg-[#140f0a]/92 border border-amber-600/70 shadow text-[11px] font-mono whitespace-nowrap">
-              <Crown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <div className="pointer-events-auto df-hud-panel flex items-center gap-2 px-2.5 lg:px-3 py-1 border-amber-500/75 text-[10px] lg:text-[11px] font-mono whitespace-nowrap">
+              <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
               <span className="text-amber-200 font-semibold">
                 Reine en route · {pendingBuildsCount} chantier{pendingBuildsCount > 1 ? 's' : ''}
               </span>
               <button
                 tabIndex={-1}
                 onClick={blurThen(() => engine?.cancelQueenPendingBuilds())}
-                className="px-2 py-0.5 rounded bg-rose-950/75 hover:bg-rose-900 border border-rose-600/60 text-rose-200 text-[10px] font-semibold cursor-pointer"
+                className="df-hud-btn df-hud-btn-crimson px-2 py-0.5 text-[10px] font-semibold cursor-pointer"
                 title="Annuler les chantiers en attente et rembourser 100% de la nourriture"
               >
                 Annuler (100% remb.)
@@ -1413,28 +1183,28 @@ export const HUD: React.FC<HUDProps> = ({
       )}
 
       {/* =================================================================== */}
-      {/* 4. CONTROLS & HOTKEYS CHEATSHEET MODAL ([H] or Keyboard button)      */}
+      {/* 4. CONTROLS & HOTKEYS CHEATSHEET MODAL ([?] or Keyboard button)      */}
       {/* =================================================================== */}
       {showControlsHelp && (
         <div
-          className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/65 p-4"
+          className="pointer-events-auto fixed inset-0 z-40 flex items-center justify-center bg-black/80 p-4"
           onClick={() => onToggleControlsHelp?.()}
         >
           <div
-            className="w-full max-w-2xl rounded-xl bg-[#110c09] border border-amber-700/70 shadow-[0_24px_64px_rgba(0,0,0,0.85)] overflow-hidden"
+            className="df-panel w-full max-w-2xl rounded-xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-amber-950/80 bg-[#17100c]">
-              <div className="flex items-center gap-2">
-                <Keyboard className="w-4 h-4 text-amber-400" />
-                <h2 className="text-sm font-bold tracking-wider uppercase text-amber-200">
+            <div className="df-hud-header flex items-center justify-between px-5 py-3.5">
+              <div className="flex items-center gap-2.5">
+                <Keyboard className="w-4 h-4 text-amber-300" />
+                <h2 className="font-display text-sm font-bold tracking-[0.14em] uppercase text-amber-200">
                   Commandes & Raccourcis Tactiques
                 </h2>
               </div>
               <button
                 tabIndex={-1}
                 onClick={blurThen(() => onToggleControlsHelp?.())}
-                className="p-1 rounded hover:bg-amber-950/70 text-stone-400 hover:text-amber-200 cursor-pointer"
+                className="df-btn-icon p-1.5 cursor-pointer"
                 aria-label="Fermer les raccourcis"
               >
                 <X className="w-4 h-4" />
@@ -1443,54 +1213,54 @@ export const HUD: React.FC<HUDProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-5 text-xs">
               <div className="space-y-2">
-                <h3 className="text-[11px] font-mono font-bold uppercase tracking-wider text-amber-400">
+                <h3 className="font-display text-[11px] font-bold uppercase tracking-[0.14em] text-amber-300">
                   Caméra & Navigation
                 </h3>
                 <ul className="space-y-1.5 text-stone-300 font-mono text-[11px]">
-                  <li className="flex justify-between gap-2"><span>Déplacer la caméra</span><kbd className="text-amber-200">ZQSD / Flèches</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Glisser la carte</span><kbd className="text-amber-200">Clic Droit / Molette</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Zoom tactique</span><kbd className="text-amber-200">Molette</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Centrer sur la Reine</span><kbd className="text-amber-200">Espace (x2 sélect.)</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Centrer sur sélection</span><kbd className="text-amber-200">R</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Déplacer la caméra</span><kbd className="df-kbd px-1.5 rounded text-amber-200">ZQSD / Flèches</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Glisser la carte</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Clic Droit / Molette</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Zoom tactique</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Molette</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Sélectionner & centrer la Reine</span><kbd className="df-kbd px-1.5 rounded text-amber-200">{formatKeyCode(keybinds.selectQueen)} / {formatKeyCode(keybinds.selectQueenAlt)} / F1</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Centrer sur sélection</span><kbd className="df-kbd px-1.5 rounded text-amber-200">{formatKeyCode(keybinds.centerSelection)}</kbd></li>
                 </ul>
               </div>
 
               <div className="space-y-2">
-                <h3 className="text-[11px] font-mono font-bold uppercase tracking-wider text-emerald-400">
-                  Sélection & Groupes (StarCraft)
+                <h3 className="font-display text-[11px] font-bold uppercase tracking-[0.14em] text-emerald-300">
+                  Sélection & Groupes
                 </h3>
                 <ul className="space-y-1.5 text-stone-300 font-mono text-[11px]">
-                  <li className="flex justify-between gap-2"><span>Castes : Ouvr. / Sold. / Crach. / Tit.</span><kbd className="text-emerald-200">1 / 2 / 3 / 4</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Créer / Voler groupe de contrôle</span><kbd className="text-amber-200">Ctrl / Alt + 1..5</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Rappeler groupe (x2 centrer)</span><kbd className="text-amber-200">1..5</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Même caste / Sous-groupe</span><kbd className="text-sky-200">Ctrl+Clic / Tab</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Toute l'armée / Reine</span><kbd className="text-amber-200">F ou F2 / F1</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Castes : Ouvr. / Sold. / Crach. / Tit.</span><kbd className="df-kbd px-1.5 rounded text-emerald-200">1 / 2 / 3 / 4</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Créer / Voler groupe de contrôle</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Ctrl / Alt + 1..5</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Rappeler groupe (x2 centrer)</span><kbd className="df-kbd px-1.5 rounded text-amber-200">1..5</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Même caste / Sous-groupe</span><kbd className="df-kbd px-1.5 rounded text-sky-200">Ctrl+Clic / {formatKeyCode(keybinds.cycleSubgroup)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Toute l'armée</span><kbd className="df-kbd px-1.5 rounded text-amber-200">{formatKeyCode(keybinds.selectAllArmy)} ou F2</kbd></li>
                 </ul>
               </div>
 
               <div className="space-y-2">
-                <h3 className="text-[11px] font-mono font-bold uppercase tracking-wider text-rose-400">
+                <h3 className="font-display text-[11px] font-bold uppercase tracking-[0.14em] text-rose-300">
                   Ordres Tactiques & Dégagement
                 </h3>
                 <ul className="space-y-1.5 text-stone-300 font-mono text-[11px]">
-                  <li className="flex justify-between gap-2"><span>Dégager du combat / Déplacer</span><kbd className="text-emerald-200">Clic Droit / M</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Attaque-Mouvement (A-Move)</span><kbd className="text-rose-200">Q (A sur AZERTY)</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Tenir la position / Patrouille</span><kbd className="text-sky-200">H / P</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Enchaîner ordres / Halte</span><kbd className="text-cyan-200">Maj+Clic / X</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Reine : Briser un mur</span><kbd className="text-amber-200">E (20 ÉN)</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Dégager du combat / Déplacer</span><kbd className="df-kbd px-1.5 rounded text-emerald-200">Clic Droit / {formatKeyCode(keybinds.moveDisengage)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Attaque-Mouvement (A-Move)</span><kbd className="df-kbd px-1.5 rounded text-rose-200">{formatKeyCode(keybinds.attackMove)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Tenir la position / Patrouille</span><kbd className="df-kbd px-1.5 rounded text-sky-200">{formatKeyCode(keybinds.holdPosition)} / {formatKeyCode(keybinds.patrol)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Enchaîner ordres / Halte</span><kbd className="df-kbd px-1.5 rounded text-cyan-200">Maj+Clic / {formatKeyCode(keybinds.stopUnits)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Mode Briser un mur</span><kbd className="df-kbd px-1.5 rounded text-amber-200">{formatKeyCode(keybinds.queenBreakWall)} + Clic G</kbd></li>
                 </ul>
               </div>
 
               <div className="space-y-2">
-                <h3 className="text-[11px] font-mono font-bold uppercase tracking-wider text-sky-400">
+                <h3 className="font-display text-[11px] font-bold uppercase tracking-[0.14em] text-sky-300">
                   Construction (Reine) & Système
                 </h3>
                 <ul className="space-y-1.5 text-stone-300 font-mono text-[11px]">
-                  <li className="flex justify-between gap-2"><span>Forager Nest / Mucus</span><kbd className="text-emerald-200">B / J</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Caserne / Repaire / Titans</span><kbd className="text-rose-200">C / V / G</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Nid Défensif / Tourelle</span><kbd className="text-sky-200">N / U</kbd></li>
-                  <li className="flex justify-between gap-2"><span>La Reine marche vers le chantier</span><kbd className="text-amber-200">Maj + Clic : file</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Évolutions / Pause / Annuler</span><kbd className="text-amber-200">T / F10 / Échap</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Forager Nest / Mucus</span><kbd className="df-kbd px-1.5 rounded text-emerald-200">{formatKeyCode(keybinds.buildHarvester)} / {formatKeyCode(keybinds.buildMucus)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Caserne / Repaire / Titans</span><kbd className="df-kbd px-1.5 rounded text-rose-200">{formatKeyCode(keybinds.buildSoldierChamber)} / {formatKeyCode(keybinds.buildSpitterDen)} / {formatKeyCode(keybinds.buildTitanChamber)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Nid Défensif / Tourelle</span><kbd className="df-kbd px-1.5 rounded text-sky-200">{formatKeyCode(keybinds.buildDefenseNest)} / {formatKeyCode(keybinds.buildTurret)}</kbd></li>
+                  <li className="flex justify-between gap-2"><span>La Reine marche vers le chantier</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Maj + Clic : file</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Pause / Retour sous-menu</span><kbd className="df-kbd px-1.5 rounded text-amber-200">F10 / Échap</kbd></li>
                 </ul>
               </div>
             </div>
@@ -1502,7 +1272,7 @@ export const HUD: React.FC<HUDProps> = ({
       {/* 5. BOTTOM COMMAND CONSOLE — DESKTOP (>= 1024px)                      */}
       {/* =================================================================== */}
       <footer className="hidden lg:flex items-end justify-between gap-2.5 px-3 pb-2.5 safe-bottom safe-left safe-right">
-        {/* Bottom-Left: Upgraded Tactical Minimap */}
+        {/* Bottom-Left: Tactical Minimap (Reine & Armée buttons at top) */}
         <Minimap
           engine={engine}
           queenHp={queenHp}
@@ -1512,12 +1282,17 @@ export const HUD: React.FC<HUDProps> = ({
           pvpQueens={pvpQueens}
         />
 
-        {/* Bottom-Center: Integrated Control Groups + Caste Bar + Selection & Orders Console */}
-        <div className="pointer-events-auto flex-1 max-w-[620px] flex flex-col bg-[#0e0a08]/95 border border-amber-800/55 rounded-lg shadow-[0_12px_36px_rgba(0,0,0,0.72)] overflow-hidden">
-          {/* StarCraft Control Groups Strip (visible as soon as at least one group Ctrl+1..5 is bound) */}
+        {/* Bottom-Center: Clean 2-Column Inspector (Stats Left + 3-Slot Research Queue Right) */}
+        <div
+          className="pointer-events-auto df-hud-panel flex-1 max-w-[540px] flex flex-col overflow-hidden"
+          data-testid="center-console"
+        >
+          {/* Optional StarCraft Control Groups Strip (only visible when Ctrl+1..5 is bound) */}
           {Object.values(controlGroups).some((c) => c > 0) && (
-            <div className="flex items-center gap-1 px-2 py-1 bg-[#110c09] border-b border-amber-950/70 font-mono text-[10px]">
-              <span className="text-[9px] uppercase tracking-wider text-stone-500 mr-1">Groupes</span>
+            <div className="df-hud-header flex items-center gap-1.5 px-2.5 py-1 font-mono text-[10px]">
+              <span className="font-display text-[9px] font-bold uppercase tracking-[0.14em] text-amber-300/70 mr-1">
+                Groupes
+              </span>
               {[1, 2, 3, 4, 5].map((slot) => {
                 const count = controlGroups[slot] || 0;
                 if (count === 0) return null;
@@ -1526,7 +1301,7 @@ export const HUD: React.FC<HUDProps> = ({
                     key={slot}
                     tabIndex={-1}
                     onClick={blurThen(() => engine?.selectControlGroup(slot, false))}
-                    className="px-2 py-0.5 rounded bg-amber-950/70 hover:bg-amber-900/80 border border-amber-600/60 text-amber-200 font-bold cursor-pointer transition-colors tabular-nums"
+                    className="df-hud-btn df-hud-btn-gold px-2 py-0.5 text-[10px] font-bold cursor-pointer tabular-nums"
                     title={`Groupe ${slot} (${count} unités) · [${slot}] rappeler · Ctrl+${slot} redéfinir`}
                   >
                     G{slot} · {count}
@@ -1536,288 +1311,122 @@ export const HUD: React.FC<HUDProps> = ({
             </div>
           )}
 
-          {/* Tier 1: Dedicated 1-Button-Per-Unit Caste Bar (flush, zero map overlap!) */}
-          <div className="flex items-center gap-1 px-2 py-1.5 bg-[#150f0b] border-b border-amber-950/80 font-mono text-[11px]">
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => handleSelectCasteButton('worker'))}
-              className={`flex-1 px-1.5 py-1 rounded border flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                isSingleCasteSelected('worker')
-                  ? CASTE_META.worker.activeBg
-                  : 'bg-[#1b140f] hover:bg-emerald-950/50 border-stone-800 text-emerald-300'
-              }`}
-              title="Sélectionner les Ouvrières [1] · Double-clic : centrer"
-            >
-              <kbd className="text-[9px] text-stone-400">1</kbd>
-              <span className="font-semibold">Ouvr.</span>
-              <span className="tabular-nums opacity-90">{workerCount}</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => handleSelectCasteButton('soldier'))}
-              className={`flex-1 px-1.5 py-1 rounded border flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                isSingleCasteSelected('soldier')
-                  ? CASTE_META.soldier.activeBg
-                  : 'bg-[#1b140f] hover:bg-rose-950/50 border-stone-800 text-rose-300'
-              }`}
-              title="Sélectionner les Soldats [2] · Double-clic : centrer"
-            >
-              <kbd className="text-[9px] text-stone-400">2</kbd>
-              <span className="font-semibold">Soldats</span>
-              <span className="tabular-nums opacity-90">{soldierCount}</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => handleSelectCasteButton('spitter'))}
-              className={`flex-1 px-1.5 py-1 rounded border flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                isSingleCasteSelected('spitter')
-                  ? CASTE_META.spitter.activeBg
-                  : 'bg-[#1b140f] hover:bg-lime-950/50 border-stone-800 text-lime-300'
-              }`}
-              title="Sélectionner les Cracheuses [3] · Double-clic : centrer"
-            >
-              <kbd className="text-[9px] text-stone-400">3</kbd>
-              <span className="font-semibold">Crach.</span>
-              <span className="tabular-nums opacity-90">{spitterCount}</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(() => handleSelectCasteButton('titan'))}
-              className={`flex-1 px-1.5 py-1 rounded border flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                isSingleCasteSelected('titan')
-                  ? CASTE_META.titan.activeBg
-                  : isFireQueen
-                    ? 'bg-[#1b140f] hover:bg-orange-950/50 border-stone-800 text-orange-300'
-                    : 'bg-[#1b140f] hover:bg-indigo-950/50 border-stone-800 text-indigo-300'
-              }`}
-              title={`Sélectionner les ${isFireQueen ? 'Titans Cracheurs' : 'Titans'} [4] · Double-clic : centrer`}
-            >
-              <kbd className="text-[9px] text-stone-400">4</kbd>
-              <span className="font-semibold">{isFireQueen ? 'Tit.Feu' : 'Titans'}</span>
-              <span className="tabular-nums opacity-90">{titanCount}</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(handleSelectArmyButton)}
-              className="px-2 py-1 rounded border bg-[#1d140f] hover:bg-amber-950/60 border-amber-800/50 text-amber-200 flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
-              title="Sélectionner toute l'armée [F / F2] · Double-clic : centrer"
-            >
-              <Swords className="w-3 h-3 text-rose-400" />
-              <span className="font-semibold">{armyCount}</span>
-            </button>
-
-            <button
-              tabIndex={-1}
-              onClick={blurThen(handleSelectQueenButton)}
-              className={`px-2 py-1 rounded border flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap ${
-                isSingleCasteSelected('queen')
-                  ? CASTE_META.queen.activeBg
-                  : 'bg-[#1d140f] hover:bg-amber-950/70 border-amber-700/60 text-amber-300'
-              }`}
-              title="Sélectionner et centrer la Reine [F1 / Espace]"
-            >
-              {isFireQueen ? <Flame className="w-3 h-3 text-orange-400" /> : <Crown className="w-3 h-3 text-amber-400" />}
-            </button>
-          </div>
-
-          {/* Tier 2: Active Selection & Tactical Orders Panel */}
-          <div className="p-2.5 min-h-[126px]">
-            {selectedBuilding ? renderBuildingInspector(selectedBuilding) : renderUnitInspector()}
+          {/* Inspector Body */}
+          <div className="p-3 min-h-[128px]">
+            {selectedBuilding
+              ? renderBuildingCenterPanel(selectedBuilding, false)
+              : renderUnitCenterPanel(false)}
           </div>
         </div>
 
-        {/* Bottom-Right: Compact Collapsible Construction Deck */}
-        <div
-          className={`pointer-events-auto bg-[#0e0a08]/95 border border-amber-800/55 rounded-lg shadow-[0_12px_36px_rgba(0,0,0,0.72)] transition-[width] duration-200 overflow-hidden ${
-            isBuildDeckOpen ? 'w-[388px]' : 'w-[186px]'
-          }`}
-        >
-          {/* Deck Header */}
-          <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#150f0b] border-b border-amber-950/80">
-            <div className="flex items-center gap-1.5">
-              <Hammer className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span className="text-[11px] font-mono font-bold tracking-wider uppercase text-amber-200">
-                Bâtiments
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              {isBuildDeckOpen && (
-                <button
-                  tabIndex={-1}
-                  onClick={blurThen(() => onOpenEvolution())}
-                  className="px-2 py-0.5 rounded bg-amber-950/85 hover:bg-amber-900 border border-amber-500/70 text-amber-200 text-[10px] font-mono font-bold flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Ouvrir toutes les améliorations génétiques [T]"
-                >
-                  <Dna className="w-3 h-3 text-amber-300" />
-                  <span>Amélior. [T]</span>
-                </button>
-              )}
-              <button
-                tabIndex={-1}
-                onClick={blurThen(() => setIsBuildDeckOpen((v) => !v))}
-                className="p-0.5 rounded hover:bg-amber-950/60 text-stone-400 hover:text-amber-200 cursor-pointer transition-colors"
-                title={isBuildDeckOpen ? 'Replier le panneau construction' : 'Ouvrir le panneau construction'}
-                aria-label="Afficher ou masquer les bâtiments"
-              >
-                {isBuildDeckOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-          </div>
-
-          {isBuildDeckOpen && (
-            <div className="p-2 flex flex-col gap-1.5">
-              {/* Row 1: Economy & Defense (2x2 compact cards) */}
-              <div className="grid grid-cols-2 gap-1.5 font-mono">
-                {buildItemsEconomy.map((item) => {
-                  const isActive = engine?.buildMode === item.type;
-                  const canAfford = resources.food >= item.cost;
-                  return (
-                    <button
-                      key={item.type}
-                      tabIndex={-1}
-                      disabled={!canAfford}
-                      onClick={blurThen(() => toggleBuild(item.type))}
-                      className={`px-2 py-1.5 rounded border text-left transition-colors cursor-pointer disabled:opacity-40 ${
-                        isActive
-                          ? item.activeBorder
-                          : 'bg-[#17110d] hover:bg-[#221912] border-stone-800/90 hover:border-amber-800/60'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className={`text-[11px] font-bold truncate ${item.accent}`}>{item.name}</span>
-                        <span className="text-[10px] font-bold text-amber-300 tabular-nums shrink-0">
-                          {item.cost} N
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-[9px] text-stone-400 mt-0.5">
-                        <span className="truncate">{item.meta}</span>
-                        <kbd className="px-1 rounded bg-stone-900/90 border border-stone-700/60 text-stone-300">
-                          {item.key}
-                        </kbd>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Row 2: Military Barracks (3-col compact cards) */}
-              <div className="grid grid-cols-3 gap-1.5 font-mono">
-                {buildItemsMilitary.map((item) => {
-                  const isActive = engine?.buildMode === item.type;
-                  const canAfford = resources.food >= item.cost;
-                  return (
-                    <button
-                      key={item.type}
-                      tabIndex={-1}
-                      disabled={!canAfford}
-                      onClick={blurThen(() => toggleBuild(item.type))}
-                      className={`px-2 py-1.5 rounded border text-left transition-colors cursor-pointer disabled:opacity-40 ${
-                        isActive
-                          ? item.activeBorder
-                          : 'bg-[#17110d] hover:bg-[#221912] border-stone-800/90 hover:border-amber-800/60'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className={`text-[11px] font-bold truncate ${item.accent}`}>{item.name}</span>
-                        <kbd className="text-[9px] px-1 rounded bg-stone-900/90 border border-stone-700/60 text-stone-300">
-                          {item.key}
-                        </kbd>
-                      </div>
-                      <div className="flex items-center justify-between text-[9px] mt-0.5">
-                        <span className="text-stone-400 truncate">{item.meta.split(' · ')[1]}</span>
-                        <span className="text-amber-300 font-bold tabular-nums">{item.cost} N</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
+        {/* Bottom-Right: Forged 5x3 RTS Command Card */}
+        <CommandCard
+          engine={engine}
+          resources={resources}
+          selectedAnts={selectedAnts}
+          selectedBuilding={selectedBuilding}
+          upgrades={upgrades}
+          queenResearchQueue={queenResearchQueue}
+          commandSubmenu={commandSubmenu}
+          onChangeCommandSubmenu={onChangeCommandSubmenu}
+          queenEnergy={queenEnergy}
+          stealthHarvesterCount={stealthHarvesterCount}
+          passiveHarvesterCount={passiveHarvesterCount}
+          queenType={queenType}
+          queenMiningMode={queenMiningMode}
+          commandCursor={commandCursor}
+          keybinds={keybinds}
+        />
       </footer>
 
       {/* =================================================================== */}
       {/* 6. MOBILE & TOUCH DOCK (< 1024px)                                    */}
+      {/*    Portrait: stacked bottom dock                                     */}
+      {/*    Short Landscape (max-h 540px, min-w 640px): split left/right      */}
       {/* =================================================================== */}
-      <footer className="flex lg:hidden flex-col gap-1.5 safe-bottom safe-left safe-right">
-        {/* Floating Mobile Minimap when toggled */}
-        {showMobileMinimap && (
-          <div className="self-start">
-            <Minimap
-              engine={engine}
-              queenHp={queenHp}
-              maxQueenHp={maxQueenHp}
-              gameMode={gameMode}
-              playerTeam={playerTeam}
-              pvpQueens={pvpQueens}
-              isFloatingMobile
-            />
-          </div>
-        )}
+      <footer
+        data-testid="mobile-hud-dock"
+        className="flex lg:hidden flex-col gap-1.5 [@media(max-height:540px)_and_(min-width:640px)]:flex-row [@media(max-height:540px)_and_(min-width:640px)]:items-end [@media(max-height:540px)_and_(min-width:640px)]:justify-between [@media(max-height:540px)_and_(min-width:640px)]:gap-2 safe-bottom safe-left safe-right"
+      >
+        {/* Left Zone (Portrait: full-width top stack · Landscape: compact bottom-left corner) */}
+        <div className="flex flex-col gap-1.5 items-start w-full [@media(max-height:540px)_and_(min-width:640px)]:w-auto [@media(max-height:540px)_and_(min-width:640px)]:max-w-[46vw]">
+          {/* Floating Mobile Minimap when toggled */}
+          {showMobileMinimap && (
+            <div className="self-start">
+              <Minimap
+                engine={engine}
+                queenHp={queenHp}
+                maxQueenHp={maxQueenHp}
+                gameMode={gameMode}
+                playerTeam={playerTeam}
+                pvpQueens={pvpQueens}
+                isFloatingMobile
+              />
+            </div>
+          )}
 
-        {/* Touch Mode Quick Bar (>= 44px targets) */}
-        <div className="pointer-events-auto flex items-center justify-between gap-1 bg-[#0e0a08]/94 border border-amber-800/55 rounded-lg p-1 font-mono text-[11px]">
-          <button
-            tabIndex={-1}
-            onClick={blurThen(() => handleTouchModeChange('action'))}
-            className={`flex-1 min-h-[38px] rounded flex items-center justify-center gap-1 ${
-              touchMode === 'action' ? 'bg-amber-600 text-black font-bold' : 'text-stone-300'
-            }`}
-          >
-            <MousePointerClick className="w-3.5 h-3.5" /> Ordre
-          </button>
-          <button
-            tabIndex={-1}
-            onClick={blurThen(() => handleTouchModeChange('select'))}
-            className={`flex-1 min-h-[38px] rounded flex items-center justify-center gap-1 ${
-              touchMode === 'select' ? 'bg-sky-600 text-white font-bold' : 'text-stone-300'
-            }`}
-          >
-            <BoxSelect className="w-3.5 h-3.5" /> Cadre
-          </button>
-          <button
-            tabIndex={-1}
-            onClick={blurThen(() => handleTouchModeChange('pan'))}
-            className={`flex-1 min-h-[38px] rounded flex items-center justify-center gap-1 ${
-              touchMode === 'pan' ? 'bg-emerald-600 text-white font-bold' : 'text-stone-300'
-            }`}
-          >
-            <Hand className="w-3.5 h-3.5" /> Caméra
-          </button>
-          <button
-            tabIndex={-1}
-            onClick={blurThen(handleToggleShift)}
-            className={`px-2.5 min-h-[38px] rounded flex items-center justify-center ${
-              isShiftQueueActive ? 'bg-cyan-700 text-white font-bold' : 'text-stone-300'
-            }`}
-            aria-label="File d'ordres"
-          >
-            <ListOrdered className="w-4 h-4" />
-          </button>
-          <button
-            tabIndex={-1}
-            onClick={blurThen(() => setShowMobileMinimap((v) => !v))}
-            className={`px-2.5 min-h-[38px] rounded flex items-center justify-center ${
-              showMobileMinimap ? 'bg-amber-900/80 text-amber-200' : 'text-stone-300'
-            }`}
-            aria-label="Minicarte"
-          >
-            <MapIcon className="w-4 h-4" />
-          </button>
+          {/* Touch Mode Quick Bar (>= 36px targets) */}
+          <div className="pointer-events-auto df-hud-panel w-full [@media(max-height:540px)_and_(min-width:640px)]:w-auto flex items-center justify-between gap-1 p-1 font-mono text-[11px]">
+            <button
+              tabIndex={-1}
+              onClick={blurThen(() => handleTouchModeChange('action'))}
+              className={`df-hud-btn flex-1 [@media(max-height:540px)_and_(min-width:640px)]:flex-none [@media(max-height:540px)_and_(min-width:640px)]:px-2 min-h-[38px] [@media(max-height:540px)]:min-h-[34px] flex items-center justify-center gap-1 cursor-pointer font-display text-[11px] [@media(max-height:540px)]:text-[10px] font-bold tracking-wider uppercase ${
+                touchMode === 'action' ? 'df-hud-btn-gold' : 'text-stone-300'
+              }`}
+            >
+              <MousePointerClick className="w-3.5 h-3.5 shrink-0" /> Ordre
+            </button>
+            <button
+              tabIndex={-1}
+              onClick={blurThen(() => handleTouchModeChange('select'))}
+              className={`df-hud-btn flex-1 [@media(max-height:540px)_and_(min-width:640px)]:flex-none [@media(max-height:540px)_and_(min-width:640px)]:px-2 min-h-[38px] [@media(max-height:540px)]:min-h-[34px] flex items-center justify-center gap-1 cursor-pointer font-display text-[11px] [@media(max-height:540px)]:text-[10px] font-bold tracking-wider uppercase ${
+                touchMode === 'select' ? 'df-hud-btn-sky' : 'text-stone-300'
+              }`}
+            >
+              <BoxSelect className="w-3.5 h-3.5 shrink-0" /> Cadre
+            </button>
+            <button
+              tabIndex={-1}
+              onClick={blurThen(() => handleTouchModeChange('pan'))}
+              className={`df-hud-btn flex-1 [@media(max-height:540px)_and_(min-width:640px)]:flex-none [@media(max-height:540px)_and_(min-width:640px)]:px-2 min-h-[38px] [@media(max-height:540px)]:min-h-[34px] flex items-center justify-center gap-1 cursor-pointer font-display text-[11px] [@media(max-height:540px)]:text-[10px] font-bold tracking-wider uppercase ${
+                touchMode === 'pan' ? 'df-hud-btn-emerald' : 'text-stone-300'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5 shrink-0" /> Caméra
+            </button>
+            <button
+              tabIndex={-1}
+              onClick={blurThen(handleToggleShift)}
+              className={`df-hud-btn px-2.5 [@media(max-height:540px)]:px-2 min-h-[38px] [@media(max-height:540px)]:min-h-[34px] flex items-center justify-center cursor-pointer ${
+                isShiftQueueActive ? 'df-hud-btn-sky' : 'text-stone-300'
+              }`}
+              aria-label="File d'ordres"
+              title="Enchaîner les ordres (Maj)"
+            >
+              <ListOrdered className="w-4 h-4" />
+            </button>
+            <button
+              tabIndex={-1}
+              onClick={blurThen(() => setShowMobileMinimap((v) => !v))}
+              className={`df-hud-btn px-2.5 [@media(max-height:540px)]:px-2 min-h-[38px] [@media(max-height:540px)]:min-h-[34px] flex items-center justify-center cursor-pointer ${
+                showMobileMinimap ? 'df-hud-btn-gold' : 'text-stone-300'
+              }`}
+              aria-label="Minicarte"
+              title="Afficher ou masquer la minicarte"
+            >
+              <MapIcon className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Collapsible Mobile Tabbed Sheet */}
-        <div className="pointer-events-auto bg-[#0e0a08]/95 border border-amber-800/55 rounded-lg overflow-hidden">
-          <div className="flex items-center border-b border-amber-950/80 bg-[#150f0b] text-[11px] font-mono">
+        {/* Right Zone (Portrait: full-width bottom sheet · Landscape: compact bottom-right command drawer) */}
+        <div className="pointer-events-auto df-hud-panel overflow-hidden w-full [@media(max-height:540px)_and_(min-width:640px)]:w-[328px] [@media(max-height:540px)_and_(min-width:640px)]:max-w-[49vw] [@media(max-height:540px)_and_(min-width:640px)]:shrink-0">
+          <div className="df-hud-header flex items-center gap-1 p-1 text-[11px]">
             {(
               [
-                ['build', 'Bâtir'],
+                ['commands', 'Ordres'],
+                ['info', 'Infos'],
                 ['units', 'Unités'],
-                ['selection', 'Ordre'],
               ] as const
             ).map(([tab, label]) => (
               <button
@@ -1827,10 +1436,10 @@ export const HUD: React.FC<HUDProps> = ({
                   setMobileTab(tab);
                   setIsMobileDockCollapsed(false);
                 })}
-                className={`flex-1 py-2 font-semibold ${
+                className={`df-hud-btn flex-1 py-1.5 [@media(max-height:540px)]:py-1 font-display text-[11px] [@media(max-height:540px)]:text-[10px] font-bold tracking-wider uppercase cursor-pointer ${
                   mobileTab === tab && !isMobileDockCollapsed
-                    ? 'text-amber-200 border-b-2 border-amber-400 bg-[#1d140e]'
-                    : 'text-stone-400'
+                    ? 'df-hud-btn-gold'
+                    : 'text-stone-300'
                 }`}
               >
                 {label}
@@ -1838,15 +1447,8 @@ export const HUD: React.FC<HUDProps> = ({
             ))}
             <button
               tabIndex={-1}
-              onClick={blurThen(() => onOpenEvolution())}
-              className="flex-1 py-2 font-semibold text-amber-300 flex items-center justify-center gap-1"
-            >
-              <Dna className="w-3 h-3" /> Amél.
-            </button>
-            <button
-              tabIndex={-1}
               onClick={blurThen(() => setIsMobileDockCollapsed((v) => !v))}
-              className="px-3 py-2 text-stone-400"
+              className="df-hud-btn px-2.5 [@media(max-height:540px)]:px-2 py-1.5 [@media(max-height:540px)]:py-1 text-amber-200 cursor-pointer"
               aria-label="Replier le panneau"
             >
               {isMobileDockCollapsed ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
@@ -1854,28 +1456,33 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
 
           {!isMobileDockCollapsed && (
-            <div className="p-2 max-h-[190px] overflow-y-auto">
-              {mobileTab === 'build' && (
-                <div className="grid grid-cols-2 gap-1.5 font-mono">
-                  {[...buildItemsEconomy, ...buildItemsMilitary].map((item) => (
-                    <button
-                      key={item.type}
-                      tabIndex={-1}
-                      disabled={resources.food < item.cost}
-                      onClick={blurThen(() => toggleBuild(item.type))}
-                      className={`p-2 rounded border text-left disabled:opacity-40 ${
-                        engine?.buildMode === item.type
-                          ? item.activeBorder
-                          : 'bg-[#17110d] border-stone-800'
-                      }`}
-                    >
-                      <div className="flex justify-between text-[11px] font-bold">
-                        <span className={item.accent}>{item.name}</span>
-                        <span className="text-amber-300 tabular-nums">{item.cost} N</span>
-                      </div>
-                      <div className="text-[9px] text-stone-400">{item.meta}</div>
-                    </button>
-                  ))}
+            <div className="p-2 [@media(max-height:540px)]:p-1.5 max-h-[240px] [@media(max-height:540px)]:max-h-[192px] overflow-y-auto">
+              {mobileTab === 'commands' && (
+                <CommandCard
+                  engine={engine}
+                  resources={resources}
+                  selectedAnts={selectedAnts}
+                  selectedBuilding={selectedBuilding}
+                  upgrades={upgrades}
+                  queenResearchQueue={queenResearchQueue}
+                  commandSubmenu={commandSubmenu}
+                  onChangeCommandSubmenu={onChangeCommandSubmenu}
+                  queenEnergy={queenEnergy}
+                  stealthHarvesterCount={stealthHarvesterCount}
+                  passiveHarvesterCount={passiveHarvesterCount}
+                  queenType={queenType}
+                  queenMiningMode={queenMiningMode}
+                  commandCursor={commandCursor}
+                  keybinds={keybinds}
+                  compact
+                />
+              )}
+
+              {mobileTab === 'info' && (
+                <div>
+                  {selectedBuilding
+                    ? renderBuildingCenterPanel(selectedBuilding, true)
+                    : renderUnitCenterPanel(true)}
                 </div>
               )}
 
@@ -1884,50 +1491,54 @@ export const HUD: React.FC<HUDProps> = ({
                   <button
                     tabIndex={-1}
                     onClick={blurThen(() => handleSelectCasteButton('worker'))}
-                    className="p-2 rounded bg-[#17110d] border border-emerald-800/60 text-emerald-300 font-semibold"
+                    className={`df-hud-btn p-2 [@media(max-height:540px)]:p-1.5 font-semibold cursor-pointer ${
+                      isSingleCasteSelected('worker') ? 'df-hud-btn-emerald' : 'text-emerald-300'
+                    }`}
                   >
                     Ouvr. ({workerCount})
                   </button>
                   <button
                     tabIndex={-1}
                     onClick={blurThen(() => handleSelectCasteButton('soldier'))}
-                    className="p-2 rounded bg-[#17110d] border border-rose-800/60 text-rose-300 font-semibold"
+                    className={`df-hud-btn p-2 [@media(max-height:540px)]:p-1.5 font-semibold cursor-pointer ${
+                      isSingleCasteSelected('soldier') ? 'df-hud-btn-crimson' : 'text-rose-300'
+                    }`}
                   >
                     Soldats ({soldierCount})
                   </button>
                   <button
                     tabIndex={-1}
                     onClick={blurThen(() => handleSelectCasteButton('spitter'))}
-                    className="p-2 rounded bg-[#17110d] border border-lime-800/60 text-lime-300 font-semibold"
+                    className={`df-hud-btn p-2 [@media(max-height:540px)]:p-1.5 font-semibold cursor-pointer ${
+                      isSingleCasteSelected('spitter') ? 'df-hud-btn-emerald' : 'text-lime-300'
+                    }`}
                   >
                     Crach. ({spitterCount})
                   </button>
                   <button
                     tabIndex={-1}
                     onClick={blurThen(() => handleSelectCasteButton('titan'))}
-                    className="p-2 rounded bg-[#17110d] border border-indigo-800/60 text-indigo-300 font-semibold"
+                    className={`df-hud-btn p-2 [@media(max-height:540px)]:p-1.5 font-semibold cursor-pointer ${
+                      isSingleCasteSelected('titan') ? 'df-hud-btn-amethyst' : 'text-indigo-300'
+                    }`}
                   >
                     {isFireQueen ? 'Tit.Feu' : 'Titans'} ({titanCount})
                   </button>
                   <button
                     tabIndex={-1}
                     onClick={blurThen(handleSelectArmyButton)}
-                    className="p-2 rounded bg-[#17110d] border border-amber-700/60 text-amber-200 font-semibold"
+                    className="df-hud-btn df-hud-btn-crimson p-2 [@media(max-height:540px)]:p-1.5 font-semibold cursor-pointer"
                   >
                     Armée ({armyCount})
                   </button>
                   <button
                     tabIndex={-1}
                     onClick={blurThen(handleSelectQueenButton)}
-                    className="p-2 rounded bg-amber-950/60 border border-amber-500/70 text-amber-200 font-semibold"
+                    className="df-hud-btn df-hud-btn-gold p-2 [@media(max-height:540px)]:p-1.5 font-display font-bold tracking-wider uppercase cursor-pointer"
                   >
                     Reine
                   </button>
                 </div>
-              )}
-
-              {mobileTab === 'selection' && (
-                <div>{selectedBuilding ? renderBuildingInspector(selectedBuilding) : renderUnitInspector()}</div>
               )}
             </div>
           )}

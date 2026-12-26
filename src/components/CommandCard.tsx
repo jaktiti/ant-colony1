@@ -1,0 +1,1080 @@
+/**
+ * Ant Colony - Dark Fantasy 5x3 RTS Command Card Grid
+ * Contextual 15-slot forged bronze & obsidian command deck:
+ * - Queen Root: Row 1 (5 purple tactical orders), Row 2 Col 1 (red Briser Mur),
+ *               Row 3 Col 1 (blue Construire), Row 3 Col 2 (orange Amélior.)
+ * - Queen Build Submenu: 7 buildings + Retour [Échap]
+ * - Queen Upgrades Submenu: 7 streamlined colony upgrades + Retour [Échap]
+ * - Other Units: Row 1 (5 purple tactical orders)
+ * - Buildings: Local Turret upgrades / Personal 2-level Building Regen on ALL buildings /
+ *              Instant Defense Nest Slow / Production & Specialization / Destroy
+ * - Hover Inspection Panel: Anchored cleanly directly above the right command card (pink zone)
+ */
+
+import React, { useEffect, useState } from 'react';
+import {
+  AntEntity,
+  BuildingEntity,
+  BuildingType,
+  ColonyResources,
+  QueenType,
+  ResearchQueueItem,
+  UpgradesState,
+} from '../game/types';
+import { AntColonyEngine } from '../game/engine';
+import {
+  BUILDING_CONFIGS,
+  BUILDING_REGEN_UPGRADE_CONFIG,
+  DEFENSE_GUARD_UPGRADE_CONFIG,
+  DEFENSE_SLOW_UPGRADE_COST,
+  MAX_RESEARCH_QUEUE,
+  QUEEN_UPGRADE_CONFIGS,
+  TURRET_UPGRADE_CONFIGS,
+  calculateDefenseNestMaxGuards,
+  canCasteBreakWall,
+  getBuildingAntUpgradeCost,
+  getPassiveUpgradeCost,
+  getResearchDuration,
+  getStealthUpgradeCost,
+  getUpgradeCost,
+} from '../game/rules';
+import {
+  DEFAULT_KEYBINDS,
+  KeybindMap,
+  formatCompactKeyCode,
+  formatKeyCode,
+} from '../game/settings';
+import { renderUpgradeIcon } from './ResearchQueuePanel';
+import {
+  ArrowLeft,
+  Bug,
+  Crosshair,
+  Crown,
+  Dna,
+  Droplets,
+  EyeOff,
+  Flame,
+  Hammer,
+  HeartPulse,
+  Navigation,
+  OctagonX,
+  Pickaxe,
+  Repeat,
+  Shield,
+  Sparkles,
+  Sprout,
+  Swords,
+  Trash2,
+} from 'lucide-react';
+
+export type CommandSubmenu = 'root' | 'build' | 'upgrades';
+
+interface CommandCardProps {
+  engine: AntColonyEngine | null;
+  resources: ColonyResources;
+  selectedAnts: AntEntity[];
+  selectedBuilding: BuildingEntity | null;
+  upgrades: UpgradesState;
+  queenResearchQueue: ResearchQueueItem[];
+  commandSubmenu: CommandSubmenu;
+  onChangeCommandSubmenu: (submenu: CommandSubmenu) => void;
+  queenEnergy: number;
+  stealthHarvesterCount: number;
+  passiveHarvesterCount: number;
+  queenType: QueenType;
+  queenMiningMode?: boolean;
+  commandCursor: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
+  keybinds?: KeybindMap;
+  compact?: boolean;
+}
+
+interface CommandSlotSpec {
+  id: string;
+  label: string;
+  sublabel?: string;
+  topRight?: string;
+  hotkey?: string;
+  icon: React.ReactNode;
+  variant: 'purple' | 'red' | 'blue' | 'orange' | 'emerald' | 'neutral';
+  active?: boolean;
+  locked?: boolean;
+  disabled?: boolean;
+  title: string;
+  tooltipTitle?: string;
+  tooltipMeta?: string;
+  tooltipDesc?: string;
+  tooltipStatus?: { text: string; tone: 'warn' | 'info' | 'max' };
+  onClick: () => void;
+}
+
+const VARIANT_CLASSES: Record<CommandSlotSpec['variant'], string> = {
+  purple: 'df-cmd-slot-purple',
+  red: 'df-cmd-slot-red',
+  blue: 'df-cmd-slot-blue',
+  orange: 'df-cmd-slot-orange',
+  emerald: 'df-cmd-slot-emerald',
+  neutral: '',
+};
+
+export const CommandCard: React.FC<CommandCardProps> = ({
+  engine,
+  resources,
+  selectedAnts,
+  selectedBuilding,
+  upgrades,
+  queenResearchQueue,
+  commandSubmenu,
+  onChangeCommandSubmenu,
+  queenEnergy,
+  stealthHarvesterCount,
+  passiveHarvesterCount,
+  queenType,
+  queenMiningMode = true,
+  commandCursor,
+  keybinds = DEFAULT_KEYBINDS,
+  compact = false,
+}) => {
+  const [hoveredSlotId, setHoveredSlotId] = useState<string | null>(null);
+
+  // Clear hovered inspection card when context changes
+  useEffect(() => {
+    setHoveredSlotId(null);
+  }, [commandSubmenu, selectedBuilding?.id, selectedAnts.length]);
+
+  const isFireQueen = queenType === 'fire';
+  const hasQueenSelected = !selectedBuilding && selectedAnts.some((a) => a.caste === 'queen');
+  const hasWallBreakerSelected = !selectedBuilding && selectedAnts.some((a) => canCasteBreakWall(a.caste));
+  const hasAnyUnitSelected = !selectedBuilding && selectedAnts.length > 0;
+  const canQueenBreak = queenEnergy >= 20;
+
+  const toggleBuild = (type: BuildingType) => {
+    if (!engine) return;
+    engine.setBuildMode(engine.buildMode === type ? null : type);
+  };
+
+  // Build the 15-slot array (5 cols x 3 rows)
+  const slots: Array<CommandSlotSpec | null> = Array(15).fill(null);
+
+  // Helper to populate Row 1 (indices 0..4) with the 5 purple tactical movement/combat orders
+  const fillTacticalOrdersRow = () => {
+    const kAtk = formatKeyCode(keybinds.attackMove);
+    const kMov = formatKeyCode(keybinds.moveDisengage);
+    const kHold = formatKeyCode(keybinds.holdPosition);
+    const kPat = formatKeyCode(keybinds.patrol);
+    const kStop = formatKeyCode(keybinds.stopUnits);
+
+    slots[0] = {
+      id: 'order-attack-move',
+      label: 'Att.-Mouv.',
+      hotkey: formatCompactKeyCode(keybinds.attackMove),
+      icon: <Crosshair className="w-4 h-4 text-rose-300" />,
+      variant: 'purple',
+      active: commandCursor === 'attack_move',
+      title: `Attaque-Mouvement [${kAtk}]`,
+      tooltipTitle: 'Attaque-Mouvement',
+      tooltipMeta: `Raccourci [${kAtk}]`,
+      tooltipDesc: 'Avance vers le point ciblé et engage automatiquement tout ennemi rencontré en route.',
+      onClick: () => engine?.setCommandCursor(commandCursor === 'attack_move' ? null : 'attack_move'),
+    };
+    slots[1] = {
+      id: 'order-move',
+      label: 'Dégager',
+      hotkey: formatCompactKeyCode(keybinds.moveDisengage),
+      icon: <Navigation className="w-4 h-4 text-emerald-300" />,
+      variant: 'purple',
+      active: commandCursor === 'move',
+      title: `Déplacement strict / Dégager [${kMov}]`,
+      tooltipTitle: 'Déplacement Strict / Dégager',
+      tooltipMeta: `Raccourci [${kMov}]`,
+      tooltipDesc: 'Rompt immédiatement le combat et déplace les unités sélectionnées sans riposter.',
+      onClick: () => engine?.setCommandCursor(commandCursor === 'move' ? null : 'move'),
+    };
+    slots[2] = {
+      id: 'order-hold',
+      label: 'Tenir',
+      hotkey: formatCompactKeyCode(keybinds.holdPosition),
+      icon: <Shield className="w-4 h-4 text-amber-300" />,
+      variant: 'purple',
+      active: selectedAnts.some((a) => a.commandMode === 'hold'),
+      title: `Tenir la position [${kHold}]`,
+      tooltipTitle: 'Tenir la Position',
+      tooltipMeta: `Raccourci [${kHold}]`,
+      tooltipDesc: 'Maintient la position actuelle : les unités attaquent à portée sans jamais poursuivre.',
+      onClick: () => engine?.holdPositionSelectedUnits(),
+    };
+    slots[3] = {
+      id: 'order-patrol',
+      label: 'Patr.',
+      hotkey: formatCompactKeyCode(keybinds.patrol),
+      icon: <Repeat className="w-4 h-4 text-sky-300" />,
+      variant: 'purple',
+      active: commandCursor === 'patrol',
+      title: `Patrouille [${kPat}]`,
+      tooltipTitle: 'Patrouille Tactique',
+      tooltipMeta: `Raccourci [${kPat}]`,
+      tooltipDesc: 'Effectue un aller-retour continu jusqu’au point ciblé avec engagement automatique.',
+      onClick: () => engine?.setCommandCursor(commandCursor === 'patrol' ? null : 'patrol'),
+    };
+    slots[4] = {
+      id: 'order-stop',
+      label: 'Halte',
+      hotkey: formatCompactKeyCode(keybinds.stopUnits),
+      icon: <OctagonX className="w-4 h-4 text-stone-200" />,
+      variant: 'purple',
+      title: `Halte [${kStop}]`,
+      tooltipTitle: 'Halte Immédiate',
+      tooltipMeta: `Raccourci [${kStop}]`,
+      tooltipDesc: 'Stoppe instantanément les unités sélectionnées et vide leur file d’ordres.',
+      onClick: () => engine?.stopSelectedUnits(),
+    };
+  };
+
+  let headerTitle = 'Commandes';
+  let headerHint: string | null = null;
+
+  if (selectedBuilding) {
+    const b = selectedBuilding;
+    headerTitle = b.name.replace(/\s*\([^)]*\)/g, '');
+    const localQueue = b.researchQueue || [];
+
+    if (b.type === 'turret') {
+      const queueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
+      TURRET_UPGRADE_CONFIGS.forEach((cfg, idx) => {
+        const currentLvl = (b[cfg.id] as number) || 0;
+        const isMax = currentLvl >= cfg.maxLevel;
+        const queuedIdx = localQueue.findIndex((r) => r.upgradeId === cfg.id);
+        const isInQueue = queuedIdx !== -1;
+        const cost = getUpgradeCost(cfg, currentLvl).food;
+        const duration = getResearchDuration(currentLvl + 1);
+        const disabled = isMax || isInQueue || queueFull || resources.food < cost;
+
+        let tooltipStatus: CommandSlotSpec['tooltipStatus'];
+        if (isMax) {
+          tooltipStatus = { text: 'Niveau maximum atteint sur cette tourelle', tone: 'max' };
+        } else if (isInQueue) {
+          tooltipStatus = {
+            text: queuedIdx === 0 ? 'Recherche en cours sur cette tourelle' : 'Déjà dans la file de cette tourelle',
+            tone: 'info',
+          };
+        } else if (queueFull) {
+          tooltipStatus = { text: 'File de recherche pleine (3/3)', tone: 'warn' };
+        } else if (resources.food < cost) {
+          tooltipStatus = {
+            text: `Nourriture insuffisante (${Math.floor(resources.food)}/${cost} N)`,
+            tone: 'warn',
+          };
+        }
+
+        slots[idx] = {
+          id: `turret-upg-${cfg.id}`,
+          label: cfg.shortName,
+          topRight: `${currentLvl}/${cfg.maxLevel}`,
+          sublabel: isInQueue
+            ? queuedIdx === 0
+              ? 'EN COURS'
+              : 'EN FILE'
+            : isMax
+              ? 'MAX'
+              : `${cost}N·${duration}s`,
+          icon: renderUpgradeIcon(cfg.id, 'w-4 h-4 text-sky-200'),
+          variant: 'blue',
+          locked: isInQueue || isMax,
+          disabled,
+          title: `${cfg.name} (${currentLvl}/${cfg.maxLevel}) — ${cfg.description}`,
+          tooltipTitle: cfg.name,
+          tooltipMeta: isMax ? 'Niveau maximum' : `${cost} N · ${duration}s · Personnel`,
+          tooltipDesc: cfg.description,
+          tooltipStatus,
+          onClick: () => engine?.queueTurretUpgrade(b.id, cfg.id),
+        };
+      });
+      headerHint = localQueue.length > 0 ? 'Tir suspendu' : 'Amélior. locales';
+    } else {
+      if (b.type === 'defense_nest') {
+        const isActive = b.hasSlowUpgrade;
+        slots[0] = {
+          id: 'defense-slow',
+          label: 'Bave',
+          sublabel: isActive ? 'ACTIF' : `${DEFENSE_SLOW_UPGRADE_COST} N`,
+          icon: <Droplets className="w-4 h-4 text-purple-200" />,
+          variant: 'purple',
+          locked: isActive,
+          disabled: isActive || resources.food < DEFENSE_SLOW_UPGRADE_COST,
+          title: 'Bave ralentissante locale',
+          tooltipTitle: 'Bave Ralentissante',
+          tooltipMeta: isActive ? 'Actif sur ce nid' : `${DEFENSE_SLOW_UPGRADE_COST} N · Instantané · Personnel`,
+          tooltipDesc:
+            'Ralentit fortement les ennemis à proximité de CE Nid Défensif uniquement. Activation instantanée.',
+          tooltipStatus: isActive
+            ? { text: 'Déjà active sur ce Nid Défensif', tone: 'max' }
+            : resources.food < DEFENSE_SLOW_UPGRADE_COST
+              ? {
+                  text: `Nourriture insuffisante (${Math.floor(resources.food)}/${DEFENSE_SLOW_UPGRADE_COST} N)`,
+                  tone: 'warn',
+                }
+              : undefined,
+          onClick: () => engine?.upgradeDefenseNestSlow(b.id),
+        };
+
+        // Slot 1: Personal 3-level Defense Nest Guard Capacity (2 base -> 5 max, timed research)
+        const guardCfg = DEFENSE_GUARD_UPGRADE_CONFIG;
+        const guardLvl = b.defenseGuardLevel || 0;
+        const isGuardMax = guardLvl >= guardCfg.maxLevel;
+        const guardQueuedIdx = localQueue.findIndex((r) => r.upgradeId === 'defenseGuardLevel');
+        const isGuardInQueue = guardQueuedIdx !== -1;
+        const guardQueueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
+        const guardCost = getUpgradeCost(guardCfg, guardLvl).food;
+        const guardDuration = getResearchDuration(guardLvl + 1);
+        const currentMaxGuards = calculateDefenseNestMaxGuards(b);
+        const guardDisabled = isGuardMax || isGuardInQueue || guardQueueFull || resources.food < guardCost;
+
+        let guardStatus: CommandSlotSpec['tooltipStatus'];
+        if (isGuardMax) {
+          guardStatus = { text: 'Garnison maximale atteinte (5/5 gardes · régénération auto)', tone: 'max' };
+        } else if (isGuardInQueue) {
+          guardStatus = {
+            text:
+              guardQueuedIdx === 0
+                ? 'Recherche en cours sur ce Nid Défensif'
+                : 'Déjà dans la file de ce Nid Défensif',
+            tone: 'info',
+          };
+        } else if (guardQueueFull) {
+          guardStatus = { text: 'File de recherche pleine (3/3)', tone: 'warn' };
+        } else if (resources.food < guardCost) {
+          guardStatus = {
+            text: `Nourriture insuffisante (${Math.floor(resources.food)}/${guardCost} N)`,
+            tone: 'warn',
+          };
+        }
+
+        slots[1] = {
+          id: 'defense-guards',
+          label: guardCfg.shortName,
+          topRight: `${guardLvl}/${guardCfg.maxLevel}`,
+          sublabel: isGuardInQueue
+            ? guardQueuedIdx === 0
+              ? 'EN COURS'
+              : 'EN FILE'
+            : isGuardMax
+              ? 'MAX (5)'
+              : `${guardCost}N·${guardDuration}s`,
+          icon: <Shield className="w-4 h-4 text-amber-200" />,
+          variant: 'orange',
+          locked: isGuardInQueue || isGuardMax,
+          disabled: guardDisabled,
+          title: `${guardCfg.name} (${guardLvl}/${guardCfg.maxLevel}) — ${guardCfg.description}`,
+          tooltipTitle: guardCfg.name,
+          tooltipMeta: isGuardMax
+            ? `Garnison max : ${currentMaxGuards} gardes · Personnel`
+            : `${guardCost} N · ${guardDuration}s · ${currentMaxGuards} → ${currentMaxGuards + 1} gardes · Personnel`,
+          tooltipDesc: guardCfg.description,
+          tooltipStatus: guardStatus,
+          onClick: () => engine?.queueDefenseNestGuardUpgrade(b.id),
+        };
+
+        headerHint = localQueue.length > 0 ? 'Amélior. en cours' : `Gardes max : ${currentMaxGuards}`;
+      } else if (b.type === 'harvester') {
+        const stealthCost = getStealthUpgradeCost(stealthHarvesterCount);
+        const passiveCost = getPassiveUpgradeCost(passiveHarvesterCount);
+        const batchSiphon = engine?.getBatchSiphonSummary() ?? { count: 0, totalCost: 0 };
+
+        if (b.specialization !== 'passive_siphon') {
+          slots[0] = {
+            id: 'harv-select',
+            label: 'Ouvrier',
+            icon: <Bug className="w-4 h-4 text-emerald-200" />,
+            variant: 'emerald',
+            title: 'Sélectionner l’ouvrière dédiée à ce Forager Nest',
+            tooltipTitle: 'Sélectionner l’Ouvrière',
+            tooltipMeta: 'Forager Nest',
+            tooltipDesc: 'Sélectionne et centre la caméra sur l’ouvrière assignée à ce bâtiment.',
+            onClick: () => engine?.selectBuildingUnits(b.id),
+          };
+        }
+        if (!b.specialization || b.specialization === 'none') {
+          slots[1] = {
+            id: 'harv-stealth',
+            label: 'Furtif',
+            sublabel: `${stealthCost} N`,
+            icon: <EyeOff className="w-4 h-4 text-sky-200" />,
+            variant: 'blue',
+            disabled: resources.food < stealthCost,
+            title: `Ouvrier souterrain furtif (${stealthCost} N)`,
+            tooltipTitle: 'Spécialisation : Ouvrier Furtif',
+            tooltipMeta: `${stealthCost} N · Choix définitif`,
+            tooltipDesc:
+              'Camoufle définitivement l’ouvrière sous terre sans collision avec les ennemis pendant la récolte.',
+            tooltipStatus:
+              resources.food < stealthCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${stealthCost} N)`, tone: 'warn' }
+                : undefined,
+            onClick: () => engine?.specializeHarvester(b.id, 'stealth_worker'),
+          };
+          slots[2] = {
+            id: 'harv-siphon',
+            label: 'Siphon',
+            sublabel: `${passiveCost} N`,
+            icon: <Sparkles className="w-4 h-4 text-purple-200" />,
+            variant: 'purple',
+            disabled: resources.food < passiveCost,
+            title: `Siphon passif (${passiveCost} N)`,
+            tooltipTitle: 'Spécialisation : Siphon Passif',
+            tooltipMeta: `${passiveCost} N · Choix définitif`,
+            tooltipDesc:
+              'Retire l’ouvrière et transforme ce nid en siphon autonome générant +2 Nourriture toutes les 4s.',
+            tooltipStatus:
+              resources.food < passiveCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${passiveCost} N)`, tone: 'warn' }
+                : undefined,
+            onClick: () => engine?.specializeHarvester(b.id, 'passive_siphon'),
+          };
+        }
+        if (batchSiphon.count >= 2) {
+          slots[3] = {
+            id: 'harv-batch-siphon',
+            label: `Siphon ×${batchSiphon.count}`,
+            sublabel: `${batchSiphon.totalCost} N`,
+            icon: <Sparkles className="w-4 h-4 text-fuchsia-200" />,
+            variant: 'purple',
+            disabled: resources.food < passiveCost,
+            title: `Convertir ${batchSiphon.count} Forager Nests en Siphon`,
+            tooltipTitle: `Conversion Siphon Globale (×${batchSiphon.count})`,
+            tooltipMeta: `${batchSiphon.totalCost} N total`,
+            tooltipDesc: `Convertit en un clic vos ${batchSiphon.count} Forager Nests standards en Siphons passifs.`,
+            onClick: () => engine?.specializeAllHarvestersToSiphon(),
+          };
+        }
+      } else if (b.type === 'soldier_chamber' || b.type === 'spitter_den') {
+        const purchased = b.purchasedUnitCount || 0;
+        const nextAntCost = getBuildingAntUpgradeCost(purchased);
+        const unitTotal = purchased + 1;
+        const isSoldier = b.type === 'soldier_chamber';
+        slots[0] = {
+          id: 'barracks-select',
+          label: 'Escouade',
+          topRight: `${unitTotal}`,
+          icon: isSoldier ? (
+            <Swords className="w-4 h-4 text-rose-200" />
+          ) : (
+            <Droplets className="w-4 h-4 text-lime-200" />
+          ),
+          variant: isSoldier ? 'red' : 'emerald',
+          title: `Sélectionner les ${unitTotal} unités assignées à ce bâtiment`,
+          tooltipTitle: `Escouade du Bâtiment (${unitTotal})`,
+          tooltipMeta: isSoldier ? 'Caserne de Soldats' : 'Repaire de Cracheurs',
+          tooltipDesc: `Sélectionne et centre sur les ${unitTotal} unités rattachées à ce bâtiment.`,
+          onClick: () => engine?.selectBuildingUnits(b.id),
+        };
+        slots[1] = {
+          id: 'barracks-add-unit',
+          label: isSoldier ? '+1 Soldat' : '+1 Crach.',
+          topRight: `${unitTotal}/11`,
+          sublabel: purchased >= 10 ? 'MAX' : `${nextAntCost} N`,
+          icon: isSoldier ? (
+            <Swords className="w-4 h-4 text-amber-200" />
+          ) : (
+            <Droplets className="w-4 h-4 text-amber-200" />
+          ),
+          variant: 'orange',
+          locked: purchased >= 10,
+          disabled:
+            purchased >= 10 ||
+            resources.food < nextAntCost ||
+            resources.population >= resources.maxPopulation,
+          title: `Ajouter +1 ${isSoldier ? 'Soldat' : 'Cracheuse'}`,
+          tooltipTitle: `Capacité : +1 ${isSoldier ? 'Soldat' : 'Cracheuse'}`,
+          tooltipMeta: purchased >= 10 ? 'Capacité max (11/11)' : `${nextAntCost} N · Permanent`,
+          tooltipDesc: `Ajoute définitivement +1 ${isSoldier ? 'Soldat' : 'Cracheuse'} à la garnison de ce bâtiment (réapparition auto).`,
+          tooltipStatus:
+            purchased >= 10
+              ? { text: 'Capacité maximale atteinte (11/11)', tone: 'max' }
+              : resources.population >= resources.maxPopulation
+                ? { text: 'Population maximale atteinte', tone: 'warn' }
+                : resources.food < nextAntCost
+                  ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${nextAntCost} N)`, tone: 'warn' }
+                  : undefined,
+          onClick: () => engine?.upgradeBuildingAntCapacity(b.id),
+        };
+      } else if (b.type === 'titan_chamber') {
+        slots[0] = {
+          id: 'titan-select',
+          label: 'Titans',
+          icon: isFireQueen ? (
+            <Flame className="w-4 h-4 text-orange-200" />
+          ) : (
+            <Crown className="w-4 h-4 text-indigo-200" />
+          ),
+          variant: 'purple',
+          title: 'Sélectionner les Titans de cette chambre',
+          tooltipTitle: 'Sélectionner les Titans',
+          tooltipMeta: 'Chambre des Titans',
+          tooltipDesc: 'Sélectionne et centre la caméra sur les Titans issus de cette chambre.',
+          onClick: () => engine?.selectBuildingUnits(b.id),
+        };
+        slots[1] = {
+          id: 'titan-buy',
+          label: isFireQueen ? 'Titan Feu' : 'Forger',
+          sublabel: b.isProducingTitan ? 'ÉCLOSION' : '200 N',
+          icon: isFireQueen ? (
+            <Flame className="w-4 h-4 text-amber-200" />
+          ) : (
+            <Crown className="w-4 h-4 text-amber-200" />
+          ),
+          variant: isFireQueen ? 'red' : 'orange',
+          locked: Boolean(b.isProducingTitan),
+          disabled:
+            Boolean(b.isProducingTitan) ||
+            resources.food < 200 ||
+            resources.population >= resources.maxPopulation,
+          title: `Forger un ${isFireQueen ? 'Titan Cracheur' : 'Titan'}`,
+          tooltipTitle: isFireQueen ? 'Forger un Titan Cracheur' : 'Forger un Garde Titan',
+          tooltipMeta: '200 N · 15s d’éclosion',
+          tooltipDesc: isFireQueen
+            ? 'Colosse pyroclastique à distance lançant des météores de feu à dégâts de zone.'
+            : 'Colosse blindé de mêlée brisant l’armure ennemie avec une attaque de zone.',
+          tooltipStatus: b.isProducingTitan
+            ? { text: 'Éclosion déjà en cours', tone: 'info' }
+            : resources.population >= resources.maxPopulation
+              ? { text: 'Population maximale atteinte', tone: 'warn' }
+              : resources.food < 200
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/200 N)`, tone: 'warn' }
+                : undefined,
+          onClick: () => engine?.buyTitan(b.id),
+        };
+      }
+
+      // Personal Building Regeneration (2 levels max) available on ALL non-turret buildings (Slot 5 / Row 2 Col 1)
+      const regenCfg = BUILDING_REGEN_UPGRADE_CONFIG;
+      const regenLvl = b.buildingRegenLevel || 0;
+      const isRegenMax = regenLvl >= regenCfg.maxLevel;
+      const regenQueuedIdx = localQueue.findIndex((r) => r.upgradeId === 'buildingRegenLevel');
+      const isRegenInQueue = regenQueuedIdx !== -1;
+      const regenQueueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
+      const regenCost = getUpgradeCost(regenCfg, regenLvl).food;
+      const regenDuration = getResearchDuration(regenLvl + 1);
+      const regenDisabled = isRegenMax || isRegenInQueue || regenQueueFull || resources.food < regenCost;
+
+      let regenStatus: CommandSlotSpec['tooltipStatus'];
+      if (isRegenMax) {
+        regenStatus = { text: 'Niveau maximum atteint (2/2 · +8 PV/sec)', tone: 'max' };
+      } else if (isRegenInQueue) {
+        regenStatus = { text: 'Auto-réparation déjà en cours sur ce bâtiment', tone: 'info' };
+      } else if (regenQueueFull) {
+        regenStatus = { text: 'File de recherche pleine (3/3)', tone: 'warn' };
+      } else if (resources.food < regenCost) {
+        regenStatus = {
+          text: `Nourriture insuffisante (${Math.floor(resources.food)}/${regenCost} N)`,
+          tone: 'warn',
+        };
+      }
+
+      slots[5] = {
+        id: 'building-regen',
+        label: regenCfg.shortName,
+        topRight: `${regenLvl}/${regenCfg.maxLevel}`,
+        sublabel: isRegenInQueue
+          ? 'EN COURS'
+          : isRegenMax
+            ? 'MAX'
+            : `${regenCost}N·${regenDuration}s`,
+        icon: <HeartPulse className="w-4 h-4 text-emerald-200" />,
+        variant: 'emerald',
+        locked: isRegenInQueue || isRegenMax,
+        disabled: regenDisabled,
+        title: `${regenCfg.name} (${regenLvl}/${regenCfg.maxLevel}) — ${regenCfg.description}`,
+        tooltipTitle: regenCfg.name,
+        tooltipMeta: isRegenMax
+          ? 'Niveau maximum (+8 PV/s)'
+          : `${regenCost} N · ${regenDuration}s · Personnel`,
+        tooltipDesc: regenCfg.description,
+        tooltipStatus: regenStatus,
+        onClick: () => engine?.queueBuildingRegenUpgrade(b.id),
+      };
+    }
+
+    // Slot 14 (bottom-right): Destroy building
+    slots[14] = {
+      id: 'building-destroy',
+      label: 'Détruire',
+      icon: <Trash2 className="w-4 h-4 text-rose-200" />,
+      variant: 'red',
+      title: 'Détruire ce bâtiment',
+      tooltipTitle: 'Détruire le Bâtiment',
+      tooltipMeta: 'Action irréversible',
+      tooltipDesc: 'Démolit immédiatement ce bâtiment pour libérer les cases de mucus.',
+      onClick: () => engine?.destroyBuilding(b),
+    };
+  } else if (hasQueenSelected && commandSubmenu === 'build') {
+    headerTitle = 'Construction';
+    headerHint = 'Échap : Retour';
+
+    const buildSpecs: Array<{
+      slot: number;
+      type: BuildingType;
+      label: string;
+      key: string;
+      variant: CommandSlotSpec['variant'];
+      icon: React.ReactNode;
+    }> = [
+      {
+        slot: 0,
+        type: 'harvester',
+        label: 'Forager',
+        key: formatCompactKeyCode(keybinds.buildHarvester),
+        variant: 'emerald',
+        icon: <Sprout className="w-4 h-4 text-emerald-200" />,
+      },
+      {
+        slot: 1,
+        type: 'mucus_spreader',
+        label: 'Diffuseur',
+        key: formatCompactKeyCode(keybinds.buildMucus),
+        variant: 'purple',
+        icon: <Sparkles className="w-4 h-4 text-fuchsia-200" />,
+      },
+      {
+        slot: 2,
+        type: 'defense_nest',
+        label: 'Nid Déf.',
+        key: formatCompactKeyCode(keybinds.buildDefenseNest),
+        variant: 'purple',
+        icon: <Shield className="w-4 h-4 text-purple-200" />,
+      },
+      {
+        slot: 3,
+        type: 'turret',
+        label: 'Tourelle',
+        key: formatCompactKeyCode(keybinds.buildTurret),
+        variant: 'blue',
+        icon: <Crosshair className="w-4 h-4 text-sky-200" />,
+      },
+      {
+        slot: 5,
+        type: 'soldier_chamber',
+        label: 'Caserne',
+        key: formatCompactKeyCode(keybinds.buildSoldierChamber),
+        variant: 'red',
+        icon: <Swords className="w-4 h-4 text-rose-200" />,
+      },
+      {
+        slot: 6,
+        type: 'spitter_den',
+        label: 'Repaire',
+        key: formatCompactKeyCode(keybinds.buildSpitterDen),
+        variant: 'emerald',
+        icon: <Droplets className="w-4 h-4 text-lime-200" />,
+      },
+      {
+        slot: 7,
+        type: 'titan_chamber',
+        label: isFireQueen ? 'Tit. Feu' : 'Titans',
+        key: formatCompactKeyCode(keybinds.buildTitanChamber),
+        variant: isFireQueen ? 'red' : 'purple',
+        icon: isFireQueen ? (
+          <Flame className="w-4 h-4 text-orange-200" />
+        ) : (
+          <Crown className="w-4 h-4 text-indigo-200" />
+        ),
+      },
+    ];
+
+    for (const item of buildSpecs) {
+      const cfg = BUILDING_CONFIGS[item.type];
+      slots[item.slot] = {
+        id: `build-${item.type}`,
+        label: item.label,
+        sublabel: `${cfg.costFood} N`,
+        hotkey: item.key,
+        icon: item.icon,
+        variant: item.variant,
+        active: engine?.buildMode === item.type,
+        disabled: resources.food < cfg.costFood,
+        title: `${cfg.name} (${cfg.costFood} N) — ${cfg.description}`,
+        tooltipTitle: cfg.name,
+        tooltipMeta: `${cfg.costFood} N · Emprise ${cfg.tileWidth}×${cfg.tileHeight} · [${item.key}]`,
+        tooltipDesc: cfg.description,
+        tooltipStatus:
+          resources.food < cfg.costFood
+            ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${cfg.costFood} N)`, tone: 'warn' }
+            : undefined,
+        onClick: () => toggleBuild(item.type),
+      };
+    }
+
+    slots[14] = {
+      id: 'submenu-back-build',
+      label: 'Retour',
+      hotkey: 'Éch',
+      icon: <ArrowLeft className="w-4 h-4 text-amber-200" />,
+      variant: 'neutral',
+      title: 'Revenir aux ordres de la Reine [Échap]',
+      tooltipTitle: 'Retour aux Ordres',
+      tooltipMeta: 'Raccourci [Échap]',
+      tooltipDesc: 'Revient à la grille principale de commandement de la Reine.',
+      onClick: () => onChangeCommandSubmenu('root'),
+    };
+  } else if (hasQueenSelected && commandSubmenu === 'upgrades') {
+    headerTitle = 'Améliorations';
+    headerHint = `File ${queenResearchQueue.length}/3`;
+
+    // Row 1 (0..3): 4 General colony upgrades; Row 2 (5..7): 3 Specialized upgrades
+    const slotMap = [0, 1, 2, 3, 5, 6, 7];
+    const queueFull = queenResearchQueue.length >= MAX_RESEARCH_QUEUE;
+
+    QUEEN_UPGRADE_CONFIGS.forEach((cfg, idx) => {
+      const slotIdx = slotMap[idx];
+      if (slotIdx === undefined) return;
+      const currentLvl = upgrades[cfg.id] || 0;
+      const isMax = currentLvl >= cfg.maxLevel;
+      const queuedIdx = queenResearchQueue.findIndex((r) => r.upgradeId === cfg.id);
+      const isInQueue = queuedIdx !== -1;
+      const cost = getUpgradeCost(cfg, currentLvl).food;
+      const duration = getResearchDuration(currentLvl + 1);
+      const disabled = isMax || isInQueue || queueFull || resources.food < cost;
+
+      let tooltipStatus: CommandSlotSpec['tooltipStatus'];
+      if (isMax) {
+        tooltipStatus = { text: 'Niveau maximum atteint', tone: 'max' };
+      } else if (isInQueue) {
+        tooltipStatus = {
+          text:
+            queuedIdx === 0
+              ? 'Recherche actuellement en cours'
+              : `Déjà dans la file d’attente (#${queuedIdx + 1})`,
+          tone: 'info',
+        };
+      } else if (queueFull) {
+        tooltipStatus = { text: 'File de recherche pleine (3/3)', tone: 'warn' };
+      } else if (resources.food < cost) {
+        tooltipStatus = {
+          text: `Nourriture insuffisante (${Math.floor(resources.food)}/${cost} N)`,
+          tone: 'warn',
+        };
+      }
+
+      slots[slotIdx] = {
+        id: `queen-upg-${cfg.id}`,
+        label: cfg.shortName,
+        topRight: `${currentLvl}/${cfg.maxLevel}`,
+        sublabel: isInQueue
+          ? queuedIdx === 0
+            ? 'EN COURS'
+            : 'EN FILE'
+          : isMax
+            ? 'MAX'
+            : `${cost}N·${duration}s`,
+        icon: renderUpgradeIcon(cfg.id, 'w-4 h-4 text-amber-100'),
+        variant: 'orange',
+        locked: isInQueue || isMax,
+        disabled,
+        title: `${cfg.name} (${currentLvl}/${cfg.maxLevel}) — ${cfg.description}`,
+        tooltipTitle: cfg.name,
+        tooltipMeta: isMax
+          ? 'Niveau maximum'
+          : `${cost} N · ${duration}s · ${cfg.category === 'general' ? 'Colonie' : 'Spécialisée'}`,
+        tooltipDesc: cfg.description,
+        tooltipStatus,
+        onClick: () => engine?.queueQueenUpgrade(cfg.id),
+      };
+    });
+
+    slots[14] = {
+      id: 'submenu-back-upgrades',
+      label: 'Retour',
+      hotkey: 'Éch',
+      icon: <ArrowLeft className="w-4 h-4 text-amber-200" />,
+      variant: 'neutral',
+      title: 'Revenir aux ordres de la Reine [Échap]',
+      tooltipTitle: 'Retour aux Ordres',
+      tooltipMeta: 'Raccourci [Échap]',
+      tooltipDesc: 'Revient à la grille principale de commandement de la Reine.',
+      onClick: () => onChangeCommandSubmenu('root'),
+    };
+  } else if (hasQueenSelected) {
+    headerTitle = isFireQueen ? 'Reine de Feu' : 'Reine';
+    headerHint = 'Ordres';
+
+    // Row 1 (0..4): Purple movement & tactical orders
+    fillTacticalOrdersRow();
+
+    const kBreak = formatKeyCode(keybinds.queenBreakWall);
+    // Row 2 Col 1 (slot 5): Red Briser Mur Mode (select wall to break — cardinal or diagonal)
+    slots[5] = {
+      id: 'break-wall',
+      label: 'Briser',
+      sublabel: queenMiningMode ? (canQueenBreak ? '20 ÉN' : 'DGT') : 'DGT',
+      hotkey: formatCompactKeyCode(keybinds.queenBreakWall),
+      icon: <Pickaxe className="w-4 h-4 text-amber-200" />,
+      variant: 'red',
+      active: commandCursor === 'break_wall',
+      title: `Mode Briser un mur [${kBreak}] — cliquez ensuite sur un mur`,
+      tooltipTitle: 'Mode Briser un Mur',
+      tooltipMeta: `Raccourci [${kBreak}] · Clic Gauche sur un mur`,
+      tooltipDesc: queenMiningMode
+        ? 'Active le ciblage de mur (droit ou en diagonale). Mode Minage ACTIF : pulvérise instantanément pour 20 ÉN, sinon casse avec les dégâts améliorés.'
+        : 'Active le ciblage de mur (droit ou en diagonale). Mode Minage DÉSACTIVÉ : la Reine brise le mur avec ses dégâts d’amélioration sans dépenser d’énergie.',
+      onClick: () => engine?.setCommandCursor(commandCursor === 'break_wall' ? null : 'break_wall'),
+    };
+
+    // Row 2 Col 2 (slot 6): Queen Energy Mining Mode Toggle (20 ÉN instant smash vs 0 ÉN upgraded damage)
+    slots[6] = {
+      id: 'queen-mining-mode',
+      label: 'Minage',
+      sublabel: queenMiningMode ? '20 ÉN' : 'OFF',
+      icon: <Sparkles className={`w-4 h-4 ${queenMiningMode ? 'text-cyan-300' : 'text-stone-400'}`} />,
+      variant: queenMiningMode ? 'blue' : 'neutral',
+      active: queenMiningMode,
+      title: queenMiningMode
+        ? 'Mode Minage ACTIF (20 ÉN / mur instantané) — cliquer pour désactiver'
+        : 'Mode Minage DÉSACTIVÉ (dégâts améliorés, 0 ÉN) — cliquer pour activer',
+      tooltipTitle: 'Mode Minage de la Reine',
+      tooltipMeta: queenMiningMode ? 'ACTIF · 20 Énergie / mur' : 'DÉSACTIVÉ · 0 Énergie (dégâts d’amélioration)',
+      tooltipDesc:
+        'Actif : la Reine pulvérise instantanément le mur ciblé pour 20 Énergie. Désactivé : elle économise son énergie et brise les murs selon son niveau d’amélioration de dégâts.',
+      tooltipStatus:
+        queenMiningMode && !canQueenBreak
+          ? { text: `Énergie < 20 (${Math.floor(queenEnergy)}/20 ÉN) · bascule en dégâts`, tone: 'info' }
+          : undefined,
+      onClick: () => engine?.toggleQueenMiningMode(),
+    };
+
+    // Row 3 Col 1 (slot 10): Blue Construire submenu
+    slots[10] = {
+      id: 'queen-open-build',
+      label: 'Bâtir',
+      icon: <Hammer className="w-4 h-4 text-sky-200" />,
+      variant: 'blue',
+      active: Boolean(engine?.buildMode),
+      title: 'Ouvrir le menu de construction de la colonie',
+      tooltipTitle: 'Menu de Construction',
+      tooltipMeta: '7 bâtiments',
+      tooltipDesc: 'Ouvre les plans de construction de la colonie sur cette grille.',
+      onClick: () => onChangeCommandSubmenu('build'),
+    };
+
+    // Row 3 Col 2 (slot 11): Orange Améliorations submenu
+    slots[11] = {
+      id: 'queen-open-upgrades',
+      label: 'Amélior.',
+      topRight: queenResearchQueue.length > 0 ? `${queenResearchQueue.length}/3` : undefined,
+      icon: <Dna className="w-4 h-4 text-amber-100" />,
+      variant: 'orange',
+      title: 'Ouvrir les améliorations de la colonie',
+      tooltipTitle: 'Améliorations de la Colonie',
+      tooltipMeta: `File ${queenResearchQueue.length}/${MAX_RESEARCH_QUEUE}`,
+      tooltipDesc: 'Affiche les 7 recherches d’évolution génétique de la colonie à la place de la grille.',
+      onClick: () => onChangeCommandSubmenu('upgrades'),
+    };
+  } else if (hasAnyUnitSelected) {
+    headerTitle = selectedAnts.length > 1 ? `Escouade (${selectedAnts.length})` : 'Ordres';
+    fillTacticalOrdersRow();
+
+    if (hasWallBreakerSelected) {
+      const kBreak = formatKeyCode(keybinds.queenBreakWall);
+      slots[5] = {
+        id: 'break-wall',
+        label: 'Briser',
+        sublabel: 'MUR',
+        hotkey: formatCompactKeyCode(keybinds.queenBreakWall),
+        icon: <Pickaxe className="w-4 h-4 text-amber-200" />,
+        variant: 'red',
+        active: commandCursor === 'break_wall',
+        title: `Mode Briser un mur [${kBreak}] — cliquez ensuite sur un mur`,
+        tooltipTitle: 'Mode Briser un Mur',
+        tooltipMeta: `Raccourci [${kBreak}] · Clic Gauche sur un mur`,
+        tooltipDesc:
+          'Active le mode casse-mur pour les Soldats et Ouvrières sélectionnés (accès frontal ou diagonal). Les dégâts sur le mur dépendent du niveau d’amélioration de la colonie.',
+        onClick: () => engine?.setCommandCursor(commandCursor === 'break_wall' ? null : 'break_wall'),
+      };
+    }
+  }
+
+  const hoveredSlot = !compact && hoveredSlotId
+    ? slots.find((s) => s !== null && s.id === hoveredSlotId) ?? null
+    : null;
+
+  return (
+    <div
+      className={`pointer-events-auto relative ${compact ? 'w-full' : 'w-[356px] shrink-0'}`}
+      onMouseLeave={() => setHoveredSlotId(null)}
+    >
+      {/* Dedicated Hover Inspection Panel positioned cleanly in the upper-right Pink Zone */}
+      {hoveredSlot && (
+        <div
+          data-testid="command-hover-tooltip"
+          role="tooltip"
+          className="pointer-events-none absolute bottom-full right-0 mb-2 w-[356px] z-30 df-hud-panel overflow-hidden shadow-[0_14px_34px_rgba(0,0,0,0.85)]"
+        >
+          <div className="df-hud-header px-3 py-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="shrink-0">{hoveredSlot.icon}</span>
+              <span className="font-display text-[11px] font-bold tracking-[0.12em] uppercase text-amber-100 truncate">
+                {hoveredSlot.tooltipTitle || hoveredSlot.label}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {hoveredSlot.topRight && (
+                <span className="df-kbd px-1.5 py-0.5 rounded text-[10px] font-mono font-bold text-amber-300 tabular-nums">
+                  Niv. {hoveredSlot.topRight}
+                </span>
+              )}
+              {hoveredSlot.hotkey && (
+                <span className="df-kbd px-1.5 py-0.5 rounded text-[10px] font-mono font-bold text-amber-200">
+                  {hoveredSlot.hotkey}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="px-3 py-2.5 space-y-1.5 bg-[#0c0806]/95">
+            {hoveredSlot.tooltipMeta && (
+              <div className="text-[11px] font-mono font-semibold text-amber-300/95 tabular-nums">
+                {hoveredSlot.tooltipMeta}
+              </div>
+            )}
+            <p className="text-[12px] text-stone-200 leading-relaxed">
+              {hoveredSlot.tooltipDesc || hoveredSlot.title}
+            </p>
+            {hoveredSlot.tooltipStatus && (
+              <div
+                className={`pt-1 text-[11px] font-mono font-semibold ${
+                  hoveredSlot.tooltipStatus.tone === 'warn'
+                    ? 'text-rose-300'
+                    : hoveredSlot.tooltipStatus.tone === 'max'
+                      ? 'text-emerald-300'
+                      : 'text-sky-300'
+                }`}
+              >
+                {hoveredSlot.tooltipStatus.text}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div
+        className={compact ? 'w-full' : 'df-hud-panel w-full overflow-hidden'}
+        data-testid="command-card"
+      >
+        {/* Header Bar (Desktop framed, Mobile lightweight) */}
+        <div
+          className={`flex items-center justify-between ${
+            compact
+              ? 'pb-1.5 mb-1.5 [@media(max-height:540px)]:pb-1 [@media(max-height:540px)]:mb-1 border-b border-amber-900/40'
+              : 'df-hud-header px-2.5 py-1.5'
+          }`}
+        >
+          <span className="font-display text-[11px] font-bold tracking-[0.15em] uppercase text-amber-200 truncate">
+            {headerTitle}
+          </span>
+          {headerHint && (
+            <span className="text-[9px] font-mono text-amber-300/80 uppercase tracking-wider shrink-0">
+              {headerHint}
+            </span>
+          )}
+        </div>
+
+        {/* 5x3 Forged Square Command Grid */}
+        <div
+          className={
+            compact
+              ? 'grid grid-cols-5 gap-1.5 [@media(max-height:540px)]:gap-1'
+              : 'p-2 grid grid-cols-5 grid-rows-3 gap-1.5'
+          }
+        >
+          {slots.map((slot, idx) => {
+            if (!slot) {
+              return (
+                <div
+                  key={`empty-${idx}`}
+                  className={`df-cmd-slot-empty ${
+                    compact ? 'h-[52px] [@media(max-height:540px)]:h-[45px]' : 'h-[56px]'
+                  }`}
+                  aria-hidden="true"
+                />
+              );
+            }
+
+            const slotClasses = [
+              'df-cmd-slot',
+              VARIANT_CLASSES[slot.variant],
+              slot.active ? 'df-cmd-slot-active' : '',
+              slot.locked ? 'df-cmd-slot-locked' : '',
+              compact ? 'h-[52px] [@media(max-height:540px)]:h-[45px]' : 'h-[56px]',
+              'px-1 py-1 [@media(max-height:540px)]:py-0.5 flex flex-col items-center justify-center gap-0.5 cursor-pointer select-none overflow-hidden',
+            ]
+              .filter(Boolean)
+              .join(' ');
+
+            return (
+              <div
+                key={slot.id}
+                onMouseEnter={() => {
+                  if (!compact) setHoveredSlotId(slot.id);
+                }}
+                onMouseLeave={() => {
+                  if (!compact) {
+                    setHoveredSlotId((curr) => (curr === slot.id ? null : curr));
+                  }
+                }}
+                className="relative"
+              >
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  disabled={slot.disabled}
+                  onFocus={() => {
+                    if (!compact) setHoveredSlotId(slot.id);
+                  }}
+                  onBlur={() => {
+                    if (!compact) {
+                      setHoveredSlotId((curr) => (curr === slot.id ? null : curr));
+                    }
+                  }}
+                  onClick={(e) => {
+                    e.currentTarget.blur();
+                    slot.onClick();
+                  }}
+                  className={`${slotClasses} w-full`}
+                  title={compact ? slot.title : undefined}
+                  aria-label={slot.label}
+                  data-testid={`cmd-${slot.id}`}
+                >
+                  {/* Hotkey (top-left) */}
+                  {slot.hotkey && (
+                    <span className="absolute top-0.5 left-1 text-[8px] font-mono font-bold text-amber-200/85 leading-none">
+                      {slot.hotkey}
+                    </span>
+                  )}
+
+                  {/* Level / Queue Counter (top-right) */}
+                  {slot.topRight && (
+                    <span className="absolute top-0.5 right-1 text-[8px] font-mono font-bold text-amber-300 leading-none tabular-nums">
+                      {slot.topRight}
+                    </span>
+                  )}
+
+                  {/* Center Icon */}
+                  <span className="mt-0.5 shrink-0">{slot.icon}</span>
+
+                  {/* Primary Short Label */}
+                  <span className="text-[9px] font-display font-bold tracking-wide text-amber-50 leading-none truncate max-w-full">
+                    {slot.label}
+                  </span>
+
+                  {/* Sublabel (Cost / Time / Status) */}
+                  {slot.sublabel && (
+                    <span className="text-[8px] font-mono font-semibold text-amber-200/90 leading-none tabular-nums truncate max-w-full">
+                      {slot.sublabel}
+                    </span>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+};

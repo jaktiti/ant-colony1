@@ -358,4 +358,16 @@ describe('Upgraded RTS Controls & Hotkeys', () => {
     assert.strictEqual(engine.cycleSelectionSubgroup(), true);
     assert.strictEqual(engine.ants.filter((a) => a.selected).length, 1);
   });
+
+  it('Single-tap Space, Backquote (²), and F1 immediately select the Queen', () => {
+    const engine = createTestEngine();
+    const queen = engine.ants.find((a) => a.caste === 'queen')!;
+    assert.ok(queen);
+
+    for (const code of ['Space', 'Backquote', 'F1']) {
+      engine.ants.forEach((a) => (a.selected = false));
+      assert.strictEqual(engine.handleHotKey(code), true, `${code} should be handled`);
+      assert.strictEqual(queen.selected, true, `${code} should immediately select the Queen`);
+    }
+  });
 });

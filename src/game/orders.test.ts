@@ -168,8 +168,8 @@ describe('RTS Shift-Queuing System (File d\'attente d\'ordres)', () => {
     const wallTile = engine.mapTiles.find((t) => t.blocked && t.hp > 0 && t.hp < 9999);
     assert.ok(wallTile, 'Should have a breakable wall tile');
 
-    // Second order: dig wall with Shift
-    engine.handleRightClick(wallTile.x + 10, wallTile.y + 10, true);
+    // Second order: dig wall with Shift via Break Wall mode
+    assert.strictEqual(engine.issueBreakWallOrder(wallTile.x + 10, wallTile.y + 10, true), true);
 
     assert.strictEqual(worker.orderQueue?.length, 1);
     assert.strictEqual(worker.orderQueue[0].type, 'dig');

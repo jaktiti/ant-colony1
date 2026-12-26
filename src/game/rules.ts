@@ -4,7 +4,17 @@
  * Single Resource Economy, Queen Energy, Multi-Tile Den Buildings, Turrets & Mucus Spreader
  */
 
-import { AntCaste, UpgradesState, EnemyType, ColonyResources, BuildingType } from './types';
+import {
+  AntCaste,
+  UpgradesState,
+  EnemyType,
+  ColonyResources,
+  BuildingType,
+  QueenUpgradeId,
+  TurretUpgradeId,
+  BuildingUpgradeId,
+  ResearchQueueItem,
+} from './types';
 
 export interface CasteConfig {
   caste: AntCaste;
@@ -78,7 +88,7 @@ export const CASTE_CONFIGS: Record<AntCaste, CasteConfig> = {
     range: 40,
     attackCooldown: 0.8,
     radius: 26,
-    description: 'Briseuse de roches (20 Énergie/bloc, max 250 Én). Ponds des larves.',
+    description: 'Briseuse de roches (20 Énergie/bloc, max 150 Én). Plus rapide sur le mucus.',
   },
   temp_guard: {
     caste: 'temp_guard',
@@ -106,6 +116,9 @@ export interface BuildingConfig {
   description: string;
 }
 
+export const STARTING_FOOD = 150;
+export const QUEEN_MAX_ENERGY = 150;
+export const QUEEN_MUCUS_SPEED_MULTIPLIER = 1.45; // +45% movement speed for the Queen on mucus
 export const WORKER_MAX_CARRY_CAPACITY = 10;
 
 /**
@@ -149,7 +162,7 @@ export const BUILDING_CONFIGS: Record<BuildingType, BuildingConfig> = {
     radius: 22,
     tileWidth: 1,
     tileHeight: 1,
-    description: 'Génère des gardes temporaires à 1 bloc qui défendent et attaquent. Ralentit les ennemis avec l’amélioration.',
+    description: 'Génère 2 gardes (jusqu’à 5 via amélioration personnelle) qui défendent la zone et se régénèrent s’ils meurent. Bave ralentissante disponible.',
   },
   soldier_chamber: {
     type: 'soldier_chamber',
@@ -231,28 +244,98 @@ export function isCasteUnlocked(caste: AntCaste, buildings: Array<{ type: Buildi
   return false;
 }
 
+export const MAX_RESEARCH_QUEUE = 3;
+export const DEFENSE_SLOW_UPGRADE_COST = 70;
+
+export function createDefaultUpgrades(): UpgradesState {
+  return {
+    meleeDamageLevel: 0,
+    globalArmorLevel: 0,
+    unitRegenLevel: 0,
+    queenEnergyRegenLevel: 0,
+    soldierSpeedLevel: 0,
+    spitterDamageLevel: 0,
+    titanHpLevel: 0,
+  };
+}
+
 /**
- * Turret stats calculation
+ * Progressive research duration in seconds:
+ * Level 1 = 50s, Level 2 = 70s, Level 3 = 90s, Level 4 = 110s (+20s per level)
  */
-export function calculateTurretStats(upgrades: UpgradesState): {
+export function getResearchDuration(targetLevel: number): number {
+  const clamped = Math.max(1, Math.floor(targetLevel));
+  return 50 + (clamped - 1) * 20;
+}
+
+/**
+ * Validates whether an upgrade can be appended to a research queue:
+ * - Queue length strictly < MAX_RESEARCH_QUEUE (3)
+ * - Cannot queue an upgrade that is already active or waiting in the queue (no stacking levels)
+ * - Current level must be below maxLevel
+ * - Colony food must cover costFood
+ */
+export function canQueueResearch(
+  queue: ResearchQueueItem[],
+  upgradeId: QueenUpgradeId | BuildingUpgradeId,
+  currentLevel: number,
+  maxLevel: number,
+  food: number,
+  costFood: number
+): { ok: boolean; reason?: string } {
+  if (currentLevel >= maxLevel) {
+    return { ok: false, reason: 'Niveau maximum atteint.' };
+  }
+  if (queue.some((item) => item.upgradeId === upgradeId)) {
+    return { ok: false, reason: 'Déjà en cours ou en file d’attente.' };
+  }
+  if (queue.length >= MAX_RESEARCH_QUEUE) {
+    return { ok: false, reason: `File d’attente pleine (${MAX_RESEARCH_QUEUE} max).` };
+  }
+  if (food < costFood) {
+    return { ok: false, reason: `Nourriture insuffisante (${Math.floor(food)}/${costFood} N).` };
+  }
+  return { ok: true };
+}
+
+export interface TurretUpgradeLevels {
+  turretDamageLevel?: number;
+  turretRangeLevel?: number;
+  turretRegenLevel?: number;
+  turretHpLevel?: number;
+}
+
+export function calculateBuildingRegenPerSec(levels: {
+  buildingRegenLevel?: number;
+  turretRegenLevel?: number;
+}): number {
+  const lvl = Math.max(levels.buildingRegenLevel || 0, levels.turretRegenLevel || 0);
+  return lvl * 4;
+}
+
+/**
+ * Per-turret local stats calculation
+ */
+export function calculateTurretStats(levels: TurretUpgradeLevels & { buildingRegenLevel?: number }): {
   damage: number;
   range: number;
   maxHp: number;
   regenPerSec: number;
 } {
   return {
-    damage: 22 + (upgrades.turretDamageLevel || 0) * 8,
-    range: 220 + (upgrades.turretRangeLevel || 0) * 40,
-    maxHp: 350 + (upgrades.turretHpLevel || 0) * 100,
-    regenPerSec: (upgrades.turretRegenLevel || 0) * 4,
+    damage: 22 + (levels.turretDamageLevel || 0) * 8,
+    range: 220 + (levels.turretRangeLevel || 0) * 40,
+    maxHp: 350 + (levels.turretHpLevel || 0) * 100,
+    regenPerSec: calculateBuildingRegenPerSec(levels),
   };
 }
 
-export type UpgradeCategory = 'queen' | 'worker' | 'soldier' | 'spitter' | 'titan' | 'turret' | 'defense';
+export type UpgradeCategory = 'general' | 'specialized' | 'turret' | 'building';
 
-export interface UpgradeConfig {
-  id: keyof UpgradesState;
-  category: UpgradeCategory;
+export interface QueenUpgradeConfig {
+  id: QueenUpgradeId;
+  category: 'general' | 'specialized';
+  shortName: string;
   name: string;
   description: string;
   maxLevel: number;
@@ -260,232 +343,187 @@ export interface UpgradeConfig {
   costMultiplier: number;
 }
 
-export const UPGRADE_CONFIGS: UpgradeConfig[] = [
-  // 👑 REINE
+export interface TurretUpgradeConfig {
+  id: TurretUpgradeId;
+  shortName: string;
+  name: string;
+  description: string;
+  maxLevel: number;
+  baseCostFood: number;
+  costMultiplier: number;
+}
+
+export interface BuildingRegenUpgradeConfig {
+  id: 'buildingRegenLevel';
+  shortName: string;
+  name: string;
+  description: string;
+  maxLevel: number;
+  baseCostFood: number;
+  costMultiplier: number;
+}
+
+export const DEFENSE_GUARD_MAX_UPGRADE_LEVEL = 2;
+export const DEFENSE_NEST_BASE_GUARDS = 2;
+
+export interface DefenseGuardUpgradeConfig {
+  id: 'defenseGuardLevel';
+  shortName: string;
+  name: string;
+  description: string;
+  maxLevel: number;
+  baseCostFood: number;
+  costMultiplier: number;
+}
+
+export const DEFENSE_GUARD_UPGRADE_CONFIG: DefenseGuardUpgradeConfig = {
+  id: 'defenseGuardLevel',
+  shortName: 'Gardes',
+  name: 'Garnison Défensive',
+  description:
+    'Amélioration personnelle : +1 garde généré par CE Nid Défensif par niveau (2 de base → 5 gardes au niv. 3). Les gardes morts sont automatiquement régénérés.',
+  maxLevel: 3,
+  baseCostFood: 65,
+  costMultiplier: 1.5,
+};
+
+export function calculateDefenseNestMaxGuards(building: { defenseGuardLevel?: number }): number {
+  const lvl = Math.min(DEFENSE_GUARD_UPGRADE_CONFIG.maxLevel, Math.max(0, building.defenseGuardLevel || 0));
+  return DEFENSE_NEST_BASE_GUARDS + lvl;
+}
+
+export const BUILDING_REGEN_UPGRADE_CONFIG: BuildingRegenUpgradeConfig = {
+  id: 'buildingRegenLevel',
+  shortName: 'Régén.',
+  name: 'Auto-Réparation',
+  description: 'Amélioration personnelle : régénère +4 PV/sec par niveau sur CE bâtiment uniquement (2 niv. max).',
+  maxLevel: 2,
+  baseCostFood: 70,
+  costMultiplier: 1.6,
+};
+
+export const QUEEN_UPGRADE_CONFIGS: QueenUpgradeConfig[] = [
+  // GÉNÉRALES (Colonie)
   {
-    id: 'queenDamageLevel',
-    category: 'queen',
-    name: 'Mandibules Royales Écrasantes',
-    description: 'Augmente les dégâts d’attaque de la Reine de +15 par niveau.',
+    id: 'meleeDamageLevel',
+    category: 'general',
+    shortName: 'Dégâts',
+    name: 'Dégâts de Mêlée',
+    description:
+      'Augmente les dégâts de la Reine (et rochers), Ouvrières, Soldats, Titans et Gardes défensifs (bridés niv. 2 max).',
     maxLevel: 4,
     baseCostFood: 50,
     costMultiplier: 1.5,
   },
   {
-    id: 'queenHpLevel',
-    category: 'queen',
-    name: 'Carapace Royale Cuirassée',
-    description: 'Augmente les PV max de la Reine de +200 par niveau.',
-    maxLevel: 4,
-    baseCostFood: 60,
-    costMultiplier: 1.5,
-  },
-  {
-    id: 'queenRegenLevel',
-    category: 'queen',
-    name: 'Régénération Vitale Royale',
-    description: 'Permet à la Reine de régénérer passivement +4 PV/sec par niveau.',
-    maxLevel: 3,
-    baseCostFood: 75,
-    costMultiplier: 1.6,
-  },
-  {
-    id: 'diggingSpeedLevel',
-    category: 'queen',
-    name: 'Mandibules Foreuses',
-    description: 'Augmente l’efficacité de creusage de la terre et de la roche pour toute la colonie.',
-    maxLevel: 4,
-    baseCostFood: 40,
-    costMultiplier: 1.5,
-  },
-  {
-    id: 'queenEnergyRegenLevel',
-    category: 'queen',
-    name: 'Métabolisme Énergétique Royal',
-    description: 'Accélère la régénération d’énergie de la Reine (+1 énergie/sec par niveau) pour briser les murs instantanément.',
-    maxLevel: 4,
-    baseCostFood: 50,
-    costMultiplier: 1.5,
-  },
-
-  // 🐜 OUVRIÈRE
-  {
-    id: 'workerSpeedLevel',
-    category: 'worker',
-    name: 'Pattes Véloces d’Ouvrière',
-    description: 'Augmente la vitesse de déplacement des ouvrières de +15% par niveau.',
-    maxLevel: 4,
-    baseCostFood: 35,
-    costMultiplier: 1.4,
-  },
-  {
-    id: 'workerHarvestSpeedLevel',
-    category: 'worker',
-    name: 'Sacs d’Extraction Efficaces',
-    description: 'Les ouvrières récoltent plus rapidement les ressources.',
-    maxLevel: 3,
-    baseCostFood: 45,
-    costMultiplier: 1.5,
-  },
-  {
-    id: 'workerArmorLevel',
-    category: 'worker',
-    name: 'Carapace d’Ouvrière Renforcée',
-    description: 'Confère +15 PV et 1 point d’armure aux ouvrières.',
-    maxLevel: 3,
-    baseCostFood: 40,
-    costMultiplier: 1.5,
-  },
-
-  // ⚔️ SOLDAT
-  {
-    id: 'soldierDamageLevel',
-    category: 'soldier',
-    name: 'Mandibules Tranchantes de Soldat',
-    description: 'Augmente les dégâts de mêlée des soldats de +6 par niveau.',
-    maxLevel: 4,
-    baseCostFood: 45,
-    costMultiplier: 1.5,
-  },
-  {
-    id: 'soldierArmorLevel',
-    category: 'soldier',
-    name: 'Blindage Chitineux de Soldat',
-    description: 'Augmente les PV des soldats (+35) et réduit les dégâts reçus.',
-    maxLevel: 4,
-    baseCostFood: 50,
-    costMultiplier: 1.5,
-  },
-  {
-    id: 'soldierAttackSpeedLevel',
-    category: 'soldier',
-    name: 'Frénésie Martiale',
-    description: 'Augmente la vitesse d’attaque des soldats de +15% par niveau.',
-    maxLevel: 3,
-    baseCostFood: 55,
-    costMultiplier: 1.6,
-  },
-
-  // 🧪 CRACHEUR (SPITTER)
-  {
-    id: 'spitterDamageLevel',
-    category: 'spitter',
-    name: 'Glandes d’Acide Corrosif',
-    description: 'Augmente les dégâts d’acide de +8 par niveau.',
+    id: 'globalArmorLevel',
+    category: 'general',
+    shortName: 'Armure',
+    name: 'Armure Générale',
+    description:
+      'Réduit les dégâts subis par toutes les unités de la colonie (~12% par niveau ; Gardes défensifs bridés niv. 2 max).',
     maxLevel: 4,
     baseCostFood: 55,
     costMultiplier: 1.5,
   },
   {
-    id: 'spitterRangeLevel',
-    category: 'spitter',
-    name: 'Siphon Haute Pression',
-    description: 'Augmente la portée de tir des cracheuses de +25 pixels par niveau.',
-    maxLevel: 3,
-    baseCostFood: 60,
-    costMultiplier: 1.6,
-  },
-  {
-    id: 'spitterAttackSpeedLevel',
-    category: 'spitter',
-    name: 'Poches à Crachat Rapides',
-    description: 'Réduit le temps de recharge des tirs d’acide de 15% par niveau.',
+    id: 'unitRegenLevel',
+    category: 'general',
+    shortName: 'Régén.',
+    name: 'Régénération Vitale',
+    description: 'Toutes les unités régénèrent passivement leurs PV chaque seconde.',
     maxLevel: 3,
     baseCostFood: 65,
     costMultiplier: 1.6,
   },
-
-  // ⚡ VITESSE DE PRODUCTION COMBAT (SOLDATS & CRACHEURS)
   {
-    id: 'combatProductionSpeedLevel',
-    category: 'soldier',
-    name: 'Incubation Accélérée des Troupes',
-    description: 'Accélère l’entraînement et la réapparition des Soldats et Cracheuses (+30% par niveau).',
-    maxLevel: 3,
-    baseCostFood: 60,
+    id: 'queenEnergyRegenLevel',
+    category: 'general',
+    shortName: 'Énergie',
+    name: 'Énergie Royale',
+    description: 'Accélère la régénération d’énergie de la Reine (+1 ÉN/sec par niveau).',
+    maxLevel: 4,
+    baseCostFood: 50,
     costMultiplier: 1.5,
   },
-
-  // 🛡️ TITAN
+  // SPÉCIALISÉES
+  {
+    id: 'soldierSpeedLevel',
+    category: 'specialized',
+    shortName: 'Vit. Sold.',
+    name: 'Vitesse Soldats',
+    description: 'Augmente de +25% la vitesse de déplacement des Soldats uniquement.',
+    maxLevel: 1,
+    baseCostFood: 60,
+    costMultiplier: 1.0,
+  },
+  {
+    id: 'spitterDamageLevel',
+    category: 'specialized',
+    shortName: 'Acide',
+    name: 'Dégâts d’Acide',
+    description: 'Augmente de +8 les dégâts d’acide des Cracheurs (ne bénéficient pas des dégâts de mêlée).',
+    maxLevel: 4,
+    baseCostFood: 55,
+    costMultiplier: 1.5,
+  },
   {
     id: 'titanHpLevel',
-    category: 'titan',
-    name: 'Masse Colossale de Titan',
-    description: 'Augmente les PV max des Titans de +100 par niveau.',
-    maxLevel: 4,
-    baseCostFood: 75,
+    category: 'specialized',
+    shortName: 'PV Titan',
+    name: 'Masse Titan',
+    description: 'Augmente de +150 les PV max des Titans par niveau (+300 PV max).',
+    maxLevel: 2,
+    baseCostFood: 85,
     costMultiplier: 1.6,
   },
-  {
-    id: 'titanDamageLevel',
-    category: 'titan',
-    name: 'Écrasement Sismique',
-    description: 'Augmente les dégâts de zone et la puissance de frappe des Titans (+14 par niveau).',
-    maxLevel: 4,
-    baseCostFood: 70,
-    costMultiplier: 1.6,
-  },
-  {
-    id: 'titanArmorLevel',
-    category: 'titan',
-    name: 'Plaques de Cuirasse Titan',
-    description: 'Augmente l’armure des Titans de +2 par niveau, réduisant drastiquement les dégâts reçus.',
-    maxLevel: 3,
-    baseCostFood: 80,
-    costMultiplier: 1.6,
-  },
+];
 
-  // 🏰 TOURELLE
+export const UPGRADE_CONFIGS = QUEEN_UPGRADE_CONFIGS;
+
+export const TURRET_UPGRADE_CONFIGS: TurretUpgradeConfig[] = [
   {
     id: 'turretDamageLevel',
-    category: 'turret',
-    name: 'Balistique d’Épines Renforcée',
-    description: 'Augmente les dégâts des tourelles de +8 par niveau.',
+    shortName: 'Dégâts',
+    name: 'Épines Renforcées',
+    description: 'Augmente les dégâts de CETTE tourelle de +8 par niveau. Désactive le tir pendant la recherche.',
     maxLevel: 4,
     baseCostFood: 60,
     costMultiplier: 1.5,
   },
   {
     id: 'turretRangeLevel',
-    category: 'turret',
-    name: 'Lentilles Bio-Sensorielles',
-    description: 'Augmente la portée de détection et de tir des tourelles de +40 pixels par niveau.',
+    shortName: 'Portée',
+    name: 'Portée Optique',
+    description: 'Augmente la portée de CETTE tourelle de +40 px par niveau. Désactive le tir pendant la recherche.',
     maxLevel: 3,
     baseCostFood: 65,
     costMultiplier: 1.5,
   },
   {
     id: 'turretRegenLevel',
-    category: 'turret',
-    name: 'Biosynthèse Réparatrice de Tourelle',
-    description: 'Permet aux tourelles d’auto-réparer +4 PV par seconde par niveau.',
-    maxLevel: 3,
+    shortName: 'Régén.',
+    name: 'Auto-Réparation',
+    description: 'Permet à CETTE tourelle de récupérer +4 PV/sec par niveau (2 niv. max). Désactive le tir pendant la recherche.',
+    maxLevel: 2,
     baseCostFood: 70,
     costMultiplier: 1.6,
   },
   {
     id: 'turretHpLevel',
-    category: 'turret',
-    name: 'Blindage Vivant de Tourelle',
-    description: 'Augmente les PV max des tourelles de +100 par niveau.',
+    shortName: 'PV',
+    name: 'Blindage Tourelle',
+    description: 'Augmente les PV max de CETTE tourelle de +100 par niveau. Désactive le tir pendant la recherche.',
     maxLevel: 4,
     baseCostFood: 55,
     costMultiplier: 1.5,
   },
-
-  // 🕸️ DÉFENSE & MUCUS
-  {
-    id: 'defenseSlowUpgrade',
-    category: 'defense',
-    name: 'Bave de Mucus Ralentissante',
-    description: 'Les Nids Défensifs émettent une aura de bave qui ralentit de 45% tous les ennemis proches !',
-    maxLevel: 1,
-    baseCostFood: 70,
-    costMultiplier: 1.0,
-  },
 ];
 
-export function getUpgradeCost(upgrade: UpgradeConfig, currentLevel: number): { food: number } {
+export function getUpgradeCost(
+  upgrade: { baseCostFood: number; costMultiplier: number },
+  currentLevel: number
+): { food: number } {
   const multiplier = Math.pow(upgrade.costMultiplier, currentLevel);
   return {
     food: Math.round(upgrade.baseCostFood * multiplier),
@@ -494,20 +532,25 @@ export function getUpgradeCost(upgrade: UpgradeConfig, currentLevel: number): { 
 
 export function calculateAntDamage(caste: AntCaste, upgrades: UpgradesState): number {
   const baseDamage = CASTE_CONFIGS[caste].damage;
+  const meleeLvl = upgrades.meleeDamageLevel || 0;
   if (caste === 'queen') {
-    return baseDamage + (upgrades.queenDamageLevel || 0) * 15;
+    return baseDamage + meleeLvl * 15;
+  }
+  if (caste === 'worker') {
+    return baseDamage + meleeLvl * 3;
   }
   if (caste === 'soldier') {
-    return baseDamage + (upgrades.soldierDamageLevel || 0) * 6;
+    return baseDamage + meleeLvl * 6;
+  }
+  if (caste === 'titan') {
+    return baseDamage + meleeLvl * 14;
+  }
+  if (caste === 'temp_guard') {
+    const cappedLvl = Math.min(DEFENSE_GUARD_MAX_UPGRADE_LEVEL, meleeLvl);
+    return baseDamage + cappedLvl * 4;
   }
   if (caste === 'spitter') {
     return baseDamage + (upgrades.spitterDamageLevel || 0) * 8;
-  }
-  if (caste === 'titan') {
-    return baseDamage + (upgrades.titanDamageLevel || 0) * 14;
-  }
-  if (caste === 'temp_guard') {
-    return baseDamage + (upgrades.soldierDamageLevel || 0) * 3;
   }
   return baseDamage;
 }
@@ -517,66 +560,40 @@ export function calculateAntMaxHp(
   upgrades: UpgradesState,
   queenType: 'standard' | 'fire' = 'standard'
 ): number {
-  const baseHp = CASTE_CONFIGS[caste].maxHp;
-  if (caste === 'queen') {
-    return baseHp + (upgrades.queenHpLevel || 0) * 200;
-  }
-  if (caste === 'worker') {
-    return baseHp + (upgrades.workerArmorLevel || 0) * 15;
-  }
-  if (caste === 'soldier') {
-    return baseHp + (upgrades.soldierArmorLevel || 0) * 35;
-  }
-  if (caste === 'temp_guard') {
-    return baseHp + (upgrades.soldierArmorLevel || 0) * 15;
-  }
   if (caste === 'titan') {
-    // Standard Titan is an armored melee juggernaut (360 base HP); Fire Titan is a ranged siege glass-cannon (260 base HP)
     const titanBase = queenType === 'fire' ? 260 : 360;
-    const perLevel = queenType === 'fire' ? 85 : 100;
-    return titanBase + (upgrades.titanHpLevel || 0) * perLevel;
+    return titanBase + (upgrades.titanHpLevel || 0) * 150;
   }
-  return baseHp;
+  return CASTE_CONFIGS[caste].maxHp;
 }
 
 export function calculateAntRange(
   caste: AntCaste,
-  upgrades: UpgradesState,
+  _upgrades: UpgradesState,
   queenType: 'standard' | 'fire' = 'standard'
 ): number {
-  if (caste === 'spitter') {
-    return CASTE_CONFIGS.spitter.range + (upgrades.spitterRangeLevel || 0) * 25;
-  }
   if (caste === 'titan' && queenType === 'fire') {
-    return 260 + (upgrades.spitterRangeLevel || 0) * 10;
+    return 260;
   }
   return CASTE_CONFIGS[caste].range;
 }
 
 export function calculateAntAttackCooldown(
   caste: AntCaste,
-  upgrades: UpgradesState,
+  _upgrades: UpgradesState,
   queenType: 'standard' | 'fire' = 'standard'
 ): number {
-  if (caste === 'soldier') {
-    return Math.max(0.32, CASTE_CONFIGS.soldier.attackCooldown / (1 + (upgrades.soldierAttackSpeedLevel || 0) * 0.15));
-  }
-  if (caste === 'spitter') {
-    return Math.max(0.45, CASTE_CONFIGS.spitter.attackCooldown * Math.pow(0.85, upgrades.spitterAttackSpeedLevel || 0));
-  }
   if (caste === 'titan' && queenType === 'fire') {
     return 1.5;
   }
   return CASTE_CONFIGS[caste].attackCooldown;
 }
 
-export function calculateWorkerHarvestYield(baseAmount: number, upgrades: UpgradesState): number {
-  const lvl = upgrades.workerHarvestSpeedLevel || 0;
-  return Math.max(1, Math.round(baseAmount * (1 + lvl * 0.2)));
+export function calculateWorkerHarvestYield(baseAmount: number, _upgrades?: UpgradesState): number {
+  return Math.max(1, Math.round(baseAmount));
 }
 
 export function calculateFireTitanDamage(upgrades: UpgradesState): number {
-  // Single clean scaling (no double-counting titanDamageLevel)
   return Math.round(calculateAntDamage('titan', upgrades) * 1.15);
 }
 
@@ -584,26 +601,87 @@ export function calculateProjectileDamageAfterArmor(rawDamage: number, enemyArmo
   return Math.max(1, Math.round(rawDamage - enemyArmor * 0.5));
 }
 
-export function calculateAntSpeed(caste: AntCaste, upgrades: UpgradesState): number {
+export function calculateAntSpeed(
+  caste: AntCaste,
+  upgrades: UpgradesState,
+  isOnMucus: boolean = false
+): number {
   const baseSpeed = CASTE_CONFIGS[caste].speed;
-  if (caste === 'worker') {
-    return baseSpeed * (1 + (upgrades.workerSpeedLevel || 0) * 0.15);
+  if (caste === 'queen' && isOnMucus) {
+    return Math.round(baseSpeed * QUEEN_MUCUS_SPEED_MULTIPLIER);
+  }
+  if (caste === 'soldier' && (upgrades.soldierSpeedLevel || 0) > 0) {
+    return Math.round(baseSpeed * 1.25);
   }
   return baseSpeed;
 }
 
+/**
+ * Castes allowed to break burrow dirt/rock walls via Break Wall mode.
+ */
+export function canCasteBreakWall(caste: AntCaste): boolean {
+  return caste === 'queen' || caste === 'soldier' || caste === 'worker';
+}
+
+/**
+ * Continuous wall-breaking DPS (scales with colony melee damage upgrades for Soldiers, Workers,
+ * and the Queen whenever she is NOT using her 20-energy instant-mining mode).
+ */
+export function calculateWallBreakDps(caste: AntCaste, upgrades: UpgradesState): number {
+  if (!canCasteBreakWall(caste)) return 0;
+  return calculateAntDamage(caste, upgrades);
+}
+
+/**
+ * Shortest Euclidean distance from point (x, y) to the axis-aligned wall tile box [tileX..tileX+tileSize].
+ */
+export function distanceToTileBox(
+  x: number,
+  y: number,
+  tileX: number,
+  tileY: number,
+  tileSize: number = 60
+): number {
+  const closestX = Math.max(tileX, Math.min(x, tileX + tileSize));
+  const closestY = Math.max(tileY, Math.min(y, tileY + tileSize));
+  return Math.hypot(x - closestX, y - closestY);
+}
+
+/**
+ * Returns true as soon as the unit touches the wall tile from ANY direction — cardinal OR diagonal corner.
+ */
+export function isWithinWallBreakReach(
+  antX: number,
+  antY: number,
+  antRadius: number,
+  tileX: number,
+  tileY: number,
+  tileSize: number = 60
+): boolean {
+  return distanceToTileBox(antX, antY, tileX, tileY, tileSize) <= antRadius + 16;
+}
+
+export function getArmorReductionPercent(globalArmorLevel: number): number {
+  if (globalArmorLevel <= 0) return 0;
+  return Math.round((1 - Math.pow(0.88, globalArmorLevel)) * 100);
+}
+
 export function calculateIncomingDamage(rawDamage: number, caste: AntCaste, upgrades: UpgradesState): number {
-  let reduction = 1.0;
-  if (caste === 'soldier') {
-    reduction *= Math.pow(0.85, upgrades.soldierArmorLevel || 0);
-  } else if (caste === 'worker') {
-    reduction *= Math.pow(0.88, upgrades.workerArmorLevel || 0);
-  } else if (caste === 'titan') {
-    reduction *= Math.pow(0.80, upgrades.titanArmorLevel || 0);
-  } else if (caste === 'queen') {
-    reduction *= Math.pow(0.90, upgrades.queenHpLevel || 0);
-  }
+  const rawArmorLvl = upgrades.globalArmorLevel || 0;
+  const armorLvl =
+    caste === 'temp_guard'
+      ? Math.min(DEFENSE_GUARD_MAX_UPGRADE_LEVEL, rawArmorLvl)
+      : rawArmorLvl;
+  const reduction = Math.pow(0.88, armorLvl);
   return Math.max(1, Math.round(rawDamage * reduction));
+}
+
+export function calculateUnitRegenPerSec(caste: AntCaste, upgrades: UpgradesState): number {
+  const lvl = upgrades.unitRegenLevel || 0;
+  if (lvl <= 0) return 0;
+  if (caste === 'queen') return lvl * 4;
+  if (caste === 'titan') return lvl * 3;
+  return lvl * 1.5;
 }
 
 export function calculateQueenEnergyRegen(upgrades: UpgradesState): number {

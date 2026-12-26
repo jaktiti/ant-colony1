@@ -5,13 +5,18 @@
 
 class SoundSystem {
   private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
   private isMuted: boolean = false;
+  private masterVolume: number = 0.8;
 
   private initCtx() {
     if (!this.ctx && typeof window !== 'undefined') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (AudioCtx) {
         this.ctx = new AudioCtx();
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = this.isMuted ? 0 : this.masterVolume;
+        this.masterGain.connect(this.ctx.destination);
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
@@ -19,8 +24,26 @@ class SoundSystem {
     }
   }
 
+  private getOutputNode(): AudioNode {
+    return this.masterGain || this.ctx!.destination;
+  }
+
+  public setMasterVolume(volume: number) {
+    this.masterVolume = Math.max(0, Math.min(1, Number.isFinite(volume) ? volume : 0.8));
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : this.masterVolume, this.ctx.currentTime);
+    }
+  }
+
+  public getMasterVolume(): number {
+    return this.masterVolume;
+  }
+
   public setMuted(muted: boolean) {
     this.isMuted = muted;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setValueAtTime(this.isMuted ? 0 : this.masterVolume, this.ctx.currentTime);
+    }
   }
 
   public getMuted(): boolean {
@@ -28,7 +51,7 @@ class SoundSystem {
   }
 
   public toggleMute(): boolean {
-    this.isMuted = !this.isMuted;
+    this.setMuted(!this.isMuted);
     return this.isMuted;
   }
 
@@ -52,7 +75,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.08);
@@ -78,7 +101,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.06);
@@ -113,7 +136,7 @@ class SoundSystem {
 
     noise.connect(filter);
     filter.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     noise.start(now);
   }
@@ -138,7 +161,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.1);
@@ -164,7 +187,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.07);
@@ -190,7 +213,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.12);
@@ -223,7 +246,7 @@ class SoundSystem {
 
     osc1.connect(gain);
     osc2.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc1.start(now);
     osc2.start(now);
@@ -251,7 +274,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + (isBoss ? 0.35 : 0.15));
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + (isBoss ? 0.35 : 0.15));
@@ -278,7 +301,7 @@ class SoundSystem {
     gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
 
     osc.connect(gain);
-    gain.connect(this.ctx.destination);
+    gain.connect(this.getOutputNode());
 
     osc.start(now);
     osc.stop(now + 0.36);
@@ -306,7 +329,7 @@ class SoundSystem {
       gain.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.18);
 
       osc.connect(gain);
-      gain.connect(this.ctx!.destination);
+      gain.connect(this.getOutputNode());
 
       osc.start(noteTime);
       osc.stop(noteTime + 0.18);
@@ -335,7 +358,7 @@ class SoundSystem {
       gain.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.4);
 
       osc.connect(gain);
-      gain.connect(this.ctx!.destination);
+      gain.connect(this.getOutputNode());
 
       osc.start(noteTime);
       osc.stop(noteTime + 0.4);
@@ -364,7 +387,7 @@ class SoundSystem {
       gain.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.35);
 
       osc.connect(gain);
-      gain.connect(this.ctx!.destination);
+      gain.connect(this.getOutputNode());
 
       osc.start(noteTime);
       osc.stop(noteTime + 0.35);

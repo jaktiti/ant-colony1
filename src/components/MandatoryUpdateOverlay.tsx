@@ -34,6 +34,7 @@ import {
   isBlockingUpdateState,
   resolvePreviewUpdateState,
 } from '../game/desktopUpdater';
+import { FantasyButton } from './FantasyButton';
 
 interface MandatoryUpdateOverlayProps {
   onBlockingChange?: (isBlocking: boolean) => void;
@@ -332,7 +333,7 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
       data-testid="mandatory-update-overlay"
       className="fixed inset-0 z-[100] flex items-center justify-center bg-[#070504]/96 safe-top safe-bottom safe-left safe-right p-4 select-none overflow-y-auto"
     >
-      <div className="w-full max-w-lg rounded-xl bg-[#110c09] border border-amber-700/70 shadow-[0_28px_80px_rgba(0,0,0,0.92)] overflow-hidden">
+      <div className="df-panel w-full max-w-lg rounded-xl overflow-hidden">
         {/* Header */}
         <div className="px-5 sm:px-6 py-4 bg-gradient-to-r from-amber-950/75 via-[#18100b] to-amber-950/55 border-b border-amber-800/60 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -467,14 +468,15 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
               )}
 
               {updateState.status === 'available' ? (
-                <button
-                  type="button"
+                <FantasyButton
+                  variant="gold"
+                  size="lg"
+                  icon={<Download className="w-4 h-4" />}
                   onClick={handleStartManualDownload}
-                  className="w-full min-h-[46px] py-3 px-4 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(245,158,11,0.35)] transition-colors"
+                  className="w-full"
                 >
-                  <Download className="w-4 h-4" />
-                  <span>Télécharger la v{updateState.latestVersion}</span>
-                </button>
+                  Télécharger la v{updateState.latestVersion}
+                </FantasyButton>
               ) : (
                 <p className="text-[11px] font-mono text-stone-400">
                   {isAndroidUi
@@ -501,23 +503,25 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
                 </div>
               </div>
 
-              <button
-                type="button"
+              <FantasyButton
+                variant="gold"
+                size="lg"
+                icon={<Settings className="w-4 h-4" />}
                 onClick={handleOpenAndroidSettings}
-                className="w-full min-h-[48px] py-3 px-4 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(245,158,11,0.35)] transition-colors"
+                className="w-full"
               >
-                <Settings className="w-4 h-4" />
-                <span>Ouvrir les paramètres Android</span>
-              </button>
+                Ouvrir les paramètres Android
+              </FantasyButton>
 
-              <button
-                type="button"
+              <FantasyButton
+                variant="iron"
+                size="md"
+                icon={<CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
                 onClick={handleInstallNow}
-                className="w-full min-h-[42px] py-2.5 px-4 rounded-lg bg-stone-900 hover:bg-stone-800 border border-amber-800/60 text-amber-200 font-semibold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                className="w-full"
               >
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                <span>Installer maintenant</span>
-              </button>
+                Installer maintenant
+              </FantasyButton>
             </div>
           )}
 
@@ -544,14 +548,15 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
                 </div>
               )}
 
-              <button
-                type="button"
+              <FantasyButton
+                variant="gold"
+                size="lg"
+                icon={<RefreshCw className="w-4 h-4" />}
                 onClick={handleInstallNow}
-                className="w-full min-h-[48px] py-3 px-4 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(245,158,11,0.35)] transition-colors"
+                className="w-full"
               >
-                <RefreshCw className="w-4 h-4" />
-                <span>Installer et redémarrer maintenant</span>
-              </button>
+                Installer et redémarrer
+              </FantasyButton>
             </div>
           )}
 
@@ -576,14 +581,15 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
 
               {isAndroidUi && (
                 <>
-                  <button
-                    type="button"
+                  <FantasyButton
+                    variant="emerald"
+                    size="lg"
+                    icon={<Download className="w-4 h-4" />}
                     onClick={handleInstallNow}
-                    className="w-full min-h-[48px] py-3 px-4 rounded-lg bg-gradient-to-r from-emerald-500 to-amber-500 hover:from-emerald-400 hover:to-amber-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(16,185,129,0.3)] transition-colors"
+                    className="w-full"
                   >
-                    <Download className="w-4 h-4" />
-                    <span>Relancer l’installateur Android</span>
-                  </button>
+                    Relancer l’installateur Android
+                  </FantasyButton>
 
                   {updateState.downloadUrl && (
                     <div className="flex items-center justify-between gap-2 pt-1">
@@ -626,20 +632,21 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
               )}
 
               {nativeAndroidAvailable ? (
-                <button
-                  type="button"
+                <FantasyButton
+                  variant="emerald"
+                  size="lg"
+                  icon={<Download className="w-4 h-4" />}
                   onClick={handleStartManualDownload}
-                  className="w-full min-h-[48px] py-3 px-4 rounded-lg bg-gradient-to-r from-emerald-500 to-amber-500 hover:from-emerald-400 hover:to-amber-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(16,185,129,0.3)] transition-colors"
+                  className="w-full"
                 >
-                  <Download className="w-4 h-4" />
-                  <span>Télécharger et installer la v{updateState.latestVersion}</span>
-                </button>
+                  Télécharger et installer la v{updateState.latestVersion}
+                </FantasyButton>
               ) : (
                 <a
                   href={updateState.downloadUrl || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="w-full min-h-[48px] py-3 px-4 rounded-lg bg-gradient-to-r from-emerald-500 to-amber-500 hover:from-emerald-400 hover:to-amber-400 text-stone-950 font-bold text-sm tracking-wide flex items-center justify-center gap-2 cursor-pointer shadow-[0_10px_28px_rgba(16,185,129,0.3)] transition-colors"
+                  className="df-btn df-btn-emerald w-full min-h-[48px] py-3 px-4 font-display font-bold text-sm tracking-[0.09em] uppercase flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                   <span>Télécharger la v{updateState.latestVersion} (.apk)</span>
@@ -683,23 +690,25 @@ export const MandatoryUpdateOverlay: React.FC<MandatoryUpdateOverlayProps> = ({
               </div>
 
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                <button
-                  type="button"
-                  onClick={handleRetry}
+                <FantasyButton
+                  variant="gold"
+                  size="sm"
                   disabled={isRetrying}
-                  className="flex-1 min-h-[44px] py-2.5 px-4 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-stone-950 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  icon={<RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />}
+                  onClick={handleRetry}
+                  className="flex-1"
                 >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
-                  <span>{isRetrying ? 'Vérification…' : 'Réessayer'}</span>
-                </button>
-                <button
-                  type="button"
+                  {isRetrying ? 'Vérification…' : 'Réessayer'}
+                </FantasyButton>
+                <FantasyButton
+                  variant="iron"
+                  size="sm"
+                  icon={<WifiOff className="w-3.5 h-3.5 text-amber-400" />}
                   onClick={() => setOfflineBypass(true)}
-                  className="flex-1 min-h-[44px] py-2.5 px-4 rounded-lg bg-stone-800 hover:bg-stone-700 border border-amber-700/60 text-amber-200 font-bold text-xs uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  className="flex-1"
                 >
-                  <WifiOff className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Continuer hors-ligne</span>
-                </button>
+                  Continuer hors-ligne
+                </FantasyButton>
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-1">

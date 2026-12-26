@@ -4,75 +4,74 @@
  */
 
 import React from 'react';
-import { Play, RotateCcw, Home, HelpCircle } from 'lucide-react';
+import { Play, RotateCcw, Home, Settings } from 'lucide-react';
+import { FantasyButton } from './FantasyButton';
 
 interface PauseModalProps {
   onResume: () => void;
+  onOpenSettings: () => void;
   onRestart: () => void;
   onReturnTitle: () => void;
 }
 
 export const PauseModal: React.FC<PauseModalProps> = ({
   onResume,
+  onOpenSettings,
   onRestart,
   onReturnTitle,
 }) => {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 select-none p-4">
-      <div className="w-full max-w-md bg-neutral-950 border-2 border-amber-800 rounded-lg shadow-2xl p-6 text-amber-50">
-        <h2 className="text-2xl font-black tracking-wider uppercase text-center text-amber-400 mb-2">
-          PARTIE EN PAUSE
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/82 select-none p-4">
+      <div className="df-panel w-full max-w-md rounded-xl p-6 text-amber-50">
+        <h2 className="font-display text-2xl font-black tracking-[0.1em] uppercase text-center text-amber-200 mb-1.5">
+          Partie en pause
         </h2>
-        <p className="text-xs font-mono text-center text-neutral-400 mb-6">
+        <p className="text-xs font-mono text-center text-stone-400 mb-6">
           La fourmilière attend vos ordres.
         </p>
 
-        {/* Action Buttons */}
-        <div className="flex flex-col gap-3 mb-6">
-          <button
+        {/* Dark Fantasy Forged Action Buttons */}
+        <div className="flex flex-col gap-3">
+          <FantasyButton
+            variant="gold"
+            size="lg"
+            icon={<Play className="w-4 h-4 fill-current" />}
             onClick={onResume}
-            className="w-full py-3 bg-gradient-to-r from-amber-600 to-amber-500 hover:from-amber-500 hover:to-amber-400 text-neutral-950 font-black tracking-wider uppercase rounded text-sm flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+            className="w-full"
           >
-            <Play className="w-4 h-4 fill-current" />
-            <span>Reprendre la partie</span>
-          </button>
+            Reprendre la partie
+          </FantasyButton>
 
-          <button
+          <FantasyButton
+            variant="iron"
+            size="md"
+            data-testid="pause-settings-btn"
+            icon={<Settings className="w-4 h-4" />}
+            onClick={onOpenSettings}
+            className="w-full"
+          >
+            Paramètres
+          </FantasyButton>
+
+          <FantasyButton
+            variant="iron"
+            size="md"
+            icon={<RotateCcw className="w-4 h-4" />}
             onClick={onRestart}
-            className="w-full py-2.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-200 font-bold uppercase rounded text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="w-full"
           >
-            <RotateCcw className="w-4 h-4" />
-            <span>Recommencer la mission</span>
-          </button>
+            Recommencer la mission
+          </FantasyButton>
 
-          <button
+          <FantasyButton
+            variant="iron"
+            size="sm"
+            icon={<Home className="w-4 h-4" />}
             onClick={onReturnTitle}
-            className="w-full py-2.5 bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-400 hover:text-neutral-200 font-bold uppercase rounded text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            className="w-full"
           >
-            <Home className="w-4 h-4" />
-            <span>Retour au menu principal</span>
-          </button>
-        </div>
-
-        {/* Controls Quick Reference */}
-        <div className="p-3 bg-neutral-900/60 border border-neutral-800 rounded text-xs font-mono text-neutral-400">
-          <div className="flex items-center gap-1.5 text-amber-400 font-bold mb-2">
-            <HelpCircle className="w-3.5 h-3.5" />
-            <span>Commandes de Jeu :</span>
-          </div>
-          <div className="text-[11px] text-amber-300/90 mb-2 font-sans">
-            📱 <strong>Mobile & Tactile :</strong> 1 doigt pour donner un ordre / creuser un mur · 2 doigts pour naviguer & pincer pour zoomer · Boutons d'actions rapides sur le côté.
-          </div>
-          <div className="grid grid-cols-2 gap-1 text-[11px] text-neutral-400">
-            <div><span className="text-neutral-200">[Q]</span> Ouvrière (20 N)</div>
-            <div><span className="text-neutral-200">[W]</span> Soldat (45 N)</div>
-            <div><span className="text-neutral-200">[E]</span> Cracheuse (55 N)</div>
-            <div><span className="text-neutral-200">[R]</span> Titan (110 N)</div>
-            <div><span className="text-neutral-200">[D]</span> Coup Mur Reine</div>
-            <div><span className="text-neutral-200">[A]</span> Toute l'armée</div>
-            <div><span className="text-neutral-200">[Espace]</span> Centrer Reine</div>
-            <div><span className="text-neutral-200">[T]</span> Évolutions</div>
-          </div>
+            Retour au menu principal
+          </FantasyButton>
         </div>
       </div>
     </div>
