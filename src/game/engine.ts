@@ -426,6 +426,10 @@ export class AntColonyEngine {
     this.fogManager = new FogOfWarManager(this.mapCols, this.mapRows, this.worldWidth, this.worldHeight, TILE_SIZE);
     this.fogManager.isEnabled = this.settings.fogOfWarDefault;
     this.fogManager.setLineOfSightChecker((x1, y1, x2, y2) => this.hasVisionLineOfSight(x1, y1, x2, y2));
+    this.fogManager.setTileBlockedChecker((col, row) => {
+      const tile = this.getTile(col, row);
+      return !tile || tile.blocked;
+    });
 
     // Enforce user strict condition: "la seule condition c'est qu'il y ait une zone vide au centre"
     const halfGrid = Math.floor(this.mapCols / 2);
@@ -565,6 +569,10 @@ export class AntColonyEngine {
     if (this.fogManager) {
       this.fogManager.init(this.mapCols, this.mapRows, this.worldWidth, this.worldHeight, TILE_SIZE);
       this.fogManager.setLineOfSightChecker((x1, y1, x2, y2) => this.hasVisionLineOfSight(x1, y1, x2, y2));
+      this.fogManager.setTileBlockedChecker((col, row) => {
+        const tile = this.getTile(col, row);
+        return !tile || tile.blocked;
+      });
     }
 
     this.centerOn(this.worldWidth / 2, this.worldHeight / 2);
@@ -4614,10 +4622,10 @@ export class AntColonyEngine {
       }
     }
 
-    // Classic RTS Fog of War update throttled to ~10 Hz (plus instant refresh on wall break / fog toggle)
+    // Classic RTS Fog of War update at ~20 Hz (plus instant refresh on wall break / build / fog toggle)
     if (this.fogManager) {
       this.fogUpdateTimer += dt;
-      if (this.fogDirty || this.fogUpdateTimer >= 0.1) {
+      if (this.fogDirty || this.fogUpdateTimer >= 0.05) {
         this.fogUpdateTimer = 0;
         this.fogDirty = false;
         this.fogManager.update(
@@ -7760,8 +7768,10 @@ export class AntColonyEngine {
 
         const tile = this.getTileAtWorld(checkX, checkY);
         if (!tile || tile.blocked) {
-          hitX = checkX;
-          hitY = checkY;
+          // Reveal the front face of the first bordering wall without penetrating behind it
+          const revealDist = Math.min(maxRadius, dist + 20);
+          hitX = originX + cosA * revealDist;
+          hitY = originY + sinA * revealDist;
           break;
         }
       }
@@ -7784,13 +7794,13 @@ export class AntColonyEngine {
       if (ant.hp <= 0) continue;
       if (ant.team && ant.team !== this.playerTeam) continue;
 
-      let radius = 220;
+      let radius = 240;
       if (ant.caste === 'queen') radius = 300;
-      else if (ant.caste === 'worker') radius = 200;
-      else if (ant.caste === 'soldier') radius = 260;
-      else if (ant.caste === 'spitter') radius = 280;
-      else if (ant.caste === 'titan') radius = 320;
-      else if (ant.caste === 'temp_guard') radius = 240;
+      else if (ant.caste === 'worker') radius = 240;
+      else if (ant.caste === 'soldier') radius = 280;
+      else if (ant.caste === 'spitter') radius = 300;
+      else if (ant.caste === 'titan') radius = 340;
+      else if (ant.caste === 'temp_guard') radius = 260;
 
       sources.push({ x: ant.x, y: ant.y, radius });
     }
@@ -7800,9 +7810,10 @@ export class AntColonyEngine {
       if (b.hp <= 0) continue;
       if (b.team && b.team !== this.playerTeam) continue;
 
-      let radius = 200;
-      if (b.type === 'turret') radius = 300;
-      else if (b.type === 'defense_nest') radius = 250;
+      let radius = 240;
+      if (b.type === 'turret') radius = 320;
+      else if (b.type === 'defense_nest') radius = 280;
+      else if (b.type === 'support_bastion') radius = 260;
 
       sources.push({ x: b.worldX, y: b.worldY, radius });
     }
@@ -7812,7 +7823,9 @@ export class AntColonyEngine {
 
   /**
    * Checks if there is an unobstructed line of sight between two points,
-   * testing whether intermediate cavern wall/obstacle blocks sight.
+   * testing whether any intermediate cavern wall/obstacle blocks sight.
+   * A solid wall at the destination tile itself stays visible (its face can be seen),
+   * while anything behind that wall is strictly occluded.
    */
   public hasVisionLineOfSight(x1: number, y1: number, x2: number, y2: number): boolean {
     const dx = x2 - x1;
@@ -7820,16 +7833,23 @@ export class AntColonyEngine {
     const dist = Math.hypot(dx, dy);
     if (dist < 12) return true;
 
+    const destCol = Math.floor(x2 / TILE_SIZE);
+    const destRow = Math.floor(y2 / TILE_SIZE);
     const stepSize = 12;
     const steps = Math.floor(dist / stepSize);
     const cosA = dx / dist;
     const sinA = dy / dist;
 
-    // Check intermediate points (exclude the endpoints to prevent edge false positives)
+    // Check intermediate points (exclude the destination tile itself so visible wall faces reveal cleanly)
     for (let i = 1; i < steps; i++) {
       const checkX = x1 + cosA * (i * stepSize);
       const checkY = y1 + sinA * (i * stepSize);
-      const tile = this.getTileAtWorld(checkX, checkY);
+      const col = Math.floor(checkX / TILE_SIZE);
+      const row = Math.floor(checkY / TILE_SIZE);
+      if (col === destCol && row === destRow) {
+        break;
+      }
+      const tile = this.getTile(col, row);
       if (!tile || tile.blocked) {
         return false;
       }

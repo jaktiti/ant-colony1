@@ -218,4 +218,74 @@ test('FogOfWarManager caches O(1) tile state and bumps fogVersion only when visi
   assert.ok(manager.fogVersion > v1, 'invalidateExplorationCache must bump fogVersion');
 });
 
+test('Bordering cavern wall faces reveal cleanly while tiles behind solid walls stay strictly occluded', () => {
+  const engine = createTestEngine();
+  const queen = engine.ants.find((a) => a.caste === 'queen' && a.team === 'red')!;
+  const qCol = Math.floor(queen.x / TILE_SIZE);
+  const qRow = Math.floor(queen.y / TILE_SIZE);
+
+  // Isolate Queen as the sole vision source centered on (qCol, qRow)
+  engine.ants = [queen];
+  engine.buildings = [];
+  queen.x = qCol * TILE_SIZE + TILE_SIZE * 0.5;
+  queen.y = qRow * TILE_SIZE + TILE_SIZE * 0.5;
+
+  // Build a vertical solid wall curtain 1 tile to the east of the Queen (wallCol = qCol + 1)
+  const wallCol = qCol + 1;
+  for (let dr = -4; dr <= 4; dr++) {
+    const wt = engine.getTile(wallCol, qRow + dr);
+    if (wt) {
+      wt.blocked = true;
+      wt.type = 'wall_rock';
+    }
+  }
+  // Ensure the tile directly behind the wall (wallCol + 1, qRow) is open
+  const behindTile = engine.getTile(wallCol + 1, qRow);
+  if (behindTile) {
+    behindTile.blocked = false;
+    behindTile.type = 'cleared';
+  }
+
+  // Re-initialize FogOfWarManager cleanly and run a fresh fog update
+  engine.fogManager.init(engine.mapCols, engine.mapRows, engine.worldWidth, engine.worldHeight, TILE_SIZE);
+  engine.fogManager.setLineOfSightChecker((x1, y1, x2, y2) => engine.hasVisionLineOfSight(x1, y1, x2, y2));
+  engine.fogManager.setTileBlockedChecker((c, r) => {
+    const t = engine.getTile(c, r);
+    return !t || t.blocked;
+  });
+  engine.fogManager.update(
+    engine.getPlayerVisionSources(),
+    (ox, oy, r, rays) => engine.getVisionPolygon(ox, oy, r, rays)
+  );
+
+  // 1. LOS to the front face of the bordering wall itself must be true
+  const wallCenterX = wallCol * TILE_SIZE + TILE_SIZE * 0.5;
+  const wallCenterY = qRow * TILE_SIZE + TILE_SIZE * 0.5;
+  assert.equal(
+    engine.hasVisionLineOfSight(queen.x, queen.y, wallCenterX, wallCenterY),
+    true,
+    'Front face of a bordering wall tile must be in line of sight'
+  );
+
+  // 2. Bordering wall tile itself must be VISIBLE in the fog grid
+  assert.equal(
+    engine.fogManager.getTileFogState(wallCol, qRow),
+    FogState.VISIBLE,
+    'Bordering solid wall adjacent to visible open corridor must be revealed as VISIBLE'
+  );
+
+  // 3. Open tile directly BEHIND the solid wall curtain must remain strictly UNEXPLORED
+  const behindCenterX = (wallCol + 1) * TILE_SIZE + TILE_SIZE * 0.5;
+  assert.equal(
+    engine.hasVisionLineOfSight(queen.x, queen.y, behindCenterX, wallCenterY),
+    false,
+    'Line of sight must remain blocked behind the solid wall curtain'
+  );
+  assert.equal(
+    engine.fogManager.getTileFogState(wallCol + 1, qRow),
+    FogState.UNEXPLORED,
+    'Tile behind solid wall curtain must stay strictly UNEXPLORED'
+  );
+});
+
 

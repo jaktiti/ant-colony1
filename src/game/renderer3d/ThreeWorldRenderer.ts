@@ -156,15 +156,22 @@ export class ThreeWorldRenderer {
   private lastTerrainSignature = '';
   private lastMucusSignature = '';
 
-  // 3D Fog of War overlay plane (uses pre-baked radial brushes + O(1) visibleGrid + dirty version check)
-  private fogPlane: THREE.Mesh | null = null;
+  // World-space XZ Fog of War texture & shared shader uniforms (zero parallax, exact 1:1 tile alignment)
   private fogCanvas: HTMLCanvasElement | null = null;
   private fogCtx: CanvasRenderingContext2D | null = null;
+  private fogMaskCanvas: HTMLCanvasElement | null = null;
+  private fogMaskCtx: CanvasRenderingContext2D | null = null;
   private fogTexture: THREE.CanvasTexture | null = null;
   private fogVisibleBrush: HTMLCanvasElement | null = null;
   private fogExploredBrush: HTMLCanvasElement | null = null;
+  private fogShaderUniforms: {
+    uFowMap: { value: THREE.Texture | null };
+    uFowWorldSize: { value: THREE.Vector2 };
+    uFowEnabled: { value: number };
+  };
   private lastFogVersion = -1;
-  private fogUpdateAccumulator = 1.0;
+  private fogMapCols = 0;
+  private fogMapRows = 0;
 
   // Dynamic pooled entity maps & reusable per-frame ID sets (zero per-frame Set GC allocations)
   private readonly antRigs = new Map<string, AnimatedAntRig>();
@@ -291,52 +298,65 @@ export class ThreeWorldRenderer {
     this.textures = createProceduralTexturePack(maxAniso);
     this.models = new ColonyModelLibrary(this.textures.contactShadow);
 
+    // Initialize world-space Fog of War texture & shared uniforms BEFORE creating terrain materials
+    this.fogShaderUniforms = {
+      uFowMap: { value: null },
+      uFowWorldSize: { value: new THREE.Vector2(Math.max(1, worldWidth), Math.max(1, worldHeight)) },
+      uFowEnabled: { value: 1.0 },
+    };
+    this.initFogOfWarTexture(worldWidth, worldHeight, mapCols, mapRows);
+
     // Pre-create reusable wall & mucus geometries and PBR materials ONCE (prevents leaks & shader stalls)
     this.dirtWallGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.62, TILE_SIZE * 0.72, 30, 4));
     this.dirtWallGeo.rotateY(Math.PI * 0.25);
     this.dirtWallMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.dirtWallAlbedo,
-        bumpMap: this.textures.dirtWallBump,
-        bumpScale: 4.5,
-        roughness: 0.86,
-        metalness: 0.04,
-      })
+      this.applyWorldFogShader(
+        new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: this.textures.dirtWallAlbedo,
+          bumpMap: this.textures.dirtWallBump,
+          bumpScale: 4.5,
+          roughness: 0.86,
+          metalness: 0.04,
+        })
+      )
     );
 
     this.rockWallGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.58, TILE_SIZE * 0.72, 40, 6));
     this.rockWallMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.rockWallAlbedo,
-        bumpMap: this.textures.rockWallBump,
-        bumpScale: 6.5,
-        roughness: 0.74,
-        metalness: 0.16,
-      })
+      this.applyWorldFogShader(
+        new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: this.textures.rockWallAlbedo,
+          bumpMap: this.textures.rockWallBump,
+          bumpScale: 6.5,
+          roughness: 0.74,
+          metalness: 0.16,
+        })
+      )
     );
 
     this.mucusGeo = this.trackGeo(new THREE.CylinderGeometry(TILE_SIZE * 0.64, TILE_SIZE * 0.68, 2.2, 10));
     this.mucusMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.mucusAlbedo,
-        bumpMap: this.textures.mucusBump,
-        bumpScale: 2.2,
-        emissive: 0x3b0764,
-        emissiveIntensity: 0.42,
-        roughness: 0.28,
-        metalness: 0.12,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-        polygonOffsetUnits: -1,
-      })
+      this.applyWorldFogShader(
+        new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: this.textures.mucusAlbedo,
+          bumpMap: this.textures.mucusBump,
+          bumpScale: 2.2,
+          emissive: 0x3b0764,
+          emissiveIntensity: 0.42,
+          roughness: 0.28,
+          metalness: 0.12,
+          polygonOffset: true,
+          polygonOffsetFactor: -1,
+          polygonOffsetUnits: -1,
+        })
+      )
     );
 
-    // Build subterranean cavern floor & natural perimeter cliffs
+    // Build subterranean cavern floor & natural perimeter cliffs (all world-space fog shaded)
     this.initCavernFloorAndCliffs(worldWidth, worldHeight);
-    this.initFogOfWarPlane(worldWidth, worldHeight, mapCols, mapRows);
 
     // Instanced VFX: Projectiles, Particles, Beacons
     const projGeo = this.trackGeo(new THREE.OctahedronGeometry(5.5, 0));
@@ -472,31 +492,35 @@ export class ThreeWorldRenderer {
     const floorGeo = this.trackGeo(new THREE.PlaneGeometry(totalW, totalH, 1, 1));
     floorGeo.rotateX(-Math.PI / 2);
     const floorMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        map: this.textures.floorAlbedo,
-        bumpMap: this.textures.floorBump,
-        bumpScale: 4.5,
-        roughness: 0.9,
-        metalness: 0.04,
-      })
+      this.applyWorldFogShader(
+        new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          map: this.textures.floorAlbedo,
+          bumpMap: this.textures.floorBump,
+          bumpScale: 4.5,
+          roughness: 0.9,
+          metalness: 0.04,
+        })
+      )
     );
     this.floorMesh = new THREE.Mesh(floorGeo, floorMat);
     this.floorMesh.position.set(worldWidth * 0.5, 0, worldHeight * 0.5);
     this.floorMesh.receiveShadow = true;
     this.scene.add(this.floorMesh);
 
-    // Outer natural basalt canyon perimeter ring framing the map smoothly below fog altitude
+    // Outer natural basalt canyon perimeter ring framing the map smoothly
     const cliffGeo = this.trackGeo(new THREE.DodecahedronGeometry(62, 0));
     const cliffMat = this.trackMat(
-      new THREE.MeshStandardMaterial({
-        color: 0x1a1c24,
-        map: this.textures.rockWallAlbedo,
-        bumpMap: this.textures.rockWallBump,
-        bumpScale: 5,
-        roughness: 0.9,
-        metalness: 0.08,
-      })
+      this.applyWorldFogShader(
+        new THREE.MeshStandardMaterial({
+          color: 0x1a1c24,
+          map: this.textures.rockWallAlbedo,
+          bumpMap: this.textures.rockWallBump,
+          bumpScale: 5,
+          roughness: 0.9,
+          metalness: 0.08,
+        })
+      )
     );
     const step = 140;
     const positions: Array<[number, number, number]> = [];
@@ -522,6 +546,70 @@ export class ThreeWorldRenderer {
     this.scene.add(this.outerCliffMesh);
   }
 
+  /**
+   * Injects exact world-space XZ Fog of War sampling directly into a terrain MeshStandardMaterial.
+   * Because every floor, wall, mucus and cliff fragment samples the fog texture at its exact
+   * (worldX, worldZ) coordinate, there is ZERO perspective parallax drift at any camera angle
+   * or aspect ratio (desktop or mobile portrait), and player buildings/units are never covered
+   * by an elevated fog plane.
+   */
+  private applyWorldFogShader<T extends THREE.MeshStandardMaterial>(mat: T): T {
+    const uniforms = this.fogShaderUniforms;
+    mat.customProgramCacheKey = () => 'ant_colony_world_fow_v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uFowMap = uniforms.uFowMap;
+      shader.uniforms.uFowWorldSize = uniforms.uFowWorldSize;
+      shader.uniforms.uFowEnabled = uniforms.uFowEnabled;
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying vec3 vFowWorldPos;`
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+          vec4 fowWorldPos = vec4( transformed, 1.0 );
+          #ifdef USE_BATCHING
+            fowWorldPos = batchingMatrix * fowWorldPos;
+          #endif
+          #ifdef USE_INSTANCING
+            fowWorldPos = instanceMatrix * fowWorldPos;
+          #endif
+          fowWorldPos = modelMatrix * fowWorldPos;
+          vFowWorldPos = fowWorldPos.xyz;`
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform sampler2D uFowMap;
+          uniform vec2 uFowWorldSize;
+          uniform float uFowEnabled;
+          varying vec3 vFowWorldPos;`
+        )
+        .replace(
+          '#include <fog_fragment>',
+          `#include <fog_fragment>
+          if ( uFowEnabled > 0.5 ) {
+            vec2 fowUv = vec2(
+              vFowWorldPos.x / uFowWorldSize.x,
+              1.0 - ( vFowWorldPos.z / uFowWorldSize.y )
+            );
+            float fowAlpha = 0.96;
+            if ( fowUv.x >= 0.0 && fowUv.x <= 1.0 && fowUv.y >= 0.0 && fowUv.y <= 1.0 ) {
+              fowAlpha = texture2D( uFowMap, fowUv ).a;
+            }
+            vec3 fowColor = vec3( 0.014, 0.011, 0.022 );
+            gl_FragColor.rgb = mix( gl_FragColor.rgb, fowColor, clamp( fowAlpha, 0.0, 0.96 ) );
+          }`
+        );
+    };
+    return mat;
+  }
+
   private createFogRadialBrush(radius: number, stops: Array<[number, string]>): HTMLCanvasElement {
     const size = Math.ceil(radius * 2) + 2;
     const c = document.createElement('canvas');
@@ -529,7 +617,7 @@ export class ThreeWorldRenderer {
     c.height = size;
     const gCtx = c.getContext('2d')!;
     const half = size * 0.5;
-    const grad = gCtx.createRadialGradient(half, half, 1.4, half, half, radius);
+    const grad = gCtx.createRadialGradient(half, half, 1.5, half, half, radius);
     for (const [offset, color] of stops) {
       grad.addColorStop(offset, color);
     }
@@ -540,47 +628,55 @@ export class ThreeWorldRenderer {
     return c;
   }
 
-  private initFogOfWarPlane(worldWidth: number, worldHeight: number, mapCols: number, mapRows: number) {
-    const texW = mapCols * 4;
-    const texH = mapRows * 4;
-    this.fogCanvas = document.createElement('canvas');
+  private initFogOfWarTexture(worldWidth: number, worldHeight: number, mapCols: number, mapRows: number) {
+    const pxPerTile = 8;
+    const texW = Math.max(8, mapCols * pxPerTile);
+    const texH = Math.max(8, mapRows * pxPerTile);
+    this.fogMapCols = mapCols;
+    this.fogMapRows = mapRows;
+
+    if (!this.fogCanvas) {
+      this.fogCanvas = document.createElement('canvas');
+    }
     this.fogCanvas.width = texW;
     this.fogCanvas.height = texH;
     this.fogCtx = this.fogCanvas.getContext('2d')!;
-    this.fogCtx.clearRect(0, 0, texW, texH);
+    this.fogCtx.fillStyle = 'rgba(0, 0, 0, 0.96)';
+    this.fogCtx.fillRect(0, 0, texW, texH);
 
-    // Pre-bake radial brushes ONCE (eliminates thousands of createRadialGradient calls per frame!)
-    this.fogVisibleBrush = this.createFogRadialBrush(5.6, [
+    if (!this.fogMaskCanvas) {
+      this.fogMaskCanvas = document.createElement('canvas');
+    }
+    this.fogMaskCanvas.width = texW;
+    this.fogMaskCanvas.height = texH;
+    this.fogMaskCtx = this.fogMaskCanvas.getContext('2d')!;
+
+    // Pre-bake smooth radial brushes ONCE on 8px/tile grid
+    this.fogVisibleBrush = this.createFogRadialBrush(11.5, [
       [0, 'rgba(0, 0, 0, 1)'],
-      [0.65, 'rgba(0, 0, 0, 0.95)'],
+      [0.62, 'rgba(0, 0, 0, 0.98)'],
+      [0.86, 'rgba(0, 0, 0, 0.45)'],
       [1, 'rgba(0, 0, 0, 0)'],
     ]);
-    this.fogExploredBrush = this.createFogRadialBrush(4.6, [
-      [0, 'rgba(0, 0, 0, 0.48)'],
+    this.fogExploredBrush = this.createFogRadialBrush(10.5, [
+      [0, 'rgba(0, 0, 0, 1)'],
+      [0.64, 'rgba(0, 0, 0, 0.92)'],
       [1, 'rgba(0, 0, 0, 0)'],
     ]);
     this.lastFogVersion = -1;
 
+    if (this.fogTexture) {
+      this.fogTexture.dispose();
+    }
     this.fogTexture = new THREE.CanvasTexture(this.fogCanvas);
     this.fogTexture.minFilter = THREE.LinearFilter;
     this.fogTexture.magFilter = THREE.LinearFilter;
     this.fogTexture.wrapS = THREE.ClampToEdgeWrapping;
     this.fogTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.fogTexture.generateMipmaps = false;
 
-    const fogGeo = this.trackGeo(new THREE.PlaneGeometry(worldWidth + 240, worldHeight + 240, 1, 1));
-    fogGeo.rotateX(-Math.PI / 2);
-    const fogMat = this.trackMat(
-      new THREE.MeshBasicMaterial({
-        map: this.fogTexture,
-        transparent: true,
-        opacity: 1.0,
-        depthWrite: false,
-      })
-    );
-    this.fogPlane = new THREE.Mesh(fogGeo, fogMat);
-    this.fogPlane.position.set(worldWidth * 0.5, 44, worldHeight * 0.5);
-    this.fogPlane.renderOrder = 25;
-    this.scene.add(this.fogPlane);
+    this.fogShaderUniforms.uFowMap.value = this.fogTexture;
+    this.fogShaderUniforms.uFowWorldSize.value.set(Math.max(1, worldWidth), Math.max(1, worldHeight));
   }
 
   public getCameraViewPreset(): CameraViewPreset {
@@ -876,23 +972,25 @@ export class ThreeWorldRenderer {
   }
 
   private syncFogOfWar(snap: WorldSyncSnapshot) {
-    if (!this.fogPlane || !this.fogCtx || !this.fogTexture || !this.fogCanvas) return;
-    this.fogPlane.visible = snap.isFogOfWarEnabled;
+    this.fogShaderUniforms.uFowEnabled.value = snap.isFogOfWarEnabled ? 1.0 : 0.0;
+    this.fogShaderUniforms.uFowWorldSize.value.set(Math.max(1, snap.worldWidth), Math.max(1, snap.worldHeight));
     if (!snap.isFogOfWarEnabled) return;
 
-    this.fogUpdateAccumulator += snap.dt;
-    if (this.fogUpdateAccumulator < 0.1 && this.lastFogVersion === snap.fogManager.fogVersion) {
-      return;
+    if (snap.mapCols !== this.fogMapCols || snap.mapRows !== this.fogMapRows) {
+      this.initFogOfWarTexture(snap.worldWidth, snap.worldHeight, snap.mapCols, snap.mapRows);
     }
+
+    if (!this.fogCtx || !this.fogMaskCtx || !this.fogTexture || !this.fogCanvas || !this.fogMaskCanvas) return;
     if (this.lastFogVersion === snap.fogManager.fogVersion) {
       return;
     }
-    this.fogUpdateAccumulator = 0;
     this.lastFogVersion = snap.fogManager.fogVersion;
 
     const ctx = this.fogCtx;
+    const maskCtx = this.fogMaskCtx;
     const cols = snap.mapCols;
     const rows = snap.mapRows;
+    const pxPerTile = 8;
     const w = this.fogCanvas.width;
     const h = this.fogCanvas.height;
     const visBrush = this.fogVisibleBrush;
@@ -902,24 +1000,38 @@ export class ThreeWorldRenderer {
     const visHalf = visBrush.width * 0.5;
     const expHalf = expBrush.width * 0.5;
 
-    ctx.save();
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = 'rgba(6, 5, 8, 0.94)';
-    ctx.fillRect(0, 0, w, h);
-
-    // Stamp pre-baked soft radial brushes using O(1) visibleGrid/exploredGrid lookups (zero raycasts, zero gradients!)
-    ctx.globalCompositeOperation = 'destination-out';
+    // 1. Build uniform union mask of all EXPLORED + VISIBLE tiles so overlapping stamps never double-lighten
+    maskCtx.clearRect(0, 0, w, h);
     for (let r = 0; r < rows; r++) {
-      const py = (r + 0.5) * 4;
+      const py = (r + 0.5) * pxPerTile;
       for (let c = 0; c < cols; c++) {
         const state = snap.fogManager.getTileFogState(c, r);
         if (state === FogState.UNEXPLORED) continue;
-        const px = (c + 0.5) * 4;
-        if (state === FogState.VISIBLE) {
-          ctx.drawImage(visBrush, px - visHalf, py - visHalf);
-        } else {
-          ctx.drawImage(expBrush, px - expHalf, py - expHalf);
-        }
+        const px = (c + 0.5) * pxPerTile;
+        maskCtx.drawImage(expBrush, px - expHalf, py - expHalf);
+      }
+    }
+
+    // 2. Compose final 3-state fog alpha map:
+    //    UNEXPLORED -> 0.96, EXPLORED -> ~0.40 (clean readable shadow), VISIBLE -> 0.0 (100% clear)
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1.0;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.96)';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.globalAlpha = 0.58;
+    ctx.drawImage(this.fogMaskCanvas, 0, 0);
+
+    ctx.globalAlpha = 1.0;
+    for (let r = 0; r < rows; r++) {
+      const py = (r + 0.5) * pxPerTile;
+      for (let c = 0; c < cols; c++) {
+        if (snap.fogManager.getTileFogState(c, r) !== FogState.VISIBLE) continue;
+        const px = (c + 0.5) * pxPerTile;
+        ctx.drawImage(visBrush, px - visHalf, py - visHalf);
       }
     }
     ctx.restore();
@@ -1162,6 +1274,12 @@ export class ThreeWorldRenderer {
     for (let i = 0; i < snap.resources.length; i++) {
       const res = snap.resources[i];
       if (res.amount <= 0) continue;
+      if (
+        snap.isFogOfWarEnabled &&
+        snap.fogManager.getFogStateAt(res.x, res.y) === FogState.UNEXPLORED
+      ) {
+        continue;
+      }
       activeIds.add(res.id);
       const style = res.visualStyle || 'sugar';
       let rig = this.resourceRigs.get(res.id);
@@ -1196,6 +1314,9 @@ export class ThreeWorldRenderer {
     let pCount = 0;
     for (let i = 0; i < snap.projectiles.length && pCount < MAX_PROJECTILES; i++) {
       const p = snap.projectiles[i];
+      if (snap.isFogOfWarEnabled && !snap.fogManager.isPositionInActiveVision(p.x, p.y)) {
+        continue;
+      }
       const scale = p.type === 'fire_meteor' ? 1.9 : p.type === 'fire' ? 1.35 : 0.95;
       _dummy.position.set(p.x, 16, p.y);
       _dummy.rotation.set(snap.elapsedTime * 5, simAngleToThreeYaw(Math.atan2(p.vy, p.vx)), 0);
@@ -1221,6 +1342,9 @@ export class ThreeWorldRenderer {
     let ptCount = 0;
     for (let i = 0; i < snap.particles.length && ptCount < MAX_PARTICLES; i++) {
       const pt = snap.particles[i];
+      if (snap.isFogOfWarEnabled && !snap.fogManager.isPositionInActiveVision(pt.x, pt.y)) {
+        continue;
+      }
       const lifeRatio = THREE.MathUtils.clamp(pt.life / Math.max(0.01, pt.maxLife), 0, 1);
       const s = Math.max(0.25, (pt.size / 4.2) * lifeRatio);
       const liftY = 6 + (1 - lifeRatio) * 18;

@@ -10,7 +10,7 @@
  *    vu cette version.
  */
 
-export type ChangelogCategory = 'nouveaute' | 'equilibrage' | 'correctif';
+export type ChangelogCategory = 'nouveaute' | 'amelioration' | 'equilibrage' | 'correctif';
 
 export interface ChangelogItem {
   title: string;
@@ -29,6 +29,7 @@ export interface ReleaseNoteEntry {
 
 export const CHANGELOG_CATEGORY_LABELS: Record<ChangelogCategory, string> = {
   nouveaute: 'Nouveau bâtiment',
+  amelioration: 'Amélioration',
   equilibrage: 'Équilibrage',
   correctif: 'Correctif',
 };
@@ -38,6 +39,36 @@ export const CHANGELOG_CATEGORY_LABELS: Record<ChangelogCategory, string> = {
  * Éditez / ajoutez vos notes de patch ici à chaque mise à jour !
  */
 export const CHANGELOG_ENTRIES: ReleaseNoteEntry[] = [
+  {
+    version: '1.0.9',
+    date: 'Mise à jour 1.0.9',
+    headline: 'Refonte du Brouillard de Guerre',
+    intro:
+      'Le brouillard de guerre 3D a été entièrement recalibré pour offrir une visibilité nette, parfaitement alignée sur vos unités et bâtiments, et beaucoup plus agréable en exploration.',
+    items: [
+      {
+        title: 'Alignement exact 3D sans décalage',
+        category: 'correctif',
+        summary:
+          'Suppression du décalage visuel qui masquait parfois vos propres bâtiments ou déplaçait la zone éclairée par rapport à la Reine et aux galeries.',
+        details: [
+          'Projection directe sur le terrain : le brouillard s’applique désormais exactement aux coordonnées réelles du sol, du mucus et des parois rocheuses, éliminant tout décalage de parallaxe sur mobile comme sur ordinateur.',
+          'Fini les structures alliées dans l’ombre : vos Nids Fourrageurs, Greniers, Bastions et votre Reine restent parfaitement éclairés quel que soit l’angle de caméra.',
+        ],
+      },
+      {
+        title: 'Dévoilement plus fluide et parois lisibles',
+        category: 'amelioration',
+        summary:
+          'Les parois qui bordent vos tunnels se dévoilent instantanément, les zones explorées restent bien lisibles et la mise à jour suit vos déplacements deux fois plus vite.',
+        details: [
+          'Murs de bordure visibles : la première rangée de terre ou de roche autour de vos couloirs éclairés est désormais révélée proprement, tout en gardant strictement cachées les salles derrière les murs.',
+          'Vision réactive et douce : résolution du brouillard doublée, rafraîchissement à 20 Hz, portée de vision légèrement augmentée pour les ouvrières et bâtiments, et contraste adouci sur les zones déjà explorées.',
+          'Dissimulation propre : les ressources inexplorées ainsi que les projectiles et effets hors champ de vision restent cachés jusqu’à leur découverte.',
+        ],
+      },
+    ],
+  },
   {
     version: '1.0.8',
     date: 'Mise à jour 1.0.8',

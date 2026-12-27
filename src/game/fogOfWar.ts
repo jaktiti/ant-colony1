@@ -110,6 +110,9 @@ export class FogOfWarManager {
   // Line-of-sight checker callback provided by engine / map grid
   private losChecker: ((x1: number, y1: number, x2: number, y2: number) => boolean) | null = null;
 
+  // Optional blocked-tile checker so walls directly bordering visible open corridors are cleanly revealed
+  private tileBlockedChecker: ((col: number, row: number) => boolean) | null = null;
+
   constructor(cols: number = 36, rows: number = 36, worldWidth: number = 2160, worldHeight: number = 2160, tileSize: number = 60) {
     this.init(cols, rows, worldWidth, worldHeight, tileSize);
   }
@@ -177,10 +180,19 @@ export class FogOfWarManager {
   }
 
   /**
+   * Sets an optional blocked-tile checker so solid cavern wall faces directly bordering
+   * any actively visible open tile are revealed (classic RTS wall-rim visibility).
+   */
+  public setTileBlockedChecker(checker: (col: number, row: number) => boolean): void {
+    this.tileBlockedChecker = checker;
+  }
+
+  /**
    * Updates Fog of War state:
    * 1. Stores active vision sources (spatial deduplication avoids redundant work for clumped squads)
    * 2. Rebuilds O(1) `visibleGrid` & permanently updates `exploredGrid`
-   * 3. Incrementally carves newly visited vision polygons into the compact `explorationCanvas`
+   * 3. Reveals the 1-tile solid wall rim directly bordering visible open tiles
+   * 4. Incrementally carves newly visited vision polygons into the compact `explorationCanvas`
    */
   public update(
     visionSources: FogVisionSource[],
@@ -194,7 +206,10 @@ export class FogOfWarManager {
     // Track whether any tile visibility/exploration state actually changed to avoid needless GPU texture uploads
     let changed = false;
 
-    // Temporary copy-free diff: mark previous visible bits as bit 2 (2), write new visible as bit 1 (1)
+    // Temporary copy-free diff:
+    // bit 2 (2) = was visible on previous tick
+    // bit 1 (1) = newly marked visible by direct source LOS this tick
+    // bit 4 (4) = newly marked visible as bordering wall rim this tick
     for (let i = 0; i < totalTiles; i++) {
       prevVisible[i] = prevVisible[i] ? 2 : 0;
     }
@@ -208,11 +223,13 @@ export class FogOfWarManager {
       this.explorationCtx!.fillStyle = '#000000';
     }
 
+    const immediateProximitySq = 68 * 68;
+
     for (let i = 0; i < visionSources.length; i++) {
       const s = visionSources[i];
-      // Quantize source to 24px cell + radius bucket so 20 clumped soldiers only compute once
-      const qx = Math.floor(s.x / 24);
-      const qy = Math.floor(s.y / 24);
+      // Quantize source to 12px cell + radius bucket for smooth movement reveals while deduplicating clumped squads
+      const qx = Math.floor(s.x / 12);
+      const qy = Math.floor(s.y / 12);
       const qr = Math.round(s.radius / 20);
       const cellKey = ((qx & 0x3ff) << 16) | ((qy & 0x3ff) << 6) | (qr & 0x3f);
 
@@ -259,11 +276,47 @@ export class FogOfWarManager {
           const dx = tileCenterX - s.x;
           const distSq = dx * dx + dySq;
           if (distSq <= radiusSq) {
-            if (distSq <= 45 * 45 || !this.losChecker || this.losChecker(s.x, s.y, tileCenterX, tileCenterY)) {
+            if (distSq <= immediateProximitySq || !this.losChecker || this.losChecker(s.x, s.y, tileCenterX, tileCenterY)) {
               prevVisible[idx] |= 1;
               if (this.exploredGrid[idx] === 0) {
                 this.exploredGrid[idx] = 1;
                 changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Reveal 1-tile bordering solid wall rim around every actively visible OPEN tile
+    // (never propagates to open tiles or second wall layers behind the first wall)
+    if (this.tileBlockedChecker) {
+      const isBlocked = this.tileBlockedChecker;
+      const cols = this.cols;
+      const rows = this.rows;
+      for (let r = 0; r < rows; r++) {
+        const rowOffset = r * cols;
+        for (let c = 0; c < cols; c++) {
+          const idx = rowOffset + c;
+          if ((prevVisible[idx] & 1) === 0) continue;
+          if (isBlocked(c, r)) continue;
+
+          const rMin = r > 0 ? r - 1 : 0;
+          const rMax = r < rows - 1 ? r + 1 : rows - 1;
+          const cMin = c > 0 ? c - 1 : 0;
+          const cMax = c < cols - 1 ? c + 1 : cols - 1;
+          for (let nr = rMin; nr <= rMax; nr++) {
+            const nRowOffset = nr * cols;
+            for (let nc = cMin; nc <= cMax; nc++) {
+              if (nc === c && nr === r) continue;
+              const nIdx = nRowOffset + nc;
+              if ((prevVisible[nIdx] & 5) !== 0) continue;
+              if (isBlocked(nc, nr)) {
+                prevVisible[nIdx] |= 4;
+                if (this.exploredGrid[nIdx] === 0) {
+                  this.exploredGrid[nIdx] = 1;
+                  changed = true;
+                }
               }
             }
           }
@@ -279,7 +332,7 @@ export class FogOfWarManager {
     for (let i = 0; i < totalTiles; i++) {
       const v = prevVisible[i];
       const wasVisible = (v & 2) !== 0;
-      const isNowVisible = (v & 1) !== 0;
+      const isNowVisible = (v & 5) !== 0;
       prevVisible[i] = isNowVisible ? 1 : 0;
       if (wasVisible !== isNowVisible) {
         changed = true;
