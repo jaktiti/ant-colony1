@@ -1,60 +1,108 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { MultiplayerClient, PEER_ICE_SERVERS, classifyConnectionQuality } from './multiplayer';
+import {
+  MultiplayerClient,
+  PEER_ICE_SERVERS,
+  classifyConnectionQuality,
+  generateShortRoomCode,
+  normalizeRoomCode,
+  validateMultiplayerStart,
+} from './multiplayer';
 
-describe('MultiplayerClient Queen Selection & P2P Reliability', () => {
+describe('MultiplayerClient Hardened P2P & Launch Rules', () => {
+  it('generateShortRoomCode produces unambiguous 5-char codes and normalizeRoomCode handles URLs & codes', () => {
+    for (let i = 0; i < 30; i++) {
+      const code = generateShortRoomCode();
+      assert.equal(code.length, 5);
+      assert.doesNotMatch(code, /[0O1IL]/, 'Short code must exclude ambiguous 0/O/1/I/L characters');
+    }
+    assert.equal(normalizeRoomCode('  k7m9x  '), 'K7M9X');
+    assert.equal(normalizeRoomCode('https://antcolony.example/?room=k7m9x&foo=1'), 'K7M9X');
+    assert.equal(normalizeRoomCode('https://antcolony.example/?join=FOURMI-42'), 'FOURMI-42');
+  });
+
   it('createRoom initializes host player with default queenType "standard"', async () => {
     const client = new MultiplayerClient();
     await client.createRoom('TestHost', 'TestRoom', 'pvp');
 
     assert.ok(client.currentRoom);
     assert.equal(client.currentRoom.players.length, 1);
+    assert.equal(client.currentRoom.id.length, 5);
     const host = client.currentRoom.players[0];
     assert.equal(host.id, client.myPlayerId);
     assert.equal(host.queenType, 'standard');
+    assert.equal(host.pseudo, 'TestHost');
   });
 
-  it('setQueenType updates host player queenType and emits room_updated', async () => {
+  it('forbids launching multiplayer solo (< 2 players), requires guests ready, and requires >= 2 teams in PvP/CTF', async () => {
+    const host = new MultiplayerClient();
+    await host.createRoom('SoloHost', 'Arena', 'pvp');
+
+    let lastError = '';
+    host.on('error', (msg) => {
+      lastError = msg;
+    });
+
+    // 1. Solo launch must be rejected
+    assert.equal(validateMultiplayerStart(host.currentRoom).canStart, false);
+    assert.equal(host.startGame(), false);
+    assert.match(lastError, /2 joueurs/i);
+
+    // 2. Second player joins (not ready yet) -> still blocked
+    const mockConn = { peer: 'guest-p2', send: () => {} };
+    host.handleHostReceivedData(mockConn, 'JOIN_REQUEST', {
+      pseudo: 'Rival',
+      reconnectToken: 'tok-p2',
+    });
+    assert.equal(host.currentRoom?.players.length, 2);
+    assert.equal(validateMultiplayerStart(host.currentRoom).canStart, false);
+
+    // 3. Second player readies up, but switches to same team 'red' in PvP -> blocked
+    host.handleHostReceivedData(mockConn, 'SET_READY', { isReady: true });
+    host.handleHostReceivedData(mockConn, 'SET_TEAM', { team: 'red' });
+    assert.equal(validateMultiplayerStart(host.currentRoom).canStart, false);
+
+    // 4. Second player switches to 'blue' and host picks Fire Queen -> start succeeds!
+    host.handleHostReceivedData(mockConn, 'SET_TEAM', { team: 'blue' });
+    host.setQueenType('fire');
+    host.handleHostReceivedData(mockConn, 'SET_QUEEN', { queenType: 'fire' });
+
+    let startedRoom: any = null;
+    host.on('game_started', (room) => {
+      startedRoom = room;
+    });
+
+    assert.equal(host.startGame(), true);
+    assert.ok(startedRoom);
+    assert.equal(startedRoom.players[0].queenType, 'fire');
+    assert.equal(startedRoom.players[1].queenType, 'fire');
+  });
+
+  it('setQueenType and updatePseudo update host state and emit room_updated', async () => {
     const client = new MultiplayerClient();
     await client.createRoom('TestHost', 'TestRoom', 'waves');
 
-    let updatedRoomPlayers: any[] = [];
+    let latestRoom: any = null;
     client.on('room_updated', (room) => {
-      updatedRoomPlayers = room.players;
+      latestRoom = room;
     });
 
     client.setQueenType('fire');
+    assert.equal(latestRoom.players[0].queenType, 'fire');
 
-    assert.equal(client.currentRoom?.players[0].queenType, 'fire');
-    assert.equal(updatedRoomPlayers.length, 1);
-    assert.equal(updatedRoomPlayers[0].queenType, 'fire');
-
-    client.setQueenType('standard');
-    assert.equal(client.currentRoom?.players[0].queenType, 'standard');
+    client.updatePseudo('RoiFourmi');
+    assert.equal(latestRoom.players[0].pseudo, 'RoiFourmi');
   });
 
-  it('startGame emits game_started preserving each player selected queenType', async () => {
-    const client = new MultiplayerClient();
-    await client.createRoom('FireCommander', 'Arena', 'pvp');
-    client.setQueenType('fire');
-
-    let startedQueenType: string | undefined;
-    client.on('game_started', (room) => {
-      const me = room.players.find((p: any) => p.id === client.myPlayerId);
-      startedQueenType = me?.queenType;
-    });
-
-    client.startGame();
-    assert.equal(startedQueenType, 'fire');
-  });
-
-  it('includes both STUN and TURN ICE servers for NAT/4G traversal', () => {
+  it('includes redundant STUN and UDP/TCP/TLS TURN ICE servers for NAT/4G traversal', () => {
     const allUrls = PEER_ICE_SERVERS.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
-    assert.ok(allUrls.some((u) => u.startsWith('stun:')));
+    assert.ok(allUrls.filter((u) => u.startsWith('stun:')).length >= 5);
     assert.ok(allUrls.some((u) => u.startsWith('turn:')));
+    assert.ok(allUrls.some((u) => u.includes('transport=tcp')));
+    assert.ok(allUrls.some((u) => u.startsWith('turns:')));
   });
 
-  it('idempotently reuses player slot when guest reconnects with same reconnectToken', async () => {
+  it('idempotently reuses player slot and emits peer_reconnected when guest reconnects mid-match', async () => {
     const host = new MultiplayerClient();
     await host.createRoom('HostAnt', 'Colonie', 'waves');
 
@@ -64,10 +112,15 @@ describe('MultiplayerClient Queen Selection & P2P Reliability', () => {
       pseudo: 'Ami4G',
       reconnectToken: 'tok-stable-123',
     });
-    assert.equal(host.currentRoom?.players.length, 2);
-    assert.equal(host.currentRoom?.players[1].id, 'guest-peer-1');
+    host.handleHostReceivedData(mockConn1, 'SET_READY', { isReady: true });
+    assert.equal(host.startGame(), true);
 
-    // Guest drops & reconnects with new peer ID but same reconnectToken
+    let reconnectedPeerId: string | null = null;
+    host.on('peer_reconnected', (info) => {
+      reconnectedPeerId = info.playerId;
+    });
+
+    // Guest drops & reconnects mid-match with new peer ID but same reconnectToken
     const mockConn2 = { peer: 'guest-peer-2', send: (d: any) => { sent.push(d); } };
     host.handleHostReceivedData(mockConn2, 'JOIN_REQUEST', {
       pseudo: 'Ami4G',
@@ -75,6 +128,7 @@ describe('MultiplayerClient Queen Selection & P2P Reliability', () => {
     });
     assert.equal(host.currentRoom?.players.length, 2, 'Reconnect must NOT duplicate player in room');
     assert.equal(host.currentRoom?.players[1].id, 'guest-peer-2', 'Player slot migrates cleanly to new peer ID');
+    assert.equal(reconnectedPeerId, 'guest-peer-2', 'Mid-match reconnect must trigger host state snapshot resync');
   });
 
   it('deduplicates messages via markMessageSeen and grades latency quality accurately', () => {

@@ -322,6 +322,12 @@ export const Minimap: React.FC<MinimapProps> = ({
         } else if (b.type === 'mucus_spreader') {
           bColor = '#d946ef';
           bSize = 6;
+        } else if (b.type === 'storage_depot') {
+          bColor = '#f59e0b';
+          bSize = 6;
+        } else if (b.type === 'support_bastion') {
+          bColor = '#22d3ee';
+          bSize = 6;
         }
 
         // Under-attack flashing warning aura

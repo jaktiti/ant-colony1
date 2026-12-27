@@ -67,7 +67,8 @@ export interface AntEntity {
   selected: boolean;
   legPhase: number;
   hitFlashTimer: number;
-  assignedBuildingId?: string; // for dedicated harvester workers
+  assignedBuildingId?: string; // for dedicated harvester, storage carrier, or support supplier workers
+  workerRole?: 'forager' | 'storage_carrier' | 'support_supplier'; // Logistic role for workers
   isTemporary?: boolean;       // for defense building spawned units
   tempLifetime?: number;
   isCloaked?: boolean;         // stealth camouflage mode
@@ -86,6 +87,7 @@ export interface AntEntity {
   patrolOrigin?: Vector2D | null; // Origin point for SC2 Patrol loop
   patrolTarget?: Vector2D | null; // Destination point for SC2 Patrol loop
   activeBuildId?: string | null;  // Pending building construction assigned to the Queen
+  depositTargetBuildingId?: string; // Currently reserved Forager Nest target for smart anti-overflow deposit routing
 }
 
 export type QueenType = 'standard' | 'fire';
@@ -187,7 +189,9 @@ export type BuildingType =
   | 'spitter_den'
   | 'titan_chamber'
   | 'turret'
-  | 'mucus_spreader';
+  | 'mucus_spreader'
+  | 'storage_depot'
+  | 'support_bastion';
 
 export interface BuildingEntity {
   id: string;
@@ -212,6 +216,17 @@ export interface BuildingEntity {
   mode?: 'standard' | 'stealth_worker' | 'passive_siphon'; // For Harvester buildings
   specialization?: 'none' | 'stealth_worker' | 'passive_siphon'; // Permanent specialization
   passiveTimer?: number;                       // For passive siphon (+2 every 4s)
+  localFood?: number;                          // Local food buffer on Forager Nest awaiting Storage carrier pickup
+  localFoodCapacity?: number;                  // Max local buffer on Forager Nest (120 / 240 / 480)
+  harvesterProductionLevel?: number;           // Personal Forager Nest production multiplier tier (0=x1, 1=x2, 2=x4; requires 20/20 nests to queue)
+  storageWorkerLevel?: number;                 // Personal Storage Depot extra carrier workers (0..2 -> 2..4 workers)
+  storageTierLevel?: number;                   // Personal Storage Depot capacity tier (0..7 -> 2000..16000)
+  storageUpkeepPaused?: boolean;               // True when tier 5-7 wave upkeep wasn't met (temporarily drops to tier 4)
+  supportMitigationLevel?: number;             // Personal Support Bastion damage reduction tier (0..6 -> 10%..70%)
+  supportLinkLevel?: number;                   // Personal Support Bastion linked targets tier (0..2 -> 2..4 buildings)
+  linkedBuildingIds?: string[];                // Friendly adjacent (<=1 tile) buildings protected by this Support Bastion
+  internalFood?: number;                       // Internal fuel food reserve on Support Bastion (required for mitigation)
+  internalFoodCapacity?: number;               // Max internal food reserve on Support Bastion
   turretAttackTimer?: number;                  // For turret shooting
   turretRange?: number;
   turretDamage?: number;
@@ -345,7 +360,15 @@ export type TurretUpgradeId =
   | 'turretRegenLevel'
   | 'turretHpLevel';
 
-export type BuildingUpgradeId = TurretUpgradeId | 'buildingRegenLevel' | 'defenseGuardLevel';
+export type BuildingUpgradeId =
+  | TurretUpgradeId
+  | 'buildingRegenLevel'
+  | 'defenseGuardLevel'
+  | 'harvesterProductionLevel'
+  | 'storageWorkerLevel'
+  | 'storageTierLevel'
+  | 'supportMitigationLevel'
+  | 'supportLinkLevel';
 
 export interface ResearchQueueItem {
   id: string;
@@ -383,6 +406,7 @@ export interface WaveInfo {
 
 export interface ColonyResources {
   food: number;
+  maxFood?: number;
   larvae: number;
   maxLarvae: number;
   population: number;

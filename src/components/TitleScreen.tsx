@@ -5,7 +5,7 @@
  * 2. Mode Configuration: Appears only after selecting Campagne or Survie Infinie
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   Swords,
@@ -14,6 +14,8 @@ import {
   Maximize2,
   Minimize2,
   Users,
+  User,
+  Check,
   Flame,
   Crown,
   ArrowLeft,
@@ -23,6 +25,7 @@ import {
 } from 'lucide-react';
 import { sound } from '../game/audio';
 import { getBuildMeta } from '../game/desktopUpdater';
+import { MAX_PSEUDO_LENGTH, validatePseudo } from '../game/playerProfile';
 import { MapSizeId, MapLayoutId, QueenType, MAP_SIZES } from '../game/types';
 import { FantasyButton } from './FantasyButton';
 import titleCavernBg from '../assets/images/title_cavern_bg_1798152784745.jpg';
@@ -33,7 +36,10 @@ interface TitleScreenProps {
   isMuted: boolean;
   onToggleMute: () => void;
   onOpenSettings: () => void;
+  onOpenReleaseNotes?: () => void;
   onOpenLobby?: () => void;
+  pseudo: string;
+  onChangePseudo: (next: string) => void;
 }
 
 type SelectedSoloMode = 'campaign' | 'endless' | null;
@@ -43,7 +49,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   isMuted,
   onToggleMute,
   onOpenSettings,
+  onOpenReleaseNotes,
   onOpenLobby,
+  pseudo,
+  onChangePseudo,
 }) => {
   const { version } = getBuildMeta();
   const [isFullscreen, setIsFullscreen] = useState(
@@ -53,6 +62,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const [selectedSize, setSelectedSize] = useState<MapSizeId>('medium');
   const selectedLayout: MapLayoutId = 'random';
   const [selectedQueen, setSelectedQueen] = useState<QueenType>('standard');
+  const [pseudoError, setPseudoError] = useState<string | null>(null);
+  const pseudoInputRef = useRef<HTMLInputElement | null>(null);
+  const pseudoValidation = validatePseudo(pseudo);
 
   useEffect(() => {
     const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -88,6 +100,19 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     if (!selectedMode) return;
     sound.playHatch();
     onStartGame(selectedMode === 'endless', selectedSize, selectedLayout, selectedQueen);
+  };
+
+  const handleOpenMultiplayer = () => {
+    const check = validatePseudo(pseudo);
+    if (!check.valid) {
+      setPseudoError(check.error || 'Indiquez votre pseudo pour le multijoueur.');
+      pseudoInputRef.current?.focus();
+      return;
+    }
+    setPseudoError(null);
+    onChangePseudo(check.cleaned);
+    sound.playHatch();
+    onOpenLobby?.();
   };
 
   const currentSizeCfg = MAP_SIZES[selectedSize];
@@ -183,53 +208,100 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               </div>
             </div>
 
-            {/* Strictly 3 Forged Dark Fantasy Mode Buttons */}
-            <nav
-              aria-label="Modes de jeu"
-              className="w-full max-w-md [@media(max-height:540px)_and_(min-width:600px)]:max-w-sm flex flex-col gap-3.5 [@media(max-height:540px)]:gap-2"
-            >
-              <FantasyButton
-                variant="gold"
-                size="banner"
-                className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
-                icon={<Swords className="w-5 h-5" />}
-                titleText="Campagne"
-                subtitle="10 vagues progressives jusqu'à la victoire"
-                rightAdornment={<ChevronRight className="w-5 h-5 text-[#f2cb79]" />}
-                onClick={() => {
-                  sound.playHatch();
-                  setSelectedMode('campaign');
-                }}
-              />
+            {/* Player Public Pseudo + 3 Forged Dark Fantasy Mode Buttons */}
+            <div className="w-full max-w-md [@media(max-height:540px)_and_(min-width:600px)]:max-w-sm flex flex-col gap-3.5 [@media(max-height:540px)]:gap-2">
+              <div
+                className={`w-full rounded-lg bg-[#0d0907]/92 border px-3 py-2 [@media(max-height:540px)]:py-1.5 text-left transition-colors shadow-[inset_0_1px_0_rgba(255,222,150,0.08)] ${
+                  pseudoError
+                    ? 'border-rose-500/80 ring-1 ring-rose-500/40'
+                    : 'border-amber-800/60 focus-within:border-amber-400/85'
+                }`}
+              >
+                <div className="flex items-center gap-2.5">
+                  <User className="w-4 h-4 text-amber-300/90 shrink-0" />
+                  <label
+                    htmlFor="title-pseudo-input"
+                    className="font-display text-[11px] font-bold uppercase tracking-[0.12em] text-amber-200/90 shrink-0"
+                  >
+                    Pseudo
+                  </label>
+                  <input
+                    ref={pseudoInputRef}
+                    id="title-pseudo-input"
+                    data-testid="title-pseudo-input"
+                    type="text"
+                    value={pseudo}
+                    maxLength={MAX_PSEUDO_LENGTH}
+                    autoComplete="nickname"
+                    placeholder="Votre pseudo public..."
+                    onChange={(e) => {
+                      onChangePseudo(e.target.value);
+                      if (pseudoError) setPseudoError(null);
+                    }}
+                    className="flex-1 min-w-0 bg-transparent text-sm font-mono font-bold text-amber-50 placeholder:text-stone-500 placeholder:font-normal focus:outline-none"
+                  />
+                  {pseudoValidation.valid && (
+                    <Check
+                      className="w-4 h-4 text-emerald-400 shrink-0"
+                      aria-label="Pseudo valide"
+                    />
+                  )}
+                </div>
+                {pseudoError && (
+                  <p
+                    role="alert"
+                    data-testid="title-pseudo-error"
+                    className="text-[11px] font-mono text-rose-300 mt-1.5 pl-6"
+                  >
+                    {pseudoError}
+                  </p>
+                )}
+              </div>
 
-              <FantasyButton
-                variant="amethyst"
-                size="banner"
-                className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
-                icon={<Sparkles className="w-5 h-5" />}
-                titleText="Survie Infinie"
-                subtitle="Vagues illimitées et boss croissants"
-                rightAdornment={<ChevronRight className="w-5 h-5 text-[#cba9f2]" />}
-                onClick={() => {
-                  sound.playHatch();
-                  setSelectedMode('endless');
-                }}
-              />
+              <nav
+                aria-label="Modes de jeu"
+                className="w-full flex flex-col gap-3.5 [@media(max-height:540px)]:gap-2"
+              >
+                <FantasyButton
+                  variant="gold"
+                  size="banner"
+                  className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
+                  icon={<Swords className="w-5 h-5" />}
+                  titleText="Campagne"
+                  subtitle="10 vagues progressives jusqu'à la victoire"
+                  rightAdornment={<ChevronRight className="w-5 h-5 text-[#f2cb79]" />}
+                  onClick={() => {
+                    sound.playHatch();
+                    setSelectedMode('campaign');
+                  }}
+                />
 
-              <FantasyButton
-                variant="emerald"
-                size="banner"
-                className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
-                icon={<Users className="w-5 h-5" />}
-                titleText="Multijoueur"
-                subtitle="Salons P2P en ligne · Coop, PvP & CTF"
-                rightAdornment={<ChevronRight className="w-5 h-5 text-[#8adbb8]" />}
-                onClick={() => {
-                  sound.playHatch();
-                  onOpenLobby?.();
-                }}
-              />
-            </nav>
+                <FantasyButton
+                  variant="amethyst"
+                  size="banner"
+                  className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
+                  icon={<Sparkles className="w-5 h-5" />}
+                  titleText="Survie Infinie"
+                  subtitle="Vagues illimitées et boss croissants"
+                  rightAdornment={<ChevronRight className="w-5 h-5 text-[#cba9f2]" />}
+                  onClick={() => {
+                    sound.playHatch();
+                    setSelectedMode('endless');
+                  }}
+                />
+
+                <FantasyButton
+                  variant="emerald"
+                  size="banner"
+                  className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
+                  icon={<Users className="w-5 h-5" />}
+                  titleText="Multijoueur"
+                  subtitle="Salons P2P en ligne · Coop, PvP & CTF"
+                  rightAdornment={<ChevronRight className="w-5 h-5 text-[#8adbb8]" />}
+                  onClick={handleOpenMultiplayer}
+                />
+              </nav>
+            </div>
           </div>
         ) : (
           /* ============================================================= */
@@ -261,9 +333,21 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               </div>
 
-              <span className="text-xs font-mono text-amber-300/90 tabular-nums shrink-0">
-                v{version}
-              </span>
+              {onOpenReleaseNotes ? (
+                <button
+                  type="button"
+                  onClick={onOpenReleaseNotes}
+                  className="text-xs font-mono text-amber-300/90 hover:text-amber-200 hover:underline underline-offset-4 tabular-nums shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 rounded px-1 py-0.5 transition-colors"
+                  title="Afficher les notes de mise à jour"
+                  aria-label={`Notes de mise à jour version ${version}`}
+                >
+                  v{version}
+                </button>
+              ) : (
+                <span className="text-xs font-mono text-amber-300/90 tabular-nums shrink-0">
+                  v{version}
+                </span>
+              )}
             </div>
 
             {/* Config Body */}
@@ -410,7 +494,20 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       <footer className="z-10 w-full max-w-5xl text-center text-[11px] font-mono text-stone-500 pt-2 [@media(max-height:540px)]:pt-0.5">
         <span>Ant Colony</span>
         <span aria-hidden="true" className="mx-2">·</span>
-        <span data-testid="app-version" className="tabular-nums">Version {version}</span>
+        {onOpenReleaseNotes ? (
+          <button
+            type="button"
+            data-testid="app-version"
+            onClick={onOpenReleaseNotes}
+            className="tabular-nums text-stone-400 hover:text-amber-300 hover:underline underline-offset-4 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-amber-400/70 rounded px-1 py-0.5 transition-colors"
+            title="Voir le journal des mises à jour"
+            aria-label={`Version ${version} — Voir le journal des mises à jour`}
+          >
+            Version {version}
+          </button>
+        ) : (
+          <span data-testid="app-version" className="tabular-nums">Version {version}</span>
+        )}
       </footer>
     </div>
   );

@@ -546,6 +546,25 @@ wss.on('connection', (ws) => {
           const room = rooms.get(currentRoomId);
           if (!room || room.hostId !== currentPlayerId) return;
 
+          const playerList = Array.from(room.players.values());
+          if (playerList.length < 2) {
+            ws.send(JSON.stringify({
+              type: 'ERROR',
+              payload: { message: 'Minimum 2 joueurs requis pour lancer en multijoueur.' },
+            }));
+            return;
+          }
+          if (room.config.mode === 'pvp' || room.config.mode === 'ctf') {
+            const distinctTeams = new Set(playerList.map((p) => p.team));
+            if (distinctTeams.size < 2) {
+              ws.send(JSON.stringify({
+                type: 'ERROR',
+                payload: { message: 'Choisissez au moins 2 équipes différentes pour ce mode.' },
+              }));
+              return;
+            }
+          }
+
           room.status = 'playing';
           saveRoomsCache();
           broadcastRoomList();

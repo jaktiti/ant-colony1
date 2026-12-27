@@ -60,7 +60,7 @@ test('Caste configs use single resource and Queen has valid stats', () => {
 });
 
 test('Building configs have correct costs, sizes, and footprints', () => {
-  assert.equal(BUILDING_CONFIGS.harvester.costFood, 45);
+  assert.equal(BUILDING_CONFIGS.harvester.costFood, 50);
   assert.equal(BUILDING_CONFIGS.harvester.tileWidth, 1);
   assert.equal(BUILDING_CONFIGS.harvester.tileHeight, 1);
 

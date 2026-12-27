@@ -15,6 +15,10 @@ import {
   Droplets,
   Heart,
   Crosshair,
+  Package,
+  Sprout,
+  Users,
+  Link2,
   X,
 } from 'lucide-react';
 
@@ -53,6 +57,16 @@ export function renderUpgradeIcon(
       return <Heart className={className} />;
     case 'turretRangeLevel':
       return <Crosshair className={className} />;
+    case 'harvesterProductionLevel':
+      return <Sprout className={className} />;
+    case 'storageWorkerLevel':
+      return <Users className={className} />;
+    case 'storageTierLevel':
+      return <Package className={className} />;
+    case 'supportMitigationLevel':
+      return <Shield className={className} />;
+    case 'supportLinkLevel':
+      return <Link2 className={className} />;
   }
 }
 
@@ -81,6 +95,16 @@ export function getUpgradeShortLabel(upgradeId: QueenUpgradeId | BuildingUpgrade
       return 'Portée';
     case 'defenseGuardLevel':
       return 'Gardes';
+    case 'harvesterProductionLevel':
+      return 'Prod.';
+    case 'storageWorkerLevel':
+      return 'Porteur';
+    case 'storageTierLevel':
+      return 'Stock';
+    case 'supportMitigationLevel':
+      return 'Bouclier';
+    case 'supportLinkLevel':
+      return 'Liens';
   }
 }
 

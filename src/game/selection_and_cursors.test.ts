@@ -507,8 +507,8 @@ test('Personal Building Regeneration upgrade (2 levels max) applies strictly per
   assert.equal(b2.hp, 100);
 });
 
-test('Game starts with 150 food, Queen has max 150 energy, and Queen moves faster on mucus', () => {
-  assert.equal(STARTING_FOOD, 150);
+test('Game starts with 300 food, Queen has max 150 energy, and Queen moves faster on mucus', () => {
+  assert.equal(STARTING_FOOD, 300);
   assert.equal(QUEEN_MAX_ENERGY, 150);
   assert.ok(QUEEN_MUCUS_SPEED_MULTIPLIER > 1.2);
 
@@ -523,7 +523,7 @@ test('Game starts with 150 food, Queen has max 150 energy, and Queen moves faste
     { mapSize: 'small', mapLayout: 'random' }
   );
 
-  assert.equal(engine.colonyResources.food, 150);
+  assert.equal(engine.colonyResources.food, 300);
   const queen = engine.ants.find((a) => a.caste === 'queen')!;
   assert.ok(queen);
   assert.equal(queen.maxEnergy, 150);

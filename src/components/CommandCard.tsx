@@ -37,6 +37,27 @@ import {
   getResearchDuration,
   getStealthUpgradeCost,
   getUpgradeCost,
+  STORAGE_DEPOT_MAX_COUNT,
+  HARVESTER_MAX_COUNT,
+  HARVESTER_PRODUCTION_MAX_LEVEL,
+  getHarvesterProductionMultiplier,
+  getHarvesterLocalFoodCap,
+  getHarvesterProductionUpgradeCost,
+  getHarvesterProductionUpgradeDuration,
+  STORAGE_WORKER_UPGRADE_COSTS,
+  STORAGE_MAX_TIER,
+  STORAGE_TIER_WAVE_UPKEEP,
+  getBuildingDynamicCost,
+  getStorageWorkerUpgradeCost,
+  calculateStorageDepotMaxWorkers,
+  getStorageTierUpgradeCost,
+  calculateStorageDepotCapacity,
+  SUPPORT_MAX_MITIGATION_LEVEL,
+  SUPPORT_LINK_UPGRADE_COSTS,
+  getSupportMitigationUpgradeCost,
+  calculateSupportMitigationRatio,
+  getSupportLinkUpgradeCost,
+  calculateSupportMaxLinks,
 } from '../game/rules';
 import {
   DEFAULT_KEYBINDS,
@@ -56,8 +77,10 @@ import {
   Flame,
   Hammer,
   HeartPulse,
+  Link2,
   Navigation,
   OctagonX,
+  Package,
   Pickaxe,
   Repeat,
   Shield,
@@ -65,6 +88,7 @@ import {
   Sprout,
   Swords,
   Trash2,
+  Users,
 } from 'lucide-react';
 
 export type CommandSubmenu = 'root' | 'build' | 'upgrades';
@@ -84,6 +108,10 @@ interface CommandCardProps {
   queenType: QueenType;
   queenMiningMode?: boolean;
   commandCursor: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
+  supportLinkSourceId?: string | null;
+  storageDepotCount?: number;
+  harvesterCount?: number;
+  harvesterBuiltCount?: number;
   keybinds?: KeybindMap;
   compact?: boolean;
 }
@@ -131,6 +159,10 @@ export const CommandCard: React.FC<CommandCardProps> = ({
   queenType,
   queenMiningMode = true,
   commandCursor,
+  supportLinkSourceId = null,
+  storageDepotCount = 0,
+  harvesterCount = 0,
+  harvesterBuiltCount = 0,
   keybinds = DEFAULT_KEYBINDS,
   compact = false,
 }) => {
@@ -445,6 +477,62 @@ export const CommandCard: React.FC<CommandCardProps> = ({
             onClick: () => engine?.specializeAllHarvestersToSiphon(),
           };
         }
+
+        // Personal Production Multiplier Upgrade (x2 at 1500 N, x4 at 3500 N — requires 20/20 built Forager Nests!)
+        const prodLvl = b.harvesterProductionLevel || 0;
+        const queuedProdCount = (b.researchQueue || []).filter(
+          (q) => q.upgradeId === 'harvesterProductionLevel'
+        ).length;
+        const effectiveProdLvl = prodLvl + queuedProdCount;
+        const prodMaxed = effectiveProdLvl >= HARVESTER_PRODUCTION_MAX_LEVEL;
+        const nextProdMult = getHarvesterProductionMultiplier(Math.min(HARVESTER_PRODUCTION_MAX_LEVEL, effectiveProdLvl + 1));
+        const currProdMult = getHarvesterProductionMultiplier(prodLvl);
+        const nextProdCost = getHarvesterProductionUpgradeCost(effectiveProdLvl);
+        const nextProdDur = getHarvesterProductionUpgradeDuration(effectiveProdLvl + 1);
+        const nextBufCap = getHarvesterLocalFoodCap(Math.min(HARVESTER_PRODUCTION_MAX_LEVEL, effectiveProdLvl + 1));
+        const hasAll20Nests = harvesterBuiltCount >= HARVESTER_MAX_COUNT;
+        const harvQueueFull = (b.researchQueue?.length ?? 0) >= MAX_RESEARCH_QUEUE;
+
+        slots[5] = {
+          id: 'harv-prod-upgrade',
+          label: prodMaxed ? `Prod. ×${currProdMult}` : `Prod. ×${nextProdMult}`,
+          topRight: `${prodLvl}/${HARVESTER_PRODUCTION_MAX_LEVEL}`,
+          sublabel: prodMaxed
+            ? 'MAX ×4'
+            : !hasAll20Nests
+              ? `${harvesterBuiltCount}/${HARVESTER_MAX_COUNT}`
+              : `${nextProdCost} N`,
+          icon: <Sprout className="w-4 h-4 text-emerald-200" />,
+          variant: 'emerald',
+          locked: prodMaxed || !hasAll20Nests,
+          disabled: prodMaxed || !hasAll20Nests || queuedProdCount > 0 || harvQueueFull || resources.food < nextProdCost,
+          title: prodMaxed
+            ? 'Production personnelle au maximum (×4)'
+            : `Améliorer la production de ce nid à ×${nextProdMult} (${nextProdCost} N)`,
+          tooltipTitle: prodMaxed
+            ? `Production Personnelle ×${currProdMult} (MAX)`
+            : `Amélioration Production ×${nextProdMult}`,
+          tooltipMeta: prodMaxed
+            ? `Palier max (${HARVESTER_PRODUCTION_MAX_LEVEL}/${HARVESTER_PRODUCTION_MAX_LEVEL}) · Tampon ${getHarvesterLocalFoodCap(prodLvl)} N`
+            : `${nextProdCost} N · ${nextProdDur}s · Tampon ${nextBufCap} N · Requiert ${HARVESTER_MAX_COUNT}/${HARVESTER_MAX_COUNT} nids`,
+          tooltipDesc:
+            'Amélioration personnelle à ce Forager Nest : double sa production (ouvrière rattachée et Siphon Passif) ainsi que son stock tampon local (120 → 240 → 480 N). Débloquée uniquement lorsque vos 20 Nids Fourrageurs sont construits.',
+          tooltipStatus: prodMaxed
+            ? { text: 'Production personnelle maximale atteinte (×4)', tone: 'max' }
+            : !hasAll20Nests
+              ? {
+                  text: `Verrouillé : posez ${HARVESTER_MAX_COUNT} Forager Nests actifs (${harvesterBuiltCount}/${HARVESTER_MAX_COUNT})`,
+                  tone: 'warn',
+                }
+              : harvQueueFull
+                ? { text: 'File de recherche pleine (3/3)', tone: 'warn' }
+                : resources.food < nextProdCost
+                  ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${nextProdCost} N)`, tone: 'warn' }
+                  : queuedProdCount > 0
+                    ? { text: `${queuedProdCount} amélioration(s) en file sur ce nid`, tone: 'info' }
+                    : undefined,
+          onClick: () => engine?.queueHarvesterProductionUpgrade(b.id),
+        };
       } else if (b.type === 'soldier_chamber' || b.type === 'spitter_den') {
         const purchased = b.purchasedUnitCount || 0;
         const nextAntCost = getBuildingAntUpgradeCost(purchased);
@@ -542,6 +630,176 @@ export const CommandCard: React.FC<CommandCardProps> = ({
                 : undefined,
           onClick: () => engine?.buyTitan(b.id),
         };
+      } else if (b.type === 'storage_depot') {
+        const queueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
+        const workerLvl = b.storageWorkerLevel || 0;
+        const workerQueued = localQueue.filter((q) => q.upgradeId === 'storageWorkerLevel').length;
+        const workerEffectiveLvl = workerLvl + workerQueued;
+        const isWorkerMax = workerEffectiveLvl >= STORAGE_WORKER_UPGRADE_COSTS.length;
+        const workerCost = getStorageWorkerUpgradeCost(workerEffectiveLvl);
+        const workerDur = getResearchDuration(workerEffectiveLvl + 1);
+        const maxWorkers = calculateStorageDepotMaxWorkers(b);
+
+        slots[0] = {
+          id: 'storage-add-worker',
+          label: '+1 Porteur',
+          topRight: `${maxWorkers}/4`,
+          sublabel: isWorkerMax ? 'MAX' : `${workerCost}N·${workerDur}s`,
+          icon: <Users className="w-4 h-4 text-amber-200" />,
+          variant: 'orange',
+          locked: isWorkerMax,
+          disabled: isWorkerMax || queueFull || resources.food < workerCost,
+          title: 'Recruter un ouvrier porteur supplémentaire (200 N puis 500 N)',
+          tooltipTitle: 'Ouvrier Porteur Supplémentaire',
+          tooltipMeta: isWorkerMax
+            ? 'Maximum atteint (4/4 porteurs)'
+            : `${workerCost} N · ${workerDur}s · ${2 + workerEffectiveLvl} → ${3 + workerEffectiveLvl} porteurs`,
+          tooltipDesc:
+            'Ajoute un ouvrier porteur dédié à CE Grenier qui collecte plus vite la nourriture des Forager Nests.',
+          tooltipStatus: isWorkerMax
+            ? { text: 'Équipe maximale (4/4 porteurs)', tone: 'max' }
+            : queueFull
+              ? { text: 'File de recherche pleine (3/3)', tone: 'warn' }
+              : resources.food < workerCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${workerCost} N)`, tone: 'warn' }
+                : undefined,
+          onClick: () => engine?.queueStorageWorkerUpgrade(b.id),
+        };
+
+        const tierLvl = b.storageTierLevel || 0;
+        const tierQueued = localQueue.filter((q) => q.upgradeId === 'storageTierLevel').length;
+        const tierEffectiveLvl = tierLvl + tierQueued;
+        const isTierMax = tierEffectiveLvl >= STORAGE_MAX_TIER;
+        const nextTier = tierEffectiveLvl + 1;
+        const tierCost = getStorageTierUpgradeCost(tierEffectiveLvl);
+        const tierDur = getResearchDuration(Math.min(4, nextTier));
+        const nextUpkeep = STORAGE_TIER_WAVE_UPKEEP[nextTier] || 0;
+
+        slots[1] = {
+          id: 'storage-upgrade-tier',
+          label: '+2000 Stock',
+          topRight: `P${tierLvl}/7`,
+          sublabel: isTierMax ? 'MAX' : `${tierCost}N`,
+          icon: <Package className="w-4 h-4 text-amber-300" />,
+          variant: 'blue',
+          locked: isTierMax,
+          disabled: isTierMax || queueFull || resources.food < tierCost,
+          title: 'Améliorer la capacité du Grenier (+2000 N par palier)',
+          tooltipTitle: `Palier de Stockage ${Math.min(7, nextTier)}/7`,
+          tooltipMeta: isTierMax
+            ? `Cap max : ${calculateStorageDepotCapacity(b)} N`
+            : `${tierCost} N · ${tierDur}s · +2000 N${nextUpkeep > 0 ? ` · Entretien ${nextUpkeep} N/vague` : ' · Sans entretien'}`,
+          tooltipDesc:
+            'Augmente le plafond de stockage de CE Grenier de +2 000 N. À partir du palier 5 (100/200/300 N par vague), un manque de nourriture suspend temporairement le plafond au palier 4 jusqu’au retour des réserves.',
+          tooltipStatus: isTierMax
+            ? { text: 'Palier maximal atteint (7/7 · 16 000 N)', tone: 'max' }
+            : queueFull
+              ? { text: 'File de recherche pleine (3/3)', tone: 'warn' }
+              : resources.food < tierCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${tierCost} N)`, tone: 'warn' }
+                : nextUpkeep > 0
+                  ? { text: `Attention : consommera ${nextUpkeep} N à chaque vague`, tone: 'info' }
+                  : undefined,
+          onClick: () => engine?.queueStorageTierUpgrade(b.id),
+        };
+
+        headerHint = b.storageUpkeepPaused
+          ? 'Veille Palier 4'
+          : `Cap ${calculateStorageDepotCapacity(b)} N`;
+      } else if (b.type === 'support_bastion') {
+        const queueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
+        const linkedCount = b.linkedBuildingIds?.length || 0;
+        const maxLinks = calculateSupportMaxLinks(b);
+        const isLinkingThis = supportLinkSourceId === b.id;
+
+        slots[0] = {
+          id: 'support-link-mode',
+          label: isLinkingThis ? 'Fin Lien' : 'Lier Bât.',
+          topRight: `${linkedCount}/${maxLinks}`,
+          sublabel: isLinkingThis ? 'ACTIF' : '1 BLOC',
+          icon: <Link2 className="w-4 h-4 text-cyan-200" />,
+          variant: 'blue',
+          active: isLinkingThis,
+          title: 'Sélectionner les bâtiments adjacents (1 bloc max) à protéger',
+          tooltipTitle: 'Lier des Bâtiments Adjacents',
+          tooltipMeta: `${linkedCount}/${maxLinks} bâtiments liés · Portée 1 bloc (diagonales incluses)`,
+          tooltipDesc:
+            'Active le mode liaison : cliquez sur un bâtiment allié adjacent (1 bloc autour) pour lui appliquer la réduction de dégâts ou retirer sa liaison.',
+          onClick: () => engine?.enterSupportLinkMode(b.id),
+        };
+
+        const mitLvl = b.supportMitigationLevel || 0;
+        const mitQueued = localQueue.filter((q) => q.upgradeId === 'supportMitigationLevel').length;
+        const mitEffectiveLvl = mitLvl + mitQueued;
+        const isMitMax = mitEffectiveLvl >= SUPPORT_MAX_MITIGATION_LEVEL;
+        const mitCost = getSupportMitigationUpgradeCost(mitEffectiveLvl);
+        const mitDur = getResearchDuration(Math.min(4, mitEffectiveLvl + 1));
+        const curPct = Math.round(calculateSupportMitigationRatio(b) * 100);
+        const nextPct = Math.min(70, Math.round((0.1 + (mitEffectiveLvl + 1) * 0.1) * 100));
+
+        slots[1] = {
+          id: 'support-upgrade-mitigation',
+          label: 'Bouclier',
+          topRight: `${mitLvl}/6`,
+          sublabel: isMitMax ? '70% MAX' : `${mitCost}N`,
+          icon: <Shield className="w-4 h-4 text-cyan-200" />,
+          variant: 'purple',
+          locked: isMitMax,
+          disabled: isMitMax || queueFull || resources.food < mitCost,
+          title: 'Améliorer la réduction de dégâts (+10% par palier jusqu’à 70%)',
+          tooltipTitle: 'Réduction de Dégâts',
+          tooltipMeta: isMitMax
+            ? `Maximum atteint (${curPct}%)`
+            : `${mitCost} N · ${mitDur}s · ${curPct}% → ${nextPct}% (+100 N réservoir)`,
+          tooltipDesc:
+            'Augmente de +10% la réduction de dégâts sur tous les bâtiments liés (jusqu’à 70%). Consomme le réservoir interne selon les dégâts bloqués.',
+          tooltipStatus: isMitMax
+            ? { text: 'Réduction maximale atteinte (70%)', tone: 'max' }
+            : queueFull
+              ? { text: 'File de recherche pleine (3/3)', tone: 'warn' }
+              : resources.food < mitCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${mitCost} N)`, tone: 'warn' }
+                : undefined,
+          onClick: () => engine?.queueSupportMitigationUpgrade(b.id),
+        };
+
+        const linkLvl = b.supportLinkLevel || 0;
+        const linkQueued = localQueue.filter((q) => q.upgradeId === 'supportLinkLevel').length;
+        const linkEffectiveLvl = linkLvl + linkQueued;
+        const isLinkMax = linkEffectiveLvl >= SUPPORT_LINK_UPGRADE_COSTS.length;
+        const linkCost = getSupportLinkUpgradeCost(linkEffectiveLvl);
+        const linkDur = getResearchDuration(linkEffectiveLvl + 1);
+
+        slots[2] = {
+          id: 'support-upgrade-links',
+          label: '+1 Lien',
+          topRight: `${maxLinks}/4`,
+          sublabel: isLinkMax ? 'MAX' : `${linkCost}N·${linkDur}s`,
+          icon: <Link2 className="w-4 h-4 text-amber-200" />,
+          variant: 'orange',
+          locked: isLinkMax,
+          disabled: isLinkMax || queueFull || resources.food < linkCost,
+          title: 'Augmenter le nombre de bâtiments protégés (200 N puis 500 N)',
+          tooltipTitle: 'Capacité de Liaison (+1 Bâtiment)',
+          tooltipMeta: isLinkMax
+            ? 'Maximum atteint (4/4 bâtiments)'
+            : `${linkCost} N · ${linkDur}s · ${2 + linkEffectiveLvl} → ${3 + linkEffectiveLvl} bâtiments liés`,
+          tooltipDesc:
+            'Permet à CE Bastion de Soutien de protéger jusqu’à 4 bâtiments adjacents simultanément.',
+          tooltipStatus: isLinkMax
+            ? { text: 'Capacité de liaison maximale (4/4)', tone: 'max' }
+            : queueFull
+              ? { text: 'File de recherche pleine (3/3)', tone: 'warn' }
+              : resources.food < linkCost
+                ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${linkCost} N)`, tone: 'warn' }
+                : undefined,
+          onClick: () => engine?.queueSupportLinkUpgrade(b.id),
+        };
+
+        headerHint =
+          (b.internalFood || 0) <= 0
+            ? 'Réservoir vide (0%)'
+            : `Bouclier ${curPct}% · ${linkedCount}/${maxLinks}`;
       }
 
       // Personal Building Regeneration (2 levels max) available on ALL non-turret buildings (Slot 5 / Row 2 Col 1)
@@ -613,7 +871,7 @@ export const CommandCard: React.FC<CommandCardProps> = ({
       slot: number;
       type: BuildingType;
       label: string;
-      key: string;
+      key?: string;
       variant: CommandSlotSpec['variant'];
       icon: React.ReactNode;
     }> = [
@@ -627,6 +885,13 @@ export const CommandCard: React.FC<CommandCardProps> = ({
       },
       {
         slot: 1,
+        type: 'storage_depot',
+        label: 'Grenier',
+        variant: 'orange',
+        icon: <Package className="w-4 h-4 text-amber-200" />,
+      },
+      {
+        slot: 2,
         type: 'mucus_spreader',
         label: 'Diffuseur',
         key: formatCompactKeyCode(keybinds.buildMucus),
@@ -634,7 +899,7 @@ export const CommandCard: React.FC<CommandCardProps> = ({
         icon: <Sparkles className="w-4 h-4 text-fuchsia-200" />,
       },
       {
-        slot: 2,
+        slot: 3,
         type: 'defense_nest',
         label: 'Nid Déf.',
         key: formatCompactKeyCode(keybinds.buildDefenseNest),
@@ -642,7 +907,7 @@ export const CommandCard: React.FC<CommandCardProps> = ({
         icon: <Shield className="w-4 h-4 text-purple-200" />,
       },
       {
-        slot: 3,
+        slot: 4,
         type: 'turret',
         label: 'Tourelle',
         key: formatCompactKeyCode(keybinds.buildTurret),
@@ -677,27 +942,58 @@ export const CommandCard: React.FC<CommandCardProps> = ({
           <Crown className="w-4 h-4 text-indigo-200" />
         ),
       },
+      {
+        slot: 8,
+        type: 'support_bastion',
+        label: 'Soutien',
+        variant: 'blue',
+        icon: <Link2 className="w-4 h-4 text-cyan-200" />,
+      },
     ];
 
     for (const item of buildSpecs) {
       const cfg = BUILDING_CONFIGS[item.type];
+      const isStorage = item.type === 'storage_depot';
+      const isHarvester = item.type === 'harvester';
+      const isStorageAtCap = isStorage && storageDepotCount >= STORAGE_DEPOT_MAX_COUNT;
+      const isHarvesterAtCap = isHarvester && harvesterCount >= HARVESTER_MAX_COUNT;
+      const isAtCap = isStorageAtCap || isHarvesterAtCap;
+      const effectiveCost = getBuildingDynamicCost(item.type, storageDepotCount);
+
       slots[item.slot] = {
         id: `build-${item.type}`,
         label: item.label,
-        sublabel: `${cfg.costFood} N`,
+        topRight: isStorage
+          ? `${storageDepotCount}/${STORAGE_DEPOT_MAX_COUNT}`
+          : isHarvester
+            ? `${harvesterCount}/${HARVESTER_MAX_COUNT}`
+            : undefined,
+        sublabel: isStorageAtCap
+          ? `MAX ${STORAGE_DEPOT_MAX_COUNT}/${STORAGE_DEPOT_MAX_COUNT}`
+          : isHarvesterAtCap
+            ? `MAX ${HARVESTER_MAX_COUNT}/${HARVESTER_MAX_COUNT}`
+            : `${effectiveCost} N`,
         hotkey: item.key,
         icon: item.icon,
         variant: item.variant,
         active: engine?.buildMode === item.type,
-        disabled: resources.food < cfg.costFood,
-        title: `${cfg.name} (${cfg.costFood} N) — ${cfg.description}`,
+        locked: isAtCap,
+        disabled: isAtCap || resources.food < effectiveCost,
+        title: `${cfg.name} (${effectiveCost} N) — ${cfg.description}`,
         tooltipTitle: cfg.name,
-        tooltipMeta: `${cfg.costFood} N · Emprise ${cfg.tileWidth}×${cfg.tileHeight} · [${item.key}]`,
+        tooltipMeta: isStorageAtCap
+          ? `Limite atteinte (${STORAGE_DEPOT_MAX_COUNT}/${STORAGE_DEPOT_MAX_COUNT} Greniers)`
+          : isHarvesterAtCap
+            ? `Limite atteinte (${HARVESTER_MAX_COUNT}/${HARVESTER_MAX_COUNT} Forager Nests)`
+            : `${effectiveCost} N · Emprise ${cfg.tileWidth}×${cfg.tileHeight}${item.key ? ` · [${item.key}]` : ''}`,
         tooltipDesc: cfg.description,
-        tooltipStatus:
-          resources.food < cfg.costFood
-            ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${cfg.costFood} N)`, tone: 'warn' }
-            : undefined,
+        tooltipStatus: isStorageAtCap
+          ? { text: `Maximum ${STORAGE_DEPOT_MAX_COUNT} Greniers de Stockage construits`, tone: 'max' }
+          : isHarvesterAtCap
+            ? { text: `Maximum ${HARVESTER_MAX_COUNT} Forager Nests construits — améliorations ×2 / ×4 débloquées`, tone: 'max' }
+            : resources.food < effectiveCost
+              ? { text: `Nourriture insuffisante (${Math.floor(resources.food)}/${effectiveCost} N)`, tone: 'warn' }
+              : undefined,
         onClick: () => toggleBuild(item.type),
       };
     }
@@ -848,7 +1144,7 @@ export const CommandCard: React.FC<CommandCardProps> = ({
       active: Boolean(engine?.buildMode),
       title: 'Ouvrir le menu de construction de la colonie',
       tooltipTitle: 'Menu de Construction',
-      tooltipMeta: '7 bâtiments',
+      tooltipMeta: '9 bâtiments',
       tooltipDesc: 'Ouvre les plans de construction de la colonie sur cette grille.',
       onClick: () => onChangeCommandSubmenu('build'),
     };
@@ -916,7 +1212,7 @@ export const CommandCard: React.FC<CommandCardProps> = ({
             <div className="flex items-center gap-1.5 shrink-0">
               {hoveredSlot.topRight && (
                 <span className="df-kbd px-1.5 py-0.5 rounded text-[10px] font-mono font-bold text-amber-300 tabular-nums">
-                  Niv. {hoveredSlot.topRight}
+                  {hoveredSlot.topRight}
                 </span>
               )}
               {hoveredSlot.hotkey && (

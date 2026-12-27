@@ -1037,6 +1037,58 @@ export class HighCraftRenderer {
         ctx.beginPath();
         ctx.arc(0, 0, 5.5 + pulse * 1.8, 0, Math.PI * 2);
         ctx.fill();
+      } else if (b.type === 'storage_depot') {
+        // STORAGE DEPOT: Vaulted Amber Honey Granary
+        const g = ctx.createRadialGradient(-b.radius * 0.25, -b.radius * 0.25, 2, 0, 0, b.radius);
+        g.addColorStop(0, '#fde68a');
+        g.addColorStop(0.55, '#b45309');
+        g.addColorStop(1, '#451a03');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = b.storageUpkeepPaused ? '#f43f5e' : '#fbbf24';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        // 4 honey silos
+        for (let i = 0; i < 4; i++) {
+          const ang = (i * Math.PI) / 2 + Math.PI / 4;
+          ctx.fillStyle = '#f59e0b';
+          ctx.beginPath();
+          ctx.arc(Math.cos(ang) * (b.radius * 0.56), Math.sin(ang) * (b.radius * 0.56), 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = '#fef3c7';
+        ctx.beginPath();
+        ctx.arc(0, 0, 5.5 + pulse * 1.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (b.type === 'support_bastion') {
+        // SUPPORT BASTION: Crystalline Cyan Shield Conduit
+        const hasFuel = (b.internalFood || 0) > 0;
+        const g = ctx.createRadialGradient(-b.radius * 0.2, -b.radius * 0.2, 2, 0, 0, b.radius);
+        g.addColorStop(0, hasFuel ? '#67e8f9' : '#64748b');
+        g.addColorStop(0.55, hasFuel ? '#0e7490' : '#334155');
+        g.addColorStop(1, '#082f49');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = hasFuel ? '#22d3ee' : '#f43f5e';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+
+        // Outer shield ring
+        ctx.strokeStyle = hasFuel ? 'rgba(34, 211, 238, 0.55)' : 'rgba(244, 63, 94, 0.45)';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(0, 0, b.radius + 4 + pulse * 1.5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = hasFuel ? '#ecfeff' : '#fca5a5';
+        ctx.beginPath();
+        ctx.arc(0, 0, 5 + pulse * 1.4, 0, Math.PI * 2);
+        ctx.fill();
       }
 
       // Crisp rounded health bar above building

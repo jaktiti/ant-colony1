@@ -12,6 +12,7 @@ import { VictoryModal } from './components/VictoryModal';
 import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { MandatoryUpdateOverlay } from './components/MandatoryUpdateOverlay';
 import { SettingsModal } from './components/SettingsModal';
+import { ReleaseNotesModal } from './components/ReleaseNotesModal';
 import { AntColonyEngine } from './game/engine';
 import {
   ColonyResources,
@@ -33,6 +34,19 @@ import {
   loadSettings,
   saveSettings,
 } from './game/settings';
+import {
+  getEffectiveSoloPseudo,
+  loadSavedPseudo,
+  savePseudo,
+} from './game/playerProfile';
+import {
+  CHANGELOG_ENTRIES,
+  getReleaseNoteForVersion,
+  loadLastSeenChangelogVersion,
+  saveLastSeenChangelogVersion,
+  shouldShowReleaseNotesOnStartup,
+} from './game/changelog';
+import { getBuildMeta } from './game/desktopUpdater';
 import { sound } from './game/audio';
 
 type GameState = 'title' | 'playing' | 'paused' | 'gameover' | 'victory';
@@ -54,7 +68,28 @@ export default function App() {
   const [commandSubmenu, setCommandSubmenu] = useState<CommandSubmenu>('root');
   const [showControlsHelp, setShowControlsHelp] = useState<boolean>(false);
   const [isUpdateBlocked, setIsUpdateBlocked] = useState<boolean>(false);
+  const [isReleaseNotesOpen, setIsReleaseNotesOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    const { version } = getBuildMeta();
+    return shouldShowReleaseNotesOnStartup({
+      currentVersion: version,
+      lastSeenVersion: loadLastSeenChangelogVersion(),
+      entries: CHANGELOG_ENTRIES,
+      isAutostart: params.get('autostart') === '1',
+      isLobbyDeepLink: Boolean(params.get('room') || params.get('join')),
+    });
+  });
   const isMuted = settings.muted;
+
+  const handleCloseReleaseNotes = useCallback(() => {
+    const { version } = getBuildMeta();
+    const activeNote = getReleaseNoteForVersion(version, CHANGELOG_ENTRIES);
+    if (activeNote) {
+      saveLastSeenChangelogVersion(activeNote.version);
+    }
+    setIsReleaseNotesOpen(false);
+  }, []);
 
   // Throttled UI state synced from simulation engine
   const [resources, setResources] = useState<ColonyResources>({
@@ -88,6 +123,10 @@ export default function App() {
   const [stealthHarvesterCount, setStealthHarvesterCount] = useState<number>(0);
   const [passiveHarvesterCount, setPassiveHarvesterCount] = useState<number>(0);
   const [commandCursor, setCommandCursor] = useState<'attack_move' | 'patrol' | 'move' | 'break_wall' | null>(null);
+  const [supportLinkSourceId, setSupportLinkSourceId] = useState<string | null>(null);
+  const [storageDepotCount, setStorageDepotCount] = useState<number>(0);
+  const [harvesterCount, setHarvesterCount] = useState<number>(0);
+  const [harvesterBuiltCount, setHarvesterBuiltCount] = useState<number>(0);
   const [pendingBuildsCount, setPendingBuildsCount] = useState<number>(0);
   const [controlGroups, setControlGroups] = useState<Record<number, number>>({});
 
@@ -102,7 +141,11 @@ export default function App() {
   const [gameMode, setGameMode] = useState<GameMode>('waves');
   const [playerTeam, setPlayerTeam] = useState<'red' | 'blue' | 'green' | 'purple'>('red');
   const [roomId, setRoomId] = useState<string | null>(null);
-  const [playerPseudo, setPlayerPseudo] = useState<string>('Fourmi-Alpha');
+  const [playerPseudo, setPlayerPseudo] = useState<string>(() => loadSavedPseudo());
+  const handleChangePseudo = useCallback((next: string) => {
+    const cleaned = savePseudo(next);
+    setPlayerPseudo(cleaned);
+  }, []);
   const [ctfScores, setCtfScores] = useState<Record<string, number>>({ red: 0, blue: 0, green: 0, purple: 0 });
   const [flagCarrierTeam, setFlagCarrierTeam] = useState<string | null>(null);
   const [pvpQueens, setPvpQueens] = useState<Array<{ team: string; name: string; hp: number; maxHp: number; isAlive: boolean; isPlayer: boolean }>>([]);
@@ -198,7 +241,7 @@ export default function App() {
       const mode = opts?.gameMode ?? gameMode;
       const team = opts?.playerTeam ?? playerTeam;
       const rId = opts?.roomId !== undefined ? opts.roomId : roomId;
-      const pseudo = opts?.pseudo ?? playerPseudo;
+      const pseudo = opts?.pseudo ?? getEffectiveSoloPseudo(playerPseudo);
       const chosenSize = opts?.mapSize ?? mapSize;
       const chosenLayout = opts?.mapLayout ?? mapLayout;
       const chosenQueen = opts?.queenType ?? queenType;
@@ -224,6 +267,10 @@ export default function App() {
             if (data.queenType) setQueenType(data.queenType);
             if (data.queenMiningMode !== undefined) setQueenMiningMode(data.queenMiningMode);
             if (data.commandCursor !== undefined) setCommandCursor(data.commandCursor);
+            if (data.supportLinkSourceId !== undefined) setSupportLinkSourceId(data.supportLinkSourceId);
+            if (data.storageDepotCount !== undefined) setStorageDepotCount(data.storageDepotCount);
+            if (data.harvesterCount !== undefined) setHarvesterCount(data.harvesterCount);
+            if (data.harvesterBuiltCount !== undefined) setHarvesterBuiltCount(data.harvesterBuiltCount);
             if (data.pendingBuildsCount !== undefined) setPendingBuildsCount(data.pendingBuildsCount);
             if (data.controlGroups) setControlGroups(data.controlGroups);
             if (data.queenResearchQueue) setQueenResearchQueue(data.queenResearchQueue);
@@ -288,7 +335,7 @@ export default function App() {
       setGameMode(options.gameMode);
       if (options.playerTeam) setPlayerTeam(options.playerTeam);
       if (options.roomId) setRoomId(options.roomId);
-      if (options.pseudo) setPlayerPseudo(options.pseudo);
+      if (options.pseudo) handleChangePseudo(options.pseudo);
       const chosenSize = options.mapSize || options.roomConfig?.mapSize || mapSize;
       const chosenLayout = options.mapLayout || options.roomConfig?.mapLayout || mapLayout;
       const chosenQueen: QueenType = options.queenType || 'standard';
@@ -376,6 +423,14 @@ export default function App() {
         return;
       }
 
+      if (isReleaseNotesOpen) {
+        if (e.code === 'Escape') {
+          e.preventDefault();
+          handleCloseReleaseNotes();
+        }
+        return;
+      }
+
       if (isSettingsOpen) {
         if (e.code === 'Escape') {
           e.preventDefault();
@@ -418,7 +473,19 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [gameState, isLobbyOpen, isSettingsOpen, commandSubmenu, showControlsHelp, isUpdateBlocked, handleStartGame, handlePause, handleResume]);
+  }, [
+    gameState,
+    isLobbyOpen,
+    isSettingsOpen,
+    isReleaseNotesOpen,
+    commandSubmenu,
+    showControlsHelp,
+    isUpdateBlocked,
+    handleStartGame,
+    handlePause,
+    handleResume,
+    handleCloseReleaseNotes,
+  ]);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-neutral-950 font-sans">
@@ -442,13 +509,18 @@ export default function App() {
           isMuted={isMuted}
           onToggleMute={toggleMute}
           onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenReleaseNotes={() => setIsReleaseNotesOpen(true)}
           onOpenLobby={() => setIsLobbyOpen(true)}
+          pseudo={playerPseudo}
+          onChangePseudo={handleChangePseudo}
         />
       )}
 
       {/* Multiplayer P2P Lobby Modal */}
       {isLobbyOpen && (
         <MultiplayerLobby
+          pseudo={playerPseudo}
+          onChangePseudo={handleChangePseudo}
           onStartGame={handleStartFromLobby}
           onClose={() => setIsLobbyOpen(false)}
           onSoloStart={() => {
@@ -491,6 +563,10 @@ export default function App() {
           queenType={queenType}
           queenMiningMode={queenMiningMode}
           commandCursor={commandCursor}
+          supportLinkSourceId={supportLinkSourceId}
+          storageDepotCount={storageDepotCount}
+          harvesterCount={harvesterCount}
+          harvesterBuiltCount={harvesterBuiltCount}
           pendingBuildsCount={pendingBuildsCount}
           controlGroups={controlGroups}
           keybinds={settings.keybinds}
@@ -534,6 +610,15 @@ export default function App() {
           onPlayAgain={handleRestart}
           onReturnTitle={handleReturnTitle}
           onContinueEndless={handleContinueEndless}
+        />
+      )}
+
+      {/* Startup & On-Demand Release Notes Modal */}
+      {isReleaseNotesOpen && !isUpdateBlocked && (
+        <ReleaseNotesModal
+          entries={CHANGELOG_ENTRIES}
+          initialVersion={getBuildMeta().version}
+          onClose={handleCloseReleaseNotes}
         />
       )}
 

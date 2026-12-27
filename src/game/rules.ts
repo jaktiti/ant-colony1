@@ -116,7 +116,7 @@ export interface BuildingConfig {
   description: string;
 }
 
-export const STARTING_FOOD = 150;
+export const STARTING_FOOD = 300;
 export const QUEEN_MAX_ENERGY = 150;
 export const QUEEN_MUCUS_SPEED_MULTIPLIER = 1.45; // +45% movement speed for the Queen on mucus
 export const WORKER_MAX_CARRY_CAPACITY = 10;
@@ -147,12 +147,12 @@ export const BUILDING_CONFIGS: Record<BuildingType, BuildingConfig> = {
   harvester: {
     type: 'harvester',
     name: 'Forager Nest',
-    costFood: 45,
+    costFood: 50,
     maxHp: 200,
     radius: 20,
     tileWidth: 1,
     tileHeight: 1,
-    description: "Nid d'ouvrières de récolte. Les ouvriers y déposent leurs récoltes au nid le plus proche. Choix définitif : Récolte Furtive ou Siphon Passif (+2 N / 4s).",
+    description: "Nid d'ouvrières de récolte (max 20 par colonie). Déviation intelligente vers un nid libre si le tampon est plein. Améliorations personnelles ×2 (1 500 N) et ×4 (3 500 N) débloquées à 20/20 nids posés.",
   },
   defense_nest: {
     type: 'defense_nest',
@@ -217,7 +217,391 @@ export const BUILDING_CONFIGS: Record<BuildingType, BuildingConfig> = {
     tileHeight: 1,
     description: 'Génère du mucus en cercle de 3,5 blocs autour de lui. Consomme 2 Nourriture toutes les 4s en entretien.',
   },
+  storage_depot: {
+    type: 'storage_depot',
+    name: 'Grenier de Stockage (1x1)',
+    costFood: 50,
+    maxHp: 320,
+    radius: 22,
+    tileWidth: 1,
+    tileHeight: 1,
+    description: 'Stocke jusqu’à 2 000 N (+2 000/palier jusqu’à 16 000 N). Max 3 (50 / 300 / 500 N). 2 ouvriers porteurs (jusqu’à 4) collectent la nourriture des Forager Nests.',
+  },
+  support_bastion: {
+    type: 'support_bastion',
+    name: 'Bastion de Soutien (1x1)',
+    costFood: 220,
+    maxHp: 360,
+    radius: 22,
+    tileWidth: 1,
+    tileHeight: 1,
+    description: 'Réduit les dégâts subis (10% → 70%) par 2 à 4 bâtiments adjacents (à 1 bloc max) en consommant son stock interne, ravitaillé par son ouvrier.',
+  },
 };
+
+// ============================================================
+// STORAGE DEPOT (GRENIER DE STOCKAGE) CONSTANTS & PURE MATH
+// ============================================================
+export const STORAGE_DEPOT_MAX_COUNT = 3;
+export const STORAGE_DEPOT_BUILD_COSTS = [50, 300, 500] as const;
+export const BASE_NO_DEPOT_FOOD_CAP = 300;
+export const HARVESTER_MAX_COUNT = 20;
+export const HARVESTER_LOCAL_FOOD_CAP = 120;
+export const HARVESTER_PRODUCTION_MAX_LEVEL = 2;
+export const HARVESTER_PRODUCTION_UPGRADE_COSTS = [1500, 3500] as const;
+export const HARVESTER_PRODUCTION_UPGRADE_DURATIONS = [14, 22] as const;
+export const STORAGE_CARRIER_CAPACITY = 35;
+
+export function getHarvesterProductionMultiplier(level: number = 0): number {
+  const clamped = Math.max(0, Math.min(HARVESTER_PRODUCTION_MAX_LEVEL, Math.floor(level)));
+  if (clamped === 1) return 2;
+  if (clamped >= 2) return 4;
+  return 1;
+}
+
+export function getHarvesterLocalFoodCap(level: number = 0): number {
+  return HARVESTER_LOCAL_FOOD_CAP * getHarvesterProductionMultiplier(level);
+}
+
+export function getHarvesterProductionUpgradeCost(currentLevel: number = 0): number {
+  const idx = Math.max(
+    0,
+    Math.min(HARVESTER_PRODUCTION_UPGRADE_COSTS.length - 1, Math.floor(currentLevel))
+  );
+  return HARVESTER_PRODUCTION_UPGRADE_COSTS[idx];
+}
+
+export function getHarvesterProductionUpgradeDuration(targetLevel: number = 1): number {
+  const idx = Math.max(
+    0,
+    Math.min(HARVESTER_PRODUCTION_UPGRADE_DURATIONS.length - 1, Math.floor(targetLevel) - 1)
+  );
+  return HARVESTER_PRODUCTION_UPGRADE_DURATIONS[idx];
+}
+
+export function countTeamHarvesters(
+  buildings: Array<{ type: BuildingType; team?: string; hp?: number }>,
+  team?: string
+): number {
+  let count = 0;
+  for (const b of buildings) {
+    if (b.type !== 'harvester') continue;
+    if (b.hp !== undefined && b.hp <= 0) continue;
+    if (team && b.team && b.team !== team) continue;
+    count++;
+  }
+  return count;
+}
+
+/**
+ * Selects the optimal friendly Forager Nest for a carrying worker to deposit into.
+ * When Storage Depots are active, accounts for BOTH current localFood AND food already
+ * being carried by OTHER workers currently heading to each nest (projected capacity),
+ * so trailing workers redirect immediately to an available nest instead of queuing at a full one.
+ */
+export function selectSmartForagerDepositTarget<
+  TB extends {
+    id: string;
+    type: BuildingType;
+    team?: string;
+    hp: number;
+    worldX: number;
+    worldY: number;
+    localFood?: number;
+    localFoodCapacity?: number;
+    harvesterProductionLevel?: number;
+  }
+>(
+  worker: {
+    id: string;
+    x: number;
+    y: number;
+    team?: string;
+    assignedBuildingId?: string;
+    depositTargetBuildingId?: string;
+  },
+  buildings: TB[],
+  allAnts: Array<{
+    id: string;
+    hp: number;
+    caste: string;
+    team?: string;
+    carryingAmount: number;
+    depositTargetBuildingId?: string;
+    workerRole?: string;
+  }>,
+  hasActiveStorageDepot: boolean
+): TB | null {
+  const friendlyHarvesters = buildings.filter(
+    (b) => b.type === 'harvester' && b.hp > 0 && (!worker.team || !b.team || b.team === worker.team)
+  );
+  if (friendlyHarvesters.length === 0) return null;
+
+  // Without Storage Depots, deposits credit colony food directly (no per-nest buffer limit)
+  if (!hasActiveStorageDepot) {
+    let best: TB = friendlyHarvesters[0];
+    let bestDist = Infinity;
+    for (const h of friendlyHarvesters) {
+      const d = Math.hypot(h.worldX - worker.x, h.worldY - worker.y);
+      if (d < bestDist) {
+        bestDist = d;
+        best = h;
+      }
+    }
+    return best;
+  }
+
+  // Sum projected incoming food from OTHER carrying harvester workers already heading to each nest
+  const incomingByNest = new Map<string, number>();
+  for (const other of allAnts) {
+    if (other.id === worker.id) continue;
+    if (other.hp <= 0 || other.caste !== 'worker') continue;
+    if (other.workerRole && other.workerRole !== 'harvester') continue;
+    if (worker.team && other.team && other.team !== worker.team) continue;
+    if (other.carryingAmount <= 0 || !other.depositTargetBuildingId) continue;
+    incomingByNest.set(
+      other.depositTargetBuildingId,
+      (incomingByNest.get(other.depositTargetBuildingId) || 0) + other.carryingAmount
+    );
+  }
+
+  const getNestCap = (b: TB) =>
+    b.localFoodCapacity || getHarvesterLocalFoodCap(b.harvesterProductionLevel || 0);
+
+  // Tier 1: Closest nest with projected free space > 0 (tiny 18px hysteresis for current target to avoid jitter)
+  let bestProjected: TB | null = null;
+  let bestProjectedScore = Infinity;
+
+  // Tier 2 fallback: Closest nest with physical free space > 0 (even if another worker is en route)
+  let bestPhysical: TB | null = null;
+  let bestPhysicalDist = Infinity;
+
+  // Tier 3 fallback: Home building or closest nest (when 100% of nests are physically full)
+  let closestAny: TB = friendlyHarvesters[0];
+  let closestAnyDist = Infinity;
+  let homeNest: TB | null = null;
+
+  for (const h of friendlyHarvesters) {
+    const cap = getNestCap(h);
+    const current = h.localFood || 0;
+    const physicalFree = Math.max(0, cap - current);
+    const reserved = incomingByNest.get(h.id) || 0;
+    const projectedFree = Math.max(0, physicalFree - reserved);
+    const dist = Math.hypot(h.worldX - worker.x, h.worldY - worker.y);
+
+    if (h.id === worker.assignedBuildingId) {
+      homeNest = h;
+    }
+    if (dist < closestAnyDist) {
+      closestAnyDist = dist;
+      closestAny = h;
+    }
+    if (physicalFree > 0 && dist < bestPhysicalDist) {
+      bestPhysicalDist = dist;
+      bestPhysical = h;
+    }
+    if (projectedFree > 0) {
+      const score = h.id === worker.depositTargetBuildingId ? dist - 18 : dist;
+      if (score < bestProjectedScore) {
+        bestProjectedScore = score;
+        bestProjected = h;
+      }
+    }
+  }
+
+  return bestProjected || bestPhysical || homeNest || closestAny;
+}
+
+export const STORAGE_BASE_WORKERS = 2;
+export const STORAGE_MAX_WORKERS = 4;
+export const STORAGE_WORKER_UPGRADE_COSTS = [200, 500] as const;
+
+export const STORAGE_BASE_CAPACITY = 2000;
+export const STORAGE_TIER_STEP = 2000;
+export const STORAGE_MAX_TIER = 7;
+export const STORAGE_FREE_UPKEEP_TIER = 4;
+export const STORAGE_TIER_UPGRADE_COSTS = [1000, 1600, 2400, 3500, 5000, 7000, 9500] as const;
+export const STORAGE_TIER_WAVE_UPKEEP: Record<number, number> = {
+  5: 100,
+  6: 200,
+  7: 300,
+};
+
+export function getStorageDepotBuildCost(existingCount: number): number {
+  const idx = Math.max(0, Math.min(STORAGE_DEPOT_BUILD_COSTS.length - 1, Math.floor(existingCount)));
+  return STORAGE_DEPOT_BUILD_COSTS[idx];
+}
+
+export function getBuildingDynamicCost(
+  type: BuildingType,
+  existingStorageCount: number = 0
+): number {
+  if (type === 'storage_depot') {
+    return getStorageDepotBuildCost(existingStorageCount);
+  }
+  return BUILDING_CONFIGS[type].costFood;
+}
+
+export function getStorageWorkerUpgradeCost(currentLevel: number): number {
+  const idx = Math.max(0, Math.min(STORAGE_WORKER_UPGRADE_COSTS.length - 1, Math.floor(currentLevel)));
+  return STORAGE_WORKER_UPGRADE_COSTS[idx];
+}
+
+export function calculateStorageDepotMaxWorkers(building: { storageWorkerLevel?: number }): number {
+  const lvl = Math.min(STORAGE_WORKER_UPGRADE_COSTS.length, Math.max(0, building.storageWorkerLevel || 0));
+  return STORAGE_BASE_WORKERS + lvl;
+}
+
+export function getStorageTierUpgradeCost(currentTier: number): number {
+  const idx = Math.max(0, Math.min(STORAGE_TIER_UPGRADE_COSTS.length - 1, Math.floor(currentTier)));
+  return STORAGE_TIER_UPGRADE_COSTS[idx];
+}
+
+export function calculateStorageDepotWaveUpkeep(building: { storageTierLevel?: number }): number {
+  const tier = Math.min(STORAGE_MAX_TIER, Math.max(0, building.storageTierLevel || 0));
+  return STORAGE_TIER_WAVE_UPKEEP[tier] || 0;
+}
+
+export function getStorageDepotEffectiveTier(building: {
+  storageTierLevel?: number;
+  storageUpkeepPaused?: boolean;
+}): number {
+  const tier = Math.min(STORAGE_MAX_TIER, Math.max(0, building.storageTierLevel || 0));
+  if (tier > STORAGE_FREE_UPKEEP_TIER && building.storageUpkeepPaused) {
+    return STORAGE_FREE_UPKEEP_TIER;
+  }
+  return tier;
+}
+
+export function calculateStorageDepotCapacity(building: {
+  storageTierLevel?: number;
+  storageUpkeepPaused?: boolean;
+}): number {
+  return STORAGE_BASE_CAPACITY + getStorageDepotEffectiveTier(building) * STORAGE_TIER_STEP;
+}
+
+export function calculateColonyFoodCap(
+  buildings: Array<{
+    type: BuildingType;
+    team?: string;
+    hp?: number;
+    storageTierLevel?: number;
+    storageUpkeepPaused?: boolean;
+  }>,
+  team?: string
+): number {
+  let total = 0;
+  let depotCount = 0;
+  for (const b of buildings) {
+    if (b.type !== 'storage_depot') continue;
+    if (b.hp !== undefined && b.hp <= 0) continue;
+    if (team && b.team && b.team !== team) continue;
+    depotCount++;
+    total += calculateStorageDepotCapacity(b);
+  }
+  return depotCount > 0 ? total : BASE_NO_DEPOT_FOOD_CAP;
+}
+
+// ============================================================
+// SUPPORT BASTION (BASTION DE SOUTIEN) CONSTANTS & PURE MATH
+// ============================================================
+export const SUPPORT_BASE_MITIGATION = 0.10; // 10%
+export const SUPPORT_MITIGATION_STEP = 0.10; // +10% per tier up to 70%
+export const SUPPORT_MAX_MITIGATION_LEVEL = 6;
+export const SUPPORT_MITIGATION_UPGRADE_COSTS = [500, 900, 1400, 2100, 3000, 4200] as const;
+
+export const SUPPORT_BASE_LINKS = 2;
+export const SUPPORT_MAX_LINKS = 4;
+export const SUPPORT_LINK_UPGRADE_COSTS = [200, 500] as const;
+
+export const SUPPORT_SUPPLIER_CAPACITY = 40;
+export const SUPPORT_BASE_INTERNAL_FOOD_CAP = 600;
+export const SUPPORT_INTERNAL_FOOD_CAP_PER_TIER = 100;
+export const SUPPORT_FOOD_PER_BLOCKED_DAMAGE = 0.2; // 1 food consumed per 5 damage blocked
+
+export function getSupportMitigationUpgradeCost(currentLevel: number): number {
+  const idx = Math.max(0, Math.min(SUPPORT_MITIGATION_UPGRADE_COSTS.length - 1, Math.floor(currentLevel)));
+  return SUPPORT_MITIGATION_UPGRADE_COSTS[idx];
+}
+
+export function calculateSupportMitigationRatio(building: { supportMitigationLevel?: number }): number {
+  const lvl = Math.min(SUPPORT_MAX_MITIGATION_LEVEL, Math.max(0, building.supportMitigationLevel || 0));
+  return Math.round((SUPPORT_BASE_MITIGATION + lvl * SUPPORT_MITIGATION_STEP) * 100) / 100;
+}
+
+export function getSupportLinkUpgradeCost(currentLevel: number): number {
+  const idx = Math.max(0, Math.min(SUPPORT_LINK_UPGRADE_COSTS.length - 1, Math.floor(currentLevel)));
+  return SUPPORT_LINK_UPGRADE_COSTS[idx];
+}
+
+export function calculateSupportMaxLinks(building: { supportLinkLevel?: number }): number {
+  const lvl = Math.min(SUPPORT_LINK_UPGRADE_COSTS.length, Math.max(0, building.supportLinkLevel || 0));
+  return SUPPORT_BASE_LINKS + lvl;
+}
+
+export function calculateSupportInternalFoodCap(building: { supportMitigationLevel?: number }): number {
+  const lvl = Math.min(SUPPORT_MAX_MITIGATION_LEVEL, Math.max(0, building.supportMitigationLevel || 0));
+  return SUPPORT_BASE_INTERNAL_FOOD_CAP + lvl * SUPPORT_INTERNAL_FOOD_CAP_PER_TIER;
+}
+
+/**
+ * Checks if two grid buildings are strictly within 1 tile (adjacent, including diagonals).
+ * Works for multi-tile footprints (1x1, 2x1, 2x2).
+ */
+export function areBuildingsAdjacentOneTile(
+  a: { gridX: number; gridY: number; tileWidth: number; tileHeight: number },
+  b: { gridX: number; gridY: number; tileWidth: number; tileHeight: number }
+): boolean {
+  const aMinX = a.gridX;
+  const aMaxX = a.gridX + a.tileWidth - 1;
+  const aMinY = a.gridY;
+  const aMaxY = a.gridY + a.tileHeight - 1;
+
+  const bMinX = b.gridX;
+  const bMaxX = b.gridX + b.tileWidth - 1;
+  const bMinY = b.gridY;
+  const bMaxY = b.gridY + b.tileHeight - 1;
+
+  const dx = Math.max(0, aMinX - bMaxX, bMinX - aMaxX);
+  const dy = Math.max(0, aMinY - bMaxY, bMinY - aMaxY);
+  const chebyshevDist = Math.max(dx, dy);
+  return chebyshevDist <= 1;
+}
+
+/**
+ * Computes damage after a linked Support Bastion absorbs incoming damage using its internalFood.
+ * If internalFood is 0, no mitigation applies.
+ */
+export function applySupportDamageMitigation(
+  incomingDamage: number,
+  supportBuilding: { supportMitigationLevel?: number; internalFood?: number } | null | undefined
+): { finalDamage: number; blockedDamage: number; foodConsumed: number; remainingInternalFood: number } {
+  const safeDamage = Math.max(0, incomingDamage);
+  const availableFood = Math.max(0, supportBuilding?.internalFood || 0);
+  if (!supportBuilding || availableFood <= 0 || safeDamage <= 0) {
+    return {
+      finalDamage: safeDamage,
+      blockedDamage: 0,
+      foodConsumed: 0,
+      remainingInternalFood: availableFood,
+    };
+  }
+
+  const ratio = calculateSupportMitigationRatio(supportBuilding);
+  const desiredBlocked = safeDamage * ratio;
+  const maxBlockable = availableFood / SUPPORT_FOOD_PER_BLOCKED_DAMAGE;
+  const blockedDamage = Math.min(desiredBlocked, maxBlockable);
+  const foodConsumed = blockedDamage * SUPPORT_FOOD_PER_BLOCKED_DAMAGE;
+  const remainingInternalFood = Math.max(0, availableFood - foodConsumed);
+  const finalDamage = Math.max(0, safeDamage - blockedDamage);
+
+  return {
+    finalDamage,
+    blockedDamage,
+    foodConsumed,
+    remainingInternalFood,
+  };
+}
 
 /**
  * Calculates current maximum population based on military buildings
@@ -724,13 +1108,35 @@ export function canPlaceBuildingOnGrid(
   row: number,
   resources: ColonyResources,
   getTile: (c: number, r: number) => { blocked: boolean; hasMucus: boolean } | null | undefined,
-  existingBuildings: Array<{ gridX: number; gridY: number; tileWidth: number; tileHeight: number }>
+  existingBuildings: Array<{ gridX: number; gridY: number; tileWidth: number; tileHeight: number }>,
+  options?: { existingStorageCount?: number; existingHarvesterCount?: number }
 ): { canPlace: boolean; reason?: string } {
   const config = BUILDING_CONFIGS[type];
   if (!config) return { canPlace: false, reason: 'Bâtiment inconnu.' };
 
-  if (resources.food < config.costFood) {
-    return { canPlace: false, reason: `Nourriture insuffisante (${resources.food}/${config.costFood})` };
+  if (type === 'storage_depot') {
+    const count = options?.existingStorageCount ?? 0;
+    if (count >= STORAGE_DEPOT_MAX_COUNT) {
+      return {
+        canPlace: false,
+        reason: `Maximum ${STORAGE_DEPOT_MAX_COUNT} Greniers de Stockage autorisés !`,
+      };
+    }
+  }
+
+  if (type === 'harvester') {
+    const count = options?.existingHarvesterCount ?? 0;
+    if (count >= HARVESTER_MAX_COUNT) {
+      return {
+        canPlace: false,
+        reason: `Maximum ${HARVESTER_MAX_COUNT} Forager Nests autorisés !`,
+      };
+    }
+  }
+
+  const effectiveCost = getBuildingDynamicCost(type, options?.existingStorageCount ?? 0);
+  if (resources.food < effectiveCost) {
+    return { canPlace: false, reason: `Nourriture insuffisante (${Math.floor(resources.food)}/${effectiveCost})` };
   }
 
   const { tileWidth, tileHeight } = config;

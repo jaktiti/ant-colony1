@@ -85,6 +85,36 @@ import {
   getPassiveUpgradeCost,
   calculateBatchSiphonCost,
   getBuildingAntUpgradeCost,
+  BASE_NO_DEPOT_FOOD_CAP,
+  HARVESTER_MAX_COUNT,
+  HARVESTER_LOCAL_FOOD_CAP,
+  HARVESTER_PRODUCTION_MAX_LEVEL,
+  getHarvesterProductionMultiplier,
+  getHarvesterLocalFoodCap,
+  getHarvesterProductionUpgradeCost,
+  getHarvesterProductionUpgradeDuration,
+  selectSmartForagerDepositTarget,
+  STORAGE_DEPOT_MAX_COUNT,
+  STORAGE_CARRIER_CAPACITY,
+  STORAGE_WORKER_UPGRADE_COSTS,
+  STORAGE_MAX_TIER,
+  getBuildingDynamicCost,
+  getStorageWorkerUpgradeCost,
+  calculateStorageDepotMaxWorkers,
+  getStorageTierUpgradeCost,
+  calculateStorageDepotWaveUpkeep,
+  calculateColonyFoodCap,
+  SUPPORT_MAX_MITIGATION_LEVEL,
+  SUPPORT_LINK_UPGRADE_COSTS,
+  SUPPORT_SUPPLIER_CAPACITY,
+  SUPPORT_BASE_INTERNAL_FOOD_CAP,
+  getSupportMitigationUpgradeCost,
+  calculateSupportMitigationRatio,
+  getSupportLinkUpgradeCost,
+  calculateSupportMaxLinks,
+  calculateSupportInternalFoodCap,
+  areBuildingsAdjacentOneTile,
+  applySupportDamageMitigation,
 } from './rules';
 import { sound } from './audio';
 import {
@@ -166,6 +196,10 @@ export interface EngineCallbacks {
     pendingBuildsCount?: number;
     controlGroups?: Record<number, number>;
     queenResearchQueue?: ResearchQueueItem[];
+    supportLinkSourceId?: string | null;
+    storageDepotCount?: number;
+    harvesterCount?: number;
+    harvesterBuiltCount?: number;
   }) => void;
   onGameOver: (stats: RunStats) => void;
   onVictory: (stats: RunStats) => void;
@@ -228,6 +262,7 @@ export class AntColonyEngine {
   // Building Placement & StarCraft II Tactical Command Modes
   public buildMode: BuildingType | null = null;
   public commandCursor: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null = null;
+  public supportLinkSourceId: string | null = null;
   public queenMiningMode: boolean = true; // When true, Queen spends 20 energy to instant-smash walls; when false, Queen chips walls with upgraded damage at 0 energy
   public selectedBuilding: BuildingEntity | null = null;
   public pendingBuilds: PendingBuildOrder[] = [];
@@ -247,6 +282,7 @@ export class AntColonyEngine {
   // Colony Economy (Single Resource: Food)
   public colonyResources: ColonyResources = {
     food: STARTING_FOOD, // Starts with 150 food
+    maxFood: BASE_NO_DEPOT_FOOD_CAP,
     larvae: 4,
     maxLarvae: 15,
     population: 0,
@@ -279,6 +315,7 @@ export class AntColonyEngine {
 
   private larvaSpawnTimer: number = 0;
   private resourceSpawnTimer: number = 0; // Spawns resource every 5s in central zone
+  private pvpStorageUpkeepTimer: number = 0;
   private uiSyncTimer: number = 0;
   private fogUpdateTimer: number = 0;
   private fogDirty: boolean = true;
@@ -667,9 +704,23 @@ export class AntColonyEngine {
     if (this.selectedBuilding?.id === b.id) {
       this.selectedBuilding = null;
     }
+    if (this.supportLinkSourceId === b.id) {
+      this.supportLinkSourceId = null;
+    }
+    // Remove destroyed building from any Support Bastion links
+    for (const other of this.buildings) {
+      if (other.linkedBuildingIds && other.linkedBuildingIds.length > 0) {
+        other.linkedBuildingIds = other.linkedBuildingIds.filter((id) => id !== b.id);
+      }
+    }
     // Free any worker or guard assigned to this building
-    for (const ant of this.ants) {
+    for (let i = this.ants.length - 1; i >= 0; i--) {
+      const ant = this.ants[i];
       if (ant.assignedBuildingId === b.id) {
+        if (ant.workerRole === 'storage_carrier' || ant.workerRole === 'support_supplier') {
+          this.ants.splice(i, 1);
+          continue;
+        }
         ant.assignedBuildingId = undefined;
         ant.state = 'idle';
         ant.isCloaked = false;
@@ -693,6 +744,57 @@ export class AntColonyEngine {
   }
 
   /**
+   * Centralized damage application for buildings: applies active linked adjacent Support Bastion
+   * damage reduction (consuming internal food reserve) before subtracting HP.
+   */
+  public applyDamageToBuilding(
+    building: BuildingEntity,
+    rawDamage: number
+  ): { finalDamage: number; blockedDamage: number; shieldBuildingId: string | null } {
+    if (building.hp <= 0 || rawDamage <= 0) {
+      return { finalDamage: 0, blockedDamage: 0, shieldBuildingId: null };
+    }
+
+    const activeSupport = this.buildings.find(
+      (sb) =>
+        sb.type === 'support_bastion' &&
+        sb.hp > 0 &&
+        sb.id !== building.id &&
+        (!sb.team || !building.team || sb.team === building.team) &&
+        (sb.internalFood || 0) > 0 &&
+        Boolean(sb.linkedBuildingIds?.includes(building.id)) &&
+        areBuildingsAdjacentOneTile(sb, building)
+    );
+
+    let finalDamage = rawDamage;
+    let blockedDamage = 0;
+    let shieldBuildingId: string | null = null;
+
+    if (activeSupport) {
+      const result = applySupportDamageMitigation(rawDamage, activeSupport);
+      finalDamage = result.finalDamage;
+      blockedDamage = result.blockedDamage;
+      activeSupport.internalFood = result.remainingInternalFood;
+      if (blockedDamage > 0) {
+        shieldBuildingId = activeSupport.id;
+        this.spawnParticleBurst(building.worldX, building.worldY, '#22d3ee', 5);
+        this.spawnParticleBurst(activeSupport.worldX, activeSupport.worldY, '#38bdf8', 3);
+      }
+    }
+
+    if (finalDamage > 0) {
+      building.hp -= finalDamage;
+      this.spawnParticleBurst(building.worldX, building.worldY, '#ef4444', 6);
+    }
+
+    if (building.hp <= 0) {
+      this.destroyBuilding(building);
+    }
+
+    return { finalDamage, blockedDamage, shieldBuildingId };
+  }
+
+  /**
    * Immediately synchronizes state with React HUD without waiting for throttled frame counter
    */
   /**
@@ -712,6 +814,9 @@ export class AntColonyEngine {
       selectedBuilding: this.selectedBuilding
         ? {
             ...this.selectedBuilding,
+            linkedBuildingIds: this.selectedBuilding.linkedBuildingIds
+              ? [...this.selectedBuilding.linkedBuildingIds]
+              : undefined,
             researchQueue: this.selectedBuilding.researchQueue
               ? this.selectedBuilding.researchQueue.map((r) => ({ ...r }))
               : [],
@@ -746,6 +851,10 @@ export class AntColonyEngine {
       pendingBuildsCount: this.pendingBuilds.length,
       controlGroups: this.getControlGroupCounts(),
       queenResearchQueue: this.queenResearchQueue.map((r) => ({ ...r })),
+      supportLinkSourceId: this.supportLinkSourceId,
+      storageDepotCount: this.getPlayerStorageDepotCount(true),
+      harvesterCount: this.getPlayerHarvesterCount(true),
+      harvesterBuiltCount: this.getPlayerHarvesterCount(false),
     });
   }
 
@@ -884,6 +993,7 @@ export class AntColonyEngine {
       tempLifetime?: number;
       isCloaked?: boolean;
       team?: 'red' | 'blue' | 'green' | 'purple';
+      workerRole?: 'forager' | 'storage_carrier' | 'support_supplier';
     }
   ): AntEntity {
     const config = CASTE_CONFIGS[caste];
@@ -923,12 +1033,114 @@ export class AntColonyEngine {
       isTemporary: options?.isTemporary,
       tempLifetime: options?.tempLifetime,
       isCloaked: options?.isCloaked,
+      workerRole: options?.workerRole,
     };
+  }
+
+  public getPlayerStorageDepotCount(includePending: boolean = true): number {
+    const builtCount = this.buildings.filter(
+      (b) => b.type === 'storage_depot' && b.hp > 0 && (!b.team || b.team === this.playerTeam)
+    ).length;
+    if (!includePending) return builtCount;
+    const pendingCount = this.pendingBuilds.filter((pb) => pb.type === 'storage_depot').length;
+    return builtCount + pendingCount;
+  }
+
+  public getPlayerHarvesterCount(includePending: boolean = true): number {
+    const builtCount = this.buildings.filter(
+      (b) => b.type === 'harvester' && b.hp > 0 && (!b.team || b.team === this.playerTeam)
+    ).length;
+    if (!includePending) return builtCount;
+    const pendingCount = this.pendingBuilds.filter((pb) => pb.type === 'harvester').length;
+    return builtCount + pendingCount;
+  }
+
+  public getDynamicBuildCost(type: BuildingType): number {
+    return getBuildingDynamicCost(type, this.getPlayerStorageDepotCount(true));
+  }
+
+  public hasActiveStorageDepot(team?: string): boolean {
+    return this.buildings.some(
+      (b) => b.type === 'storage_depot' && b.hp > 0 && (!team || !b.team || b.team === team)
+    );
+  }
+
+  /**
+   * Adds food to the colony respecting the current active storage cap (without destroying existing surplus).
+   */
+  public addColonyFood(
+    amount: number,
+    options?: { bypassCap?: boolean; countGathered?: boolean }
+  ): number {
+    if (amount <= 0) return 0;
+    const cap = calculateColonyFoodCap(this.buildings, this.playerTeam);
+    this.colonyResources.maxFood = cap;
+
+    let added = amount;
+    if (!options?.bypassCap) {
+      const headroom = Math.max(0, cap - this.colonyResources.food);
+      added = Math.min(amount, headroom);
+    }
+
+    if (added > 0) {
+      this.colonyResources.food += added;
+      if (options?.countGathered !== false) {
+        this.stats.foodGathered += added;
+      }
+    }
+    return added;
+  }
+
+  /**
+   * Processes per-wave food upkeep for Storage Depots upgraded to Tiers 5–7 (100/200/300 N).
+   * If food is insufficient, the depot pauses its high-tier cap and temporarily falls back to Tier 4 (10 000 N)
+   * without losing upgrades or destroying stored food.
+   */
+  public processStorageDepotWaveUpkeep(): { totalPaid: number; pausedCount: number; restoredCount: number } {
+    let totalPaid = 0;
+    let pausedCount = 0;
+    let restoredCount = 0;
+
+    for (const b of this.buildings) {
+      if (b.type !== 'storage_depot' || b.hp <= 0) continue;
+      if (b.team && b.team !== this.playerTeam) continue;
+
+      const upkeep = calculateStorageDepotWaveUpkeep(b);
+      if (upkeep <= 0) {
+        b.storageUpkeepPaused = false;
+        continue;
+      }
+
+      if (this.colonyResources.food >= upkeep) {
+        this.colonyResources.food -= upkeep;
+        totalPaid += upkeep;
+        if (b.storageUpkeepPaused) {
+          restoredCount++;
+        }
+        b.storageUpkeepPaused = false;
+      } else {
+        b.storageUpkeepPaused = true;
+        pausedCount++;
+      }
+    }
+
+    this.colonyResources.maxFood = calculateColonyFoodCap(this.buildings, this.playerTeam);
+    if (totalPaid > 0 || pausedCount > 0 || restoredCount > 0) {
+      this.syncUIState();
+    }
+    return { totalPaid, pausedCount, restoredCount };
   }
 
   public updateColonyPopulation() {
     this.colonyResources.maxPopulation = calculateMaxPopulation(this.buildings);
-    const activeAnts = this.ants.filter((a) => a.caste !== 'queen' && !a.isTemporary).length;
+    this.colonyResources.maxFood = calculateColonyFoodCap(this.buildings, this.playerTeam);
+    const activeAnts = this.ants.filter(
+      (a) =>
+        a.caste !== 'queen' &&
+        !a.isTemporary &&
+        a.workerRole !== 'storage_carrier' &&
+        a.workerRole !== 'support_supplier'
+    ).length;
     const reservedTitans = this.buildings.filter((b) => b.type === 'titan_chamber' && b.isProducingTitan).length;
     this.colonyResources.population = activeAnts + reservedTitans;
   }
@@ -937,6 +1149,7 @@ export class AntColonyEngine {
     this.buildMode = type;
     if (type) {
       this.commandCursor = null;
+      this.supportLinkSourceId = null;
     }
     this.refreshCanvasCursor();
     this.syncUIState();
@@ -946,6 +1159,7 @@ export class AntColonyEngine {
     this.commandCursor = this.commandCursor === mode ? null : mode;
     if (this.commandCursor) {
       this.buildMode = null;
+      this.supportLinkSourceId = null;
     }
     this.refreshCanvasCursor();
     this.syncUIState();
@@ -992,13 +1206,18 @@ export class AntColonyEngine {
       return false;
     }
 
+    const existingStorageCount = this.getPlayerStorageDepotCount(true);
+    const existingHarvesterCount = this.getPlayerHarvesterCount(true);
+    const effectiveCost = getBuildingDynamicCost(type, existingStorageCount);
+
     const check = canPlaceBuildingOnGrid(
       type,
       col,
       row,
       this.colonyResources,
       (c, r) => this.getTile(c, r),
-      this.buildings
+      this.buildings,
+      { existingStorageCount, existingHarvesterCount }
     );
     if (!check.canPlace || this.overlapsPendingBuild(col, row, config.tileWidth, config.tileHeight)) {
       sound.playAlert();
@@ -1006,7 +1225,7 @@ export class AntColonyEngine {
     }
 
     // Reserve food immediately so queued blueprints never overspend
-    this.colonyResources.food -= config.costFood;
+    this.colonyResources.food -= effectiveCost;
 
     const { tileWidth, tileHeight } = config;
     const worldX = (col + tileWidth / 2) * TILE_SIZE;
@@ -1021,7 +1240,7 @@ export class AntColonyEngine {
       tileHeight,
       worldX,
       worldY,
-      costFood: config.costFood,
+      costFood: effectiveCost,
     };
 
     const distToSite = Math.hypot(worldX - queen.x, worldY - queen.y);
@@ -1030,7 +1249,7 @@ export class AntColonyEngine {
 
     // If Queen is already right next to the site and has no earlier queued builds, construct immediately!
     if (distToSite <= buildReach && !queenHasQueuedBuilds) {
-      this.finalizeBuildingConstruction(type, col, row, config.costFood);
+      this.finalizeBuildingConstruction(type, col, row, effectiveCost);
     } else {
       this.pendingBuilds.push(pending);
       const order: AntOrder = {
@@ -1057,7 +1276,13 @@ export class AntColonyEngine {
       this.beacons.push({ x: worldX, y: worldY, type: 'rally', life: 0.9 });
     }
 
-    if (!(keepBuildMode && this.colonyResources.food >= config.costFood)) {
+    const nextCost = this.getDynamicBuildCost(type);
+    const canKeepBuilding =
+      keepBuildMode &&
+      this.colonyResources.food >= nextCost &&
+      (type !== 'storage_depot' || this.getPlayerStorageDepotCount(true) < STORAGE_DEPOT_MAX_COUNT) &&
+      (type !== 'harvester' || this.getPlayerHarvesterCount(true) < HARVESTER_MAX_COUNT);
+    if (!canKeepBuilding) {
       this.buildMode = null;
     }
     this.syncUIState();
@@ -1074,14 +1299,17 @@ export class AntColonyEngine {
     const pending = this.pendingBuilds[idx];
     this.pendingBuilds.splice(idx, 1);
 
+    const existingBuiltStorage = this.getPlayerStorageDepotCount(false);
+    const existingBuiltHarvesters = this.getPlayerHarvesterCount(false);
     // Re-validate tile footprint (with unlimited food check since food was already reserved)
     const check = canPlaceBuildingOnGrid(
       pending.type,
       pending.col,
       pending.row,
-      { ...this.colonyResources, food: pending.costFood },
+      { ...this.colonyResources, food: Math.max(pending.costFood, 999999) },
       (c, r) => this.getTile(c, r),
-      this.buildings
+      this.buildings,
+      { existingStorageCount: existingBuiltStorage, existingHarvesterCount: existingBuiltHarvesters }
     );
     if (!check.canPlace) {
       // Refund 100% reserved nectar if site became obstructed
@@ -1130,6 +1358,7 @@ export class AntColonyEngine {
     const building: BuildingEntity = {
       id: `bld_${type}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       type,
+      team: this.playerTeam,
       name: config.name,
       gridX: col,
       gridY: row,
@@ -1142,7 +1371,12 @@ export class AntColonyEngine {
       maxHp: type === 'turret' ? turretStats.maxHp : config.maxHp,
       costFood,
       spawnTimer: 0,
-      spawnInterval: type === 'defense_nest' ? 7.0 : 1.0,
+      spawnInterval:
+        type === 'defense_nest'
+          ? 7.0
+          : type === 'storage_depot' || type === 'support_bastion'
+          ? 6.0
+          : 1.0,
       spawnedUnitIds: [],
       hasSlowUpgrade: false,
       slowRadius: 180,
@@ -1158,6 +1392,17 @@ export class AntColonyEngine {
       turretHpLevel: 0,
       buildingRegenLevel: 0,
       defenseGuardLevel: 0,
+      localFood: type === 'harvester' ? 0 : undefined,
+      localFoodCapacity: type === 'harvester' ? HARVESTER_LOCAL_FOOD_CAP : undefined,
+      harvesterProductionLevel: type === 'harvester' ? 0 : undefined,
+      storageWorkerLevel: type === 'storage_depot' ? 0 : undefined,
+      storageTierLevel: type === 'storage_depot' ? 0 : undefined,
+      storageUpkeepPaused: type === 'storage_depot' ? false : undefined,
+      supportMitigationLevel: type === 'support_bastion' ? 0 : undefined,
+      supportLinkLevel: type === 'support_bastion' ? 0 : undefined,
+      linkedBuildingIds: type === 'support_bastion' ? [] : undefined,
+      internalFood: type === 'support_bastion' ? 0 : undefined,
+      internalFoodCapacity: type === 'support_bastion' ? SUPPORT_BASE_INTERNAL_FOOD_CAP : undefined,
       researchQueue: [],
       regenTimer: 0,
       upkeepTimer: 0,
@@ -1196,15 +1441,41 @@ export class AntColonyEngine {
       });
     }
 
-    // Spawn initial dedicated unit(s) for harvester, soldier chamber, and spitter den (1 unit base)
+    // Spawn initial dedicated unit(s) for harvester, soldier chamber, spitter den, storage depot, support bastion
     if (type === 'harvester') {
       const dedicatedWorker = this.createAnt('worker', worldX, worldY, {
         assignedBuildingId: building.id,
         isCloaked: false,
+        workerRole: 'forager',
       });
       this.ants.push(dedicatedWorker);
       building.spawnedUnitIds.push(dedicatedWorker.id);
       this.spawnParticleBurst(worldX, worldY, '#34d399', 12);
+    } else if (type === 'storage_depot') {
+      const baseWorkers = calculateStorageDepotMaxWorkers(building);
+      for (let w = 0; w < baseWorkers; w++) {
+        const angle = (w * Math.PI * 2) / baseWorkers;
+        const carrier = this.createAnt(
+          'worker',
+          worldX + Math.cos(angle) * 16,
+          worldY + Math.sin(angle) * 16,
+          {
+            assignedBuildingId: building.id,
+            workerRole: 'storage_carrier',
+          }
+        );
+        this.ants.push(carrier);
+        building.spawnedUnitIds.push(carrier.id);
+      }
+      this.spawnParticleBurst(worldX, worldY, '#f59e0b', 18);
+    } else if (type === 'support_bastion') {
+      const supplier = this.createAnt('worker', worldX + 14, worldY + 8, {
+        assignedBuildingId: building.id,
+        workerRole: 'support_supplier',
+      });
+      this.ants.push(supplier);
+      building.spawnedUnitIds.push(supplier.id);
+      this.spawnParticleBurst(worldX, worldY, '#22d3ee', 18);
     } else if (type === 'soldier_chamber') {
       const soldier = this.createAnt('soldier', worldX, worldY + 10, {
         assignedBuildingId: building.id,
@@ -1233,23 +1504,34 @@ export class AntColonyEngine {
     const config = BUILDING_CONFIGS[type];
     if (!config) return false;
 
+    const existingStorageCount = this.getPlayerStorageDepotCount(true);
+    const existingHarvesterCount = this.getPlayerHarvesterCount(true);
+    const effectiveCost = getBuildingDynamicCost(type, existingStorageCount);
+
     const check = canPlaceBuildingOnGrid(
       type,
       col,
       row,
       this.colonyResources,
       (c, r) => this.getTile(c, r),
-      this.buildings
+      this.buildings,
+      { existingStorageCount, existingHarvesterCount }
     );
     if (!check.canPlace) {
       sound.playAlert();
       return false;
     }
 
-    this.colonyResources.food -= config.costFood;
-    this.finalizeBuildingConstruction(type, col, row, config.costFood);
+    this.colonyResources.food -= effectiveCost;
+    this.finalizeBuildingConstruction(type, col, row, effectiveCost);
 
-    if (!(keepBuildMode && this.colonyResources.food >= config.costFood)) {
+    const nextCost = this.getDynamicBuildCost(type);
+    const canKeepBuilding =
+      keepBuildMode &&
+      this.colonyResources.food >= nextCost &&
+      (type !== 'storage_depot' || this.getPlayerStorageDepotCount(true) < STORAGE_DEPOT_MAX_COUNT) &&
+      (type !== 'harvester' || this.getPlayerHarvesterCount(true) < HARVESTER_MAX_COUNT);
+    if (!canKeepBuilding) {
       this.buildMode = null;
     }
     this.syncUIState();
@@ -1257,9 +1539,10 @@ export class AntColonyEngine {
   }
 
   public cancelBuildMode(): boolean {
-    if (!this.buildMode && !this.commandCursor) return false;
+    if (!this.buildMode && !this.commandCursor && !this.supportLinkSourceId) return false;
     this.buildMode = null;
     this.commandCursor = null;
+    this.supportLinkSourceId = null;
     this.refreshCanvasCursor();
     this.syncUIState();
     return true;
@@ -1928,6 +2211,320 @@ export class AntColonyEngine {
     return true;
   }
 
+  /**
+   * Queues a personal Forager Nest production multiplier upgrade (1500 N -> x2, 3500 N -> x4).
+   * Strictly requires all 20/20 Forager Nests to be actively built before starting!
+   * Existing upgraded nests keep their bonus even if a nest is later destroyed (back to 19/20).
+   */
+  public queueHarvesterProductionUpgrade(buildingId: string): boolean {
+    const nest = this.buildings.find((b) => b.id === buildingId && b.type === 'harvester' && b.hp > 0);
+    if (!nest) return false;
+    if (!nest.researchQueue) nest.researchQueue = [];
+
+    const activeHarvesters = this.getPlayerHarvesterCount(false);
+    if (activeHarvesters < HARVESTER_MAX_COUNT) {
+      sound.playAlert();
+      return false;
+    }
+
+    const currentLvl = nest.harvesterProductionLevel || 0;
+    const queuedCount = nest.researchQueue.filter((q) => q.upgradeId === 'harvesterProductionLevel').length;
+    const effectiveLvl = currentLvl + queuedCount;
+    const costFood = getHarvesterProductionUpgradeCost(effectiveLvl);
+
+    const check = canQueueResearch(
+      nest.researchQueue,
+      'harvesterProductionLevel',
+      currentLvl,
+      HARVESTER_PRODUCTION_MAX_LEVEL,
+      this.colonyResources.food,
+      costFood
+    );
+    if (!check.ok) {
+      sound.playAlert();
+      return false;
+    }
+
+    const targetLevel = effectiveLvl + 1;
+    const nextMult = getHarvesterProductionMultiplier(targetLevel);
+    const duration = getHarvesterProductionUpgradeDuration(targetLevel);
+    this.colonyResources.food -= costFood;
+    nest.researchQueue.push({
+      id: `hres_${nest.id}_prod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      upgradeId: 'harvesterProductionLevel',
+      name: `Production ×${nextMult}`,
+      targetLevel,
+      costFood,
+      duration,
+      remaining: duration,
+    });
+
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Queues a personal Storage Depot Worker upgrade (200 N -> 3 workers, 500 N -> 4 workers max).
+   */
+  public queueStorageWorkerUpgrade(buildingId: string): boolean {
+    const depot = this.buildings.find((b) => b.id === buildingId && b.type === 'storage_depot');
+    if (!depot) return false;
+    if (!depot.researchQueue) depot.researchQueue = [];
+
+    const currentLvl = depot.storageWorkerLevel || 0;
+    const queuedCount = depot.researchQueue.filter((q) => q.upgradeId === 'storageWorkerLevel').length;
+    const effectiveLvl = currentLvl + queuedCount;
+    const costFood = getStorageWorkerUpgradeCost(effectiveLvl);
+
+    const check = canQueueResearch(
+      depot.researchQueue,
+      'storageWorkerLevel',
+      currentLvl,
+      STORAGE_WORKER_UPGRADE_COSTS.length,
+      this.colonyResources.food,
+      costFood
+    );
+    if (!check.ok) {
+      sound.playAlert();
+      return false;
+    }
+
+    const targetLevel = effectiveLvl + 1;
+    const duration = getResearchDuration(targetLevel);
+    this.colonyResources.food -= costFood;
+    depot.researchQueue.push({
+      id: `sres_${depot.id}_worker_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      upgradeId: 'storageWorkerLevel',
+      name: `Ouvrier Porteur (${2 + targetLevel}/4)`,
+      targetLevel,
+      costFood,
+      duration,
+      remaining: duration,
+    });
+
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Queues a personal Storage Depot Capacity Tier upgrade (+2000 cap per tier, 7 tiers max).
+   * Tiers 5, 6, 7 incur per-wave upkeep (100/200/300 N).
+   */
+  public queueStorageTierUpgrade(buildingId: string): boolean {
+    const depot = this.buildings.find((b) => b.id === buildingId && b.type === 'storage_depot');
+    if (!depot) return false;
+    if (!depot.researchQueue) depot.researchQueue = [];
+
+    const currentLvl = depot.storageTierLevel || 0;
+    const queuedCount = depot.researchQueue.filter((q) => q.upgradeId === 'storageTierLevel').length;
+    const effectiveLvl = currentLvl + queuedCount;
+    const costFood = getStorageTierUpgradeCost(effectiveLvl);
+
+    const check = canQueueResearch(
+      depot.researchQueue,
+      'storageTierLevel',
+      currentLvl,
+      STORAGE_MAX_TIER,
+      this.colonyResources.food,
+      costFood
+    );
+    if (!check.ok) {
+      sound.playAlert();
+      return false;
+    }
+
+    const targetLevel = effectiveLvl + 1;
+    const duration = getResearchDuration(Math.min(4, targetLevel));
+    this.colonyResources.food -= costFood;
+    depot.researchQueue.push({
+      id: `sres_${depot.id}_tier_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      upgradeId: 'storageTierLevel',
+      name: `Palier Stockage ${targetLevel}/7`,
+      targetLevel,
+      costFood,
+      duration,
+      remaining: duration,
+    });
+
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Queues a personal Support Bastion Mitigation upgrade (+10% dmg reduction per tier, 6 tiers max -> 70%).
+   */
+  public queueSupportMitigationUpgrade(buildingId: string): boolean {
+    const bastion = this.buildings.find((b) => b.id === buildingId && b.type === 'support_bastion');
+    if (!bastion) return false;
+    if (!bastion.researchQueue) bastion.researchQueue = [];
+
+    const currentLvl = bastion.supportMitigationLevel || 0;
+    const queuedCount = bastion.researchQueue.filter((q) => q.upgradeId === 'supportMitigationLevel').length;
+    const effectiveLvl = currentLvl + queuedCount;
+    const costFood = getSupportMitigationUpgradeCost(effectiveLvl);
+
+    const check = canQueueResearch(
+      bastion.researchQueue,
+      'supportMitigationLevel',
+      currentLvl,
+      SUPPORT_MAX_MITIGATION_LEVEL,
+      this.colonyResources.food,
+      costFood
+    );
+    if (!check.ok) {
+      sound.playAlert();
+      return false;
+    }
+
+    const targetLevel = effectiveLvl + 1;
+    const duration = getResearchDuration(Math.min(4, targetLevel));
+    this.colonyResources.food -= costFood;
+    bastion.researchQueue.push({
+      id: `bres_${bastion.id}_mit_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      upgradeId: 'supportMitigationLevel',
+      name: `Bouclier ${Math.round((0.1 + targetLevel * 0.1) * 100)}%`,
+      targetLevel,
+      costFood,
+      duration,
+      remaining: duration,
+    });
+
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Queues a personal Support Bastion Link Capacity upgrade (200 N -> 3 buildings, 500 N -> 4 buildings max).
+   */
+  public queueSupportLinkUpgrade(buildingId: string): boolean {
+    const bastion = this.buildings.find((b) => b.id === buildingId && b.type === 'support_bastion');
+    if (!bastion) return false;
+    if (!bastion.researchQueue) bastion.researchQueue = [];
+
+    const currentLvl = bastion.supportLinkLevel || 0;
+    const queuedCount = bastion.researchQueue.filter((q) => q.upgradeId === 'supportLinkLevel').length;
+    const effectiveLvl = currentLvl + queuedCount;
+    const costFood = getSupportLinkUpgradeCost(effectiveLvl);
+
+    const check = canQueueResearch(
+      bastion.researchQueue,
+      'supportLinkLevel',
+      currentLvl,
+      SUPPORT_LINK_UPGRADE_COSTS.length,
+      this.colonyResources.food,
+      costFood
+    );
+    if (!check.ok) {
+      sound.playAlert();
+      return false;
+    }
+
+    const targetLevel = effectiveLvl + 1;
+    const duration = getResearchDuration(targetLevel);
+    this.colonyResources.food -= costFood;
+    bastion.researchQueue.push({
+      id: `bres_${bastion.id}_link_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      upgradeId: 'supportLinkLevel',
+      name: `Liaison Soutien (${2 + targetLevel}/4)`,
+      targetLevel,
+      costFood,
+      duration,
+      remaining: duration,
+    });
+
+    sound.playSelect();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Enters or toggles adjacent building link selection mode for a Support Bastion.
+   */
+  public enterSupportLinkMode(buildingId: string): boolean {
+    const bastion = this.buildings.find((b) => b.id === buildingId && b.type === 'support_bastion' && b.hp > 0);
+    if (!bastion) return false;
+    if (this.supportLinkSourceId === buildingId) {
+      this.supportLinkSourceId = null;
+    } else {
+      this.supportLinkSourceId = buildingId;
+      this.buildMode = null;
+      this.commandCursor = null;
+    }
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return this.supportLinkSourceId === buildingId;
+  }
+
+  public cancelSupportLinkMode(): boolean {
+    if (!this.supportLinkSourceId) return false;
+    this.supportLinkSourceId = null;
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Links or unlinks an adjacent (<= 1 tile, including diagonals) friendly building to a Support Bastion.
+   * Anti-stacking: linking a building automatically unlinks it from any other Support Bastion.
+   */
+  public toggleSupportBuildingLink(
+    supportId: string,
+    targetBuildingId: string
+  ): { ok: boolean; linked: boolean; reason?: string } {
+    const bastion = this.buildings.find((b) => b.id === supportId && b.type === 'support_bastion' && b.hp > 0);
+    const target = this.buildings.find((b) => b.id === targetBuildingId && b.hp > 0);
+    if (!bastion || !target) {
+      return { ok: false, linked: false, reason: 'Bâtiment introuvable.' };
+    }
+    if (bastion.id === target.id) {
+      return { ok: false, linked: false, reason: 'Un Bastion ne peut pas se protéger lui-même.' };
+    }
+    if (bastion.team && target.team && bastion.team !== target.team) {
+      return { ok: false, linked: false, reason: 'Impossible de lier un bâtiment ennemi.' };
+    }
+    if (!areBuildingsAdjacentOneTile(bastion, target)) {
+      sound.playAlert();
+      return { ok: false, linked: false, reason: 'Le bâtiment doit être adjacent (1 bloc max autour du Bastion).' };
+    }
+
+    if (!bastion.linkedBuildingIds) bastion.linkedBuildingIds = [];
+    // Clean stale IDs first
+    bastion.linkedBuildingIds = bastion.linkedBuildingIds.filter((id) =>
+      this.buildings.some((b) => b.id === id && b.hp > 0)
+    );
+
+    const existingIdx = bastion.linkedBuildingIds.indexOf(target.id);
+    if (existingIdx !== -1) {
+      bastion.linkedBuildingIds.splice(existingIdx, 1);
+      sound.playSelect();
+      this.syncUIState();
+      return { ok: true, linked: false };
+    }
+
+    const maxLinks = calculateSupportMaxLinks(bastion);
+    if (bastion.linkedBuildingIds.length >= maxLinks) {
+      sound.playAlert();
+      return { ok: false, linked: false, reason: `Limite atteinte (${maxLinks} bâtiments liés max).` };
+    }
+
+    // Anti-stacking guard: unlink target from any other Support Bastion
+    for (const other of this.buildings) {
+      if (other.id !== bastion.id && other.type === 'support_bastion' && other.linkedBuildingIds) {
+        other.linkedBuildingIds = other.linkedBuildingIds.filter((id) => id !== target.id);
+      }
+    }
+
+    bastion.linkedBuildingIds.push(target.id);
+    sound.playUpgrade();
+    this.spawnParticleBurst(target.worldX, target.worldY, '#22d3ee', 14);
+    this.syncUIState();
+    return { ok: true, linked: true };
+  }
+
   // Events & Controls
   private bindEvents() {
     if (typeof window === 'undefined') return;
@@ -1945,6 +2542,16 @@ export class AntColonyEngine {
       const worldPos = this.screenToWorld(screenX, screenY);
 
       if (e.button === 0) {
+        if (this.supportLinkSourceId) {
+          const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 10);
+          if (clickedBld && clickedBld.id !== this.supportLinkSourceId) {
+            this.toggleSupportBuildingLink(this.supportLinkSourceId, clickedBld.id);
+          } else {
+            this.cancelSupportLinkMode();
+          }
+          return;
+        }
+
         if (this.buildMode) {
           const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
           if (tile) {
@@ -1982,7 +2589,7 @@ export class AntColonyEngine {
         this.middlePanStart = { mouseX: screenX, mouseY: screenY, camX: this.cameraX, camY: this.cameraY };
         this.applyCanvasCursor('grabbing');
       } else if (e.button === 2) {
-        if (this.buildMode || this.commandCursor) {
+        if (this.buildMode || this.commandCursor || this.supportLinkSourceId) {
           this.cancelBuildMode();
           return;
         }
@@ -4020,6 +4627,14 @@ export class AntColonyEngine {
       }
     }
 
+    if (this.gameMode !== 'waves') {
+      this.pvpStorageUpkeepTimer += dt;
+      if (this.pvpStorageUpkeepTimer >= 45) {
+        this.pvpStorageUpkeepTimer -= 45;
+        this.processStorageDepotWaveUpkeep();
+      }
+    }
+
     this.updateQueenResearch(dt);
     this.updateBuildings(dt);
     this.updateAnts(dt);
@@ -4068,6 +4683,9 @@ export class AntColonyEngine {
         selectedBuilding: this.selectedBuilding
           ? {
               ...this.selectedBuilding,
+              linkedBuildingIds: this.selectedBuilding.linkedBuildingIds
+                ? [...this.selectedBuilding.linkedBuildingIds]
+                : undefined,
               researchQueue: this.selectedBuilding.researchQueue
                 ? this.selectedBuilding.researchQueue.map((r) => ({ ...r }))
                 : [],
@@ -4102,6 +4720,10 @@ export class AntColonyEngine {
         pendingBuildsCount: this.pendingBuilds.length,
         controlGroups: this.getControlGroupCounts(),
         queenResearchQueue: this.queenResearchQueue.map((r) => ({ ...r })),
+        supportLinkSourceId: this.supportLinkSourceId,
+        storageDepotCount: this.getPlayerStorageDepotCount(true),
+        harvesterCount: this.getPlayerHarvesterCount(true),
+        harvesterBuiltCount: this.getPlayerHarvesterCount(false),
       });
     }
   }
@@ -4246,10 +4868,59 @@ export class AntColonyEngine {
       }
     });
 
+    const unbindReconnect = multiplayer.on('peer_reconnected', (info: { playerId?: string }) => {
+      if (!multiplayer.isHostRole) return;
+      const queens = this.ants
+        .filter((a) => a.caste === 'queen')
+        .map((q) => ({
+          team: q.team,
+          x: Math.round(q.x),
+          y: Math.round(q.y),
+          hp: Math.round(q.hp),
+          maxHp: Math.round(q.maxHp),
+          queenType: q.queenType,
+        }));
+      multiplayer.sendStateSnapshot(
+        {
+          waveNumber: this.wave.waveNumber,
+          timeRemaining: this.wave.timeRemaining,
+          queens,
+          ctfState: this.gameMode === 'ctf' ? this.ctfState : undefined,
+        },
+        info?.playerId
+      );
+    });
+
+    const unbindSnapshot = multiplayer.on('state_snapshot', (snap: any) => {
+      if (!snap || multiplayer.isHostRole) return;
+      if (Array.isArray(snap.queens)) {
+        for (const qSnap of snap.queens) {
+          if (qSnap.team === this.playerTeam) continue;
+          const remoteQueen = this.ants.find((a) => a.caste === 'queen' && a.team === qSnap.team);
+          if (remoteQueen) {
+            remoteQueen.x = qSnap.x;
+            remoteQueen.y = qSnap.y;
+            remoteQueen.hp = qSnap.hp;
+            if (qSnap.queenType === 'fire' || qSnap.queenType === 'standard') {
+              remoteQueen.queenType = qSnap.queenType;
+            }
+          }
+        }
+      }
+      if (typeof snap.waveNumber === 'number' && snap.waveNumber > this.wave.waveNumber) {
+        this.wave.waveNumber = snap.waveNumber;
+      }
+      if (snap.ctfState && this.gameMode === 'ctf') {
+        this.ctfState = { ...this.ctfState, ...snap.ctfState };
+      }
+    });
+
     this.unbindPeerListeners = () => {
       unbindAction();
       unbindSync();
       unbindCTF();
+      unbindReconnect();
+      unbindSnapshot();
     };
   }
 
@@ -4299,14 +4970,82 @@ export class AntColonyEngine {
         }
       }
 
-      // Harvester Building in Passive Siphon Mode: +2 food every 4s!
+      // Harvester Building in Passive Siphon Mode: +2 food every 4s (x2 -> +4, x4 -> +8 with personal upgrade!)
       if (b.type === 'harvester' && b.mode === 'passive_siphon') {
         b.passiveTimer = (b.passiveTimer || 0) + dt;
         if (b.passiveTimer >= 4.0) {
           b.passiveTimer = 0;
-          this.colonyResources.food += 2;
-          this.stats.foodGathered += 2;
+          const siphonYield = 2 * getHarvesterProductionMultiplier(b.harvesterProductionLevel || 0);
+          if (this.hasActiveStorageDepot(b.team)) {
+            const cap = b.localFoodCapacity || getHarvesterLocalFoodCap(b.harvesterProductionLevel || 0);
+            b.localFood = Math.min(cap, (b.localFood || 0) + siphonYield);
+          } else {
+            this.addColonyFood(siphonYield);
+          }
           this.spawnParticleBurst(b.worldX, b.worldY, '#22c55e', 4);
+        }
+      }
+
+      // Storage Depot: auto-restore paused high-tier upkeep if food becomes available + maintain 2..4 carrier workers
+      if (b.type === 'storage_depot') {
+        if (b.storageUpkeepPaused) {
+          const upkeep = calculateStorageDepotWaveUpkeep(b);
+          if (upkeep > 0 && this.colonyResources.food >= upkeep) {
+            this.colonyResources.food -= upkeep;
+            b.storageUpkeepPaused = false;
+            this.colonyResources.maxFood = calculateColonyFoodCap(this.buildings, this.playerTeam);
+            this.spawnParticleBurst(b.worldX, b.worldY, '#fbbf24', 12);
+          }
+        }
+        b.spawnedUnitIds = b.spawnedUnitIds.filter((id) =>
+          this.ants.some((a) => a.id === id && a.hp > 0)
+        );
+        const maxCarriers = calculateStorageDepotMaxWorkers(b);
+        if (b.spawnedUnitIds.length < maxCarriers && b.spawnTimer >= b.spawnInterval) {
+          b.spawnTimer = 0;
+          const carrier = this.createAnt(
+            'worker',
+            b.worldX + (Math.random() - 0.5) * 24,
+            b.worldY + (Math.random() - 0.5) * 24,
+            {
+              assignedBuildingId: b.id,
+              workerRole: 'storage_carrier',
+              team: b.team,
+            }
+          );
+          this.ants.push(carrier);
+          b.spawnedUnitIds.push(carrier.id);
+          this.spawnParticleBurst(b.worldX, b.worldY, '#f59e0b', 8);
+        }
+      }
+
+      // Support Bastion: prune dead/out-of-range links + maintain 1 dedicated supplier worker
+      if (b.type === 'support_bastion') {
+        b.internalFoodCapacity = calculateSupportInternalFoodCap(b);
+        if (b.linkedBuildingIds && b.linkedBuildingIds.length > 0) {
+          b.linkedBuildingIds = b.linkedBuildingIds.filter((id) => {
+            const target = this.buildings.find((tb) => tb.id === id && tb.hp > 0);
+            return Boolean(target && areBuildingsAdjacentOneTile(b, target));
+          });
+        }
+        b.spawnedUnitIds = b.spawnedUnitIds.filter((id) =>
+          this.ants.some((a) => a.id === id && a.hp > 0)
+        );
+        if (b.spawnedUnitIds.length < 1 && b.spawnTimer >= b.spawnInterval) {
+          b.spawnTimer = 0;
+          const supplier = this.createAnt(
+            'worker',
+            b.worldX + (Math.random() - 0.5) * 20,
+            b.worldY + (Math.random() - 0.5) * 20,
+            {
+              assignedBuildingId: b.id,
+              workerRole: 'support_supplier',
+              team: b.team,
+            }
+          );
+          this.ants.push(supplier);
+          b.spawnedUnitIds.push(supplier.id);
+          this.spawnParticleBurst(b.worldX, b.worldY, '#22d3ee', 8);
         }
       }
 
@@ -4350,6 +5089,43 @@ export class AntColonyEngine {
             b.spawnTimer = b.spawnInterval;
             sound.playUpgrade();
             this.spawnParticleBurst(b.worldX, b.worldY, '#c084fc', 20);
+          } else if (activeResearch.upgradeId === 'storageWorkerLevel') {
+            b.storageWorkerLevel = Math.min(
+              STORAGE_WORKER_UPGRADE_COSTS.length,
+              (b.storageWorkerLevel || 0) + 1
+            );
+            b.spawnTimer = b.spawnInterval;
+            sound.playUpgrade();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#f59e0b', 20);
+          } else if (activeResearch.upgradeId === 'storageTierLevel') {
+            b.storageTierLevel = Math.min(STORAGE_MAX_TIER, (b.storageTierLevel || 0) + 1);
+            b.storageUpkeepPaused = false;
+            this.colonyResources.maxFood = calculateColonyFoodCap(this.buildings, this.playerTeam);
+            sound.playUpgrade();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#fbbf24', 22);
+          } else if (activeResearch.upgradeId === 'supportMitigationLevel') {
+            b.supportMitigationLevel = Math.min(
+              SUPPORT_MAX_MITIGATION_LEVEL,
+              (b.supportMitigationLevel || 0) + 1
+            );
+            b.internalFoodCapacity = calculateSupportInternalFoodCap(b);
+            sound.playUpgrade();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#22d3ee', 22);
+          } else if (activeResearch.upgradeId === 'harvesterProductionLevel') {
+            b.harvesterProductionLevel = Math.min(
+              HARVESTER_PRODUCTION_MAX_LEVEL,
+              (b.harvesterProductionLevel || 0) + 1
+            );
+            b.localFoodCapacity = getHarvesterLocalFoodCap(b.harvesterProductionLevel);
+            sound.playUpgrade();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#10b981', 24);
+          } else if (activeResearch.upgradeId === 'supportLinkLevel') {
+            b.supportLinkLevel = Math.min(
+              SUPPORT_LINK_UPGRADE_COSTS.length,
+              (b.supportLinkLevel || 0) + 1
+            );
+            sound.playUpgrade();
+            this.spawnParticleBurst(b.worldX, b.worldY, '#38bdf8', 20);
           }
           this.syncUIState();
         }
@@ -4651,6 +5427,8 @@ export class AntColonyEngine {
   }
 
   private spawnWave(waveNum: number) {
+    // Charge per-wave Storage Depot high-tier upkeep (tiers 5-7: 100/200/300 N)
+    this.processStorageDepotWaveUpkeep();
     const spawns = generateWaveEnemies(waveNum);
     sound.playAlert();
     this.cameraShake = 5;
@@ -4832,6 +5610,211 @@ export class AntColonyEngine {
         continue;
       }
 
+      // Storage Depot Carrier Worker: collects buffered food from Forager Nests and delivers it to its Storage Depot
+      if (ant.caste === 'worker' && ant.workerRole === 'storage_carrier' && ant.assignedBuildingId) {
+        const homeDepot = this.buildings.find(
+          (b) => b.id === ant.assignedBuildingId && b.type === 'storage_depot' && b.hp > 0
+        );
+        if (!homeDepot) {
+          this.ants.splice(i, 1);
+          continue;
+        }
+        if (!isPlayerManualControl && !ant.hasManualOrder) {
+          if (ant.carryingAmount > 0) {
+            const targetPos = { x: homeDepot.worldX, y: homeDepot.worldY };
+            const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, homeDepot.radius + 10);
+            if (nav.moved) ant.legPhase += dt * 15;
+            if (nav.arrived) {
+              const added = this.addColonyFood(ant.carryingAmount);
+              if (added > 0) {
+                ant.carryingAmount = Math.max(0, ant.carryingAmount - added);
+                sound.playGather();
+                this.spawnParticleBurst(homeDepot.worldX, homeDepot.worldY, '#f59e0b', 6);
+                if (ant.carryingAmount <= 0) {
+                  ant.carryingAmount = 0;
+                  ant.carryingType = null;
+                }
+              }
+              ant.pathWaypoints = undefined;
+              ant.pathIndex = 0;
+            }
+          } else {
+            let bestHarvester: BuildingEntity | null = null;
+            let bestScore = Infinity;
+            for (const b of this.buildings) {
+              if (
+                b.type === 'harvester' &&
+                b.hp > 0 &&
+                (!ant.team || !b.team || b.team === ant.team) &&
+                (b.localFood || 0) >= 1
+              ) {
+                const dist = Math.hypot(b.worldX - ant.x, b.worldY - ant.y);
+                const score = dist - (b.localFood || 0) * 1.5;
+                if (score < bestScore) {
+                  bestScore = score;
+                  bestHarvester = b;
+                }
+              }
+            }
+            if (bestHarvester) {
+              const targetPos = { x: bestHarvester.worldX, y: bestHarvester.worldY };
+              const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, bestHarvester.radius + 10);
+              if (nav.moved) ant.legPhase += dt * 15;
+              if (nav.arrived) {
+                const available = Math.floor(bestHarvester.localFood || 0);
+                const take = Math.min(STORAGE_CARRIER_CAPACITY, available);
+                if (take > 0) {
+                  bestHarvester.localFood = Math.max(0, (bestHarvester.localFood || 0) - take);
+                  ant.carryingType = 'food';
+                  ant.carryingAmount = take;
+                  sound.playGather();
+                }
+                ant.pathWaypoints = undefined;
+                ant.pathIndex = 0;
+              }
+            } else {
+              // Idle near home depot when no harvester has buffered food
+              const dHome = Math.hypot(homeDepot.worldX - ant.x, homeDepot.worldY - ant.y);
+              if (dHome > homeDepot.radius + 26) {
+                const nav = navigateUnitWithAvoidance(
+                  ant,
+                  { x: homeDepot.worldX, y: homeDepot.worldY },
+                  speed * dt,
+                  dt,
+                  this.mapTiles,
+                  homeDepot.radius + 18
+                );
+                if (nav.moved) ant.legPhase += dt * 12;
+              }
+            }
+          }
+          continue;
+        }
+      }
+
+      // Support Bastion Supplier Worker: refills internalFood from nearest Storage Depot first,
+      // falling back to nearest Forager Nest (localFood) in last resort!
+      if (ant.caste === 'worker' && ant.workerRole === 'support_supplier' && ant.assignedBuildingId) {
+        const homeBastion = this.buildings.find(
+          (b) => b.id === ant.assignedBuildingId && b.type === 'support_bastion' && b.hp > 0
+        );
+        if (!homeBastion) {
+          this.ants.splice(i, 1);
+          continue;
+        }
+        if (!isPlayerManualControl && !ant.hasManualOrder) {
+          const internalCap = calculateSupportInternalFoodCap(homeBastion);
+          homeBastion.internalFoodCapacity = internalCap;
+          const currentInternal = homeBastion.internalFood || 0;
+
+          if (ant.carryingAmount > 0) {
+            const targetPos = { x: homeBastion.worldX, y: homeBastion.worldY };
+            const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, homeBastion.radius + 10);
+            if (nav.moved) ant.legPhase += dt * 15;
+            if (nav.arrived) {
+              const room = Math.max(0, internalCap - currentInternal);
+              const delivered = Math.min(ant.carryingAmount, room);
+              if (delivered > 0) {
+                homeBastion.internalFood = currentInternal + delivered;
+                ant.carryingAmount = Math.max(0, ant.carryingAmount - delivered);
+                sound.playGather();
+                this.spawnParticleBurst(homeBastion.worldX, homeBastion.worldY, '#22d3ee', 6);
+              }
+              if (ant.carryingAmount <= 0.01) {
+                ant.carryingAmount = 0;
+                ant.carryingType = null;
+              }
+              ant.pathWaypoints = undefined;
+              ant.pathIndex = 0;
+            }
+          } else if (currentInternal < internalCap - 0.5) {
+            // Priority 1: Nearest Storage Depot (draws from colony food)
+            let targetSource: BuildingEntity | null = null;
+            let sourceKind: 'depot' | 'harvester' | null = null;
+
+            if (this.colonyResources.food >= 1) {
+              let minDepotDist = Infinity;
+              for (const b of this.buildings) {
+                if (
+                  b.type === 'storage_depot' &&
+                  b.hp > 0 &&
+                  (!ant.team || !b.team || b.team === ant.team)
+                ) {
+                  const d = Math.hypot(b.worldX - ant.x, b.worldY - ant.y);
+                  if (d < minDepotDist) {
+                    minDepotDist = d;
+                    targetSource = b;
+                    sourceKind = 'depot';
+                  }
+                }
+              }
+            }
+
+            // Priority 2 (Last Resort Fallback): Nearest Forager Nest with localFood > 0
+            if (!targetSource) {
+              let minHarvDist = Infinity;
+              for (const b of this.buildings) {
+                if (
+                  b.type === 'harvester' &&
+                  b.hp > 0 &&
+                  (!ant.team || !b.team || b.team === ant.team) &&
+                  (b.localFood || 0) >= 1
+                ) {
+                  const d = Math.hypot(b.worldX - ant.x, b.worldY - ant.y);
+                  if (d < minHarvDist) {
+                    minHarvDist = d;
+                    targetSource = b;
+                    sourceKind = 'harvester';
+                  }
+                }
+              }
+            }
+
+            if (targetSource && sourceKind) {
+              const targetPos = { x: targetSource.worldX, y: targetSource.worldY };
+              const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, targetSource.radius + 10);
+              if (nav.moved) ant.legPhase += dt * 15;
+              if (nav.arrived) {
+                const needed = Math.ceil(Math.max(0, internalCap - currentInternal));
+                if (sourceKind === 'depot') {
+                  const take = Math.min(SUPPORT_SUPPLIER_CAPACITY, Math.floor(this.colonyResources.food), needed);
+                  if (take > 0) {
+                    this.colonyResources.food -= take;
+                    ant.carryingType = 'food';
+                    ant.carryingAmount = take;
+                    sound.playGather();
+                  }
+                } else {
+                  const take = Math.min(SUPPORT_SUPPLIER_CAPACITY, Math.floor(targetSource.localFood || 0), needed);
+                  if (take > 0) {
+                    targetSource.localFood = Math.max(0, (targetSource.localFood || 0) - take);
+                    ant.carryingType = 'food';
+                    ant.carryingAmount = take;
+                    sound.playGather();
+                  }
+                }
+                ant.pathWaypoints = undefined;
+                ant.pathIndex = 0;
+              }
+            } else {
+              const dHome = Math.hypot(homeBastion.worldX - ant.x, homeBastion.worldY - ant.y);
+              if (dHome > homeBastion.radius + 24) {
+                const nav = navigateUnitWithAvoidance(
+                  ant,
+                  { x: homeBastion.worldX, y: homeBastion.worldY },
+                  speed * dt,
+                  dt,
+                  this.mapTiles,
+                  homeBastion.radius + 16
+                );
+                if (nav.moved) ant.legPhase += dt * 12;
+              }
+            }
+          }
+          continue;
+        }
+      }
+
       // Harvester Worker Behavior: ONLY workers assigned to harvesters harvest food automatically
       // When commanded manually by the player (e.g. Move / Disengage out of danger), obey player control first!
       if (ant.caste === 'worker' && ant.assignedBuildingId) {
@@ -4847,26 +5830,60 @@ export class AntColonyEngine {
 
         if (!isPlayerManualControl && !ant.hasManualOrder) {
           if (ant.carryingAmount > 0) {
-            // Return to the NEAREST Forager Nest (nid d'ouvrier le plus proche)
-            const targetNest = this.getNearestForagerNest(ant.x, ant.y, ant.team) || homeBuilding;
+            const depotActive = this.hasActiveStorageDepot(ant.team);
+            // Smart deposit target: accounts for current localFood AND food already en route from other workers!
+            const targetNest =
+              selectSmartForagerDepositTarget(ant, this.buildings, this.ants, depotActive) ||
+              homeBuilding;
+
+            if (ant.depositTargetBuildingId !== targetNest.id) {
+              ant.depositTargetBuildingId = targetNest.id;
+              ant.pathWaypoints = undefined;
+              ant.pathIndex = 0;
+            }
+
             const targetPos = { x: targetNest.worldX, y: targetNest.worldY };
             const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, targetNest.radius + 10);
             if (nav.moved) {
               ant.legPhase += dt * 14;
             }
             if (nav.arrived) {
-              // Deposit (boosted by workerHarvestSpeedLevel extraction efficiency)
-              const deposited = calculateWorkerHarvestYield(ant.carryingAmount, this.upgrades);
-              this.colonyResources.food += deposited;
-              this.stats.foodGathered += deposited;
-              sound.playGather();
-              this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
-              ant.carryingAmount = 0;
-              ant.carryingType = null;
+              if (depotActive) {
+                const cap =
+                  targetNest.localFoodCapacity ||
+                  getHarvesterLocalFoodCap(targetNest.harvesterProductionLevel || 0);
+                const room = Math.max(0, cap - (targetNest.localFood || 0));
+                const stored = Math.min(ant.carryingAmount, room);
+                if (stored > 0) {
+                  targetNest.localFood = (targetNest.localFood || 0) + stored;
+                  ant.carryingAmount = Math.max(0, ant.carryingAmount - stored);
+                  sound.playGather();
+                  this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
+                  if (ant.carryingAmount <= 0) {
+                    ant.carryingAmount = 0;
+                    ant.carryingType = null;
+                    ant.depositTargetBuildingId = undefined;
+                  } else {
+                    // Partial deposit: keep exact remainder and immediately re-route to another open nest
+                    ant.depositTargetBuildingId = undefined;
+                  }
+                } else {
+                  // Target nest became full right before arrival: clear reservation to divert on next tick
+                  ant.depositTargetBuildingId = undefined;
+                }
+              } else {
+                this.addColonyFood(ant.carryingAmount);
+                sound.playGather();
+                this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
+                ant.carryingAmount = 0;
+                ant.carryingType = null;
+                ant.depositTargetBuildingId = undefined;
+              }
               ant.pathWaypoints = undefined;
               ant.pathIndex = 0;
             }
           } else {
+            ant.depositTargetBuildingId = undefined;
             // Search closest active food node in central zone
             let closestRes: ResourceNode | null = null;
             let closestDist = Infinity;
@@ -4889,11 +5906,13 @@ export class AntColonyEngine {
                 ant.legPhase += dt * 14;
               }
               if (nav.arrived) {
-                // Harvest: Max 10 food per trip as requested!
+                // Harvest: base up to 10 food per trip, scaled by worker harvest upgrade AND origin building's personal x2/x4 tier!
                 const harvestAmt = Math.min(closestRes.amount, WORKER_MAX_CARRY_CAPACITY);
                 closestRes.amount -= harvestAmt;
+                const prodMult = getHarvesterProductionMultiplier(homeBuilding.harvesterProductionLevel || 0);
                 ant.carryingType = 'food';
-                ant.carryingAmount = harvestAmt;
+                ant.carryingAmount = calculateWorkerHarvestYield(harvestAmt, this.upgrades) * prodMult;
+                ant.depositTargetBuildingId = undefined;
                 ant.pathWaypoints = undefined;
                 ant.pathIndex = 0;
                 sound.playGather();
@@ -5298,13 +6317,31 @@ export class AntColonyEngine {
             const isNearNest = nearestNest && Math.hypot(nearestNest.worldX - ant.x, nearestNest.worldY - ant.y) <= nearestNest.radius + 30;
             const isNearQueen = queen && Math.hypot(queen.x - ant.x, queen.y - ant.y) <= queen.radius + 30;
             if (isNearNest || isNearQueen) {
-              const deposited = calculateWorkerHarvestYield(ant.carryingAmount, this.upgrades);
-              this.colonyResources.food += deposited;
-              this.stats.foodGathered += deposited;
-              sound.playGather();
-              this.spawnParticleBurst(ant.x, ant.y, '#10b981', 8);
-              ant.carryingAmount = 0;
-              ant.carryingType = null;
+              if (isNearNest && nearestNest && this.hasActiveStorageDepot(nearestNest.team)) {
+                const cap =
+                  nearestNest.localFoodCapacity ||
+                  getHarvesterLocalFoodCap(nearestNest.harvesterProductionLevel || 0);
+                const room = Math.max(0, cap - (nearestNest.localFood || 0));
+                const stored = Math.min(ant.carryingAmount, room);
+                if (stored > 0) {
+                  nearestNest.localFood = (nearestNest.localFood || 0) + stored;
+                  ant.carryingAmount = Math.max(0, ant.carryingAmount - stored);
+                  sound.playGather();
+                  this.spawnParticleBurst(ant.x, ant.y, '#10b981', 8);
+                  if (ant.carryingAmount <= 0) {
+                    ant.carryingAmount = 0;
+                    ant.carryingType = null;
+                    ant.depositTargetBuildingId = undefined;
+                  }
+                }
+              } else {
+                this.addColonyFood(ant.carryingAmount);
+                sound.playGather();
+                this.spawnParticleBurst(ant.x, ant.y, '#10b981', 8);
+                ant.carryingAmount = 0;
+                ant.carryingType = null;
+                ant.depositTargetBuildingId = undefined;
+              }
             }
           }
 
@@ -5314,8 +6351,12 @@ export class AntColonyEngine {
             if (res && res.amount > 0) {
               const harvestAmt = Math.min(res.amount, WORKER_MAX_CARRY_CAPACITY);
               res.amount -= harvestAmt;
+              const originNest = ant.assignedBuildingId
+                ? this.buildings.find((b) => b.id === ant.assignedBuildingId && b.type === 'harvester')
+                : undefined;
+              const prodMult = getHarvesterProductionMultiplier(originNest?.harvesterProductionLevel || 0);
               ant.carryingType = 'food';
-              ant.carryingAmount = harvestAmt;
+              ant.carryingAmount = calculateWorkerHarvestYield(harvestAmt, this.upgrades) * prodMult;
               sound.playGather();
               if (res.amount <= 0) {
                 this.resources = this.resources.filter((r) => r.id !== res.id);
@@ -5412,8 +6453,7 @@ export class AntColonyEngine {
         this.hitstopTimer = isBoss ? 0.06 : 0.02;
 
         this.spawnParticleBurst(enemy.x, enemy.y, '#84cc16', isBoss ? 30 : 12);
-        this.colonyResources.food += enemy.bountyFood;
-        this.stats.foodGathered += enemy.bountyFood;
+        this.addColonyFood(enemy.bountyFood);
         this.stats.enemiesDefeated++;
         this.stats.score += isBoss ? 800 : 150;
 
@@ -5589,11 +6629,9 @@ export class AntColonyEngine {
 
               sound.playBite();
               if (targetBuilding) {
-                // Break / damage the building!
-                targetBuilding.hp -= enemy.damage;
-                this.spawnParticleBurst(targetBuilding.worldX, targetBuilding.worldY, '#ef4444', 8);
+                // Break / damage the building (passes through Support Bastion shield mitigation!)
+                this.applyDamageToBuilding(targetBuilding, enemy.damage);
                 if (targetBuilding.hp <= 0) {
-                  this.destroyBuilding(targetBuilding);
                   enemy.targetBuildingId = null;
                   enemy.spottedTargetType = null;
                 }
@@ -5688,11 +6726,7 @@ export class AntColonyEngine {
             const dy = b.worldY - p.y;
             if (dx * dx + dy * dy <= (b.radius + 6) * (b.radius + 6)) {
               hit = true;
-              b.hp -= p.damage;
-              this.spawnParticleBurst(b.worldX, b.worldY, '#ef4444', 6);
-              if (b.hp <= 0) {
-                this.destroyBuilding(b);
-              }
+              this.applyDamageToBuilding(b, p.damage);
               break;
             }
           }
@@ -5756,7 +6790,11 @@ export class AntColonyEngine {
               tile.row,
               this.colonyResources,
               (c, r) => this.getTile(c, r),
-              this.buildings
+              this.buildings,
+              {
+                existingStorageCount: this.getPlayerStorageDepotCount(true),
+                existingHarvesterCount: this.getPlayerHarvesterCount(true),
+              }
             );
             buildPreview = {
               type: this.buildMode,
@@ -5910,12 +6948,83 @@ export class AntColonyEngine {
     ctx.clearRect(0, 0, cw, ch);
     ctx.save();
 
-    // 1. Projected Health Bars for Buildings (when damaged, selected, or forging Titan)
+    // 0.5. Support Bastion Shield Link Beams & Adjacent Link-Mode Highlights
+    const pulseT = 0.5 + 0.5 * Math.sin(Date.now() / 220);
+    for (const sb of this.buildings) {
+      if (sb.type !== 'support_bastion' || sb.hp <= 0) continue;
+      const isFocused =
+        this.supportLinkSourceId === sb.id ||
+        this.selectedBuilding?.id === sb.id ||
+        Boolean(this.selectedBuilding && sb.linkedBuildingIds?.includes(this.selectedBuilding.id));
+      const linkedIds = sb.linkedBuildingIds || [];
+      if (linkedIds.length === 0 && this.supportLinkSourceId !== sb.id) continue;
+
+      const hasFuel = (sb.internalFood || 0) > 0;
+      const sbPos = tr.worldToScreen(sb.worldX, sb.worldY, 26);
+
+      if (sbPos.visible) {
+        for (const targetId of linkedIds) {
+          const tb = this.buildings.find((b) => b.id === targetId && b.hp > 0);
+          if (!tb) continue;
+          const tbPos = tr.worldToScreen(tb.worldX, tb.worldY, 22);
+          if (!tbPos.visible) continue;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(sbPos.x, sbPos.y);
+          ctx.lineTo(tbPos.x, tbPos.y);
+          ctx.strokeStyle = hasFuel
+            ? isFocused
+              ? 'rgba(34, 211, 238, 0.92)'
+              : 'rgba(34, 211, 238, 0.42)'
+            : 'rgba(244, 63, 94, 0.78)';
+          ctx.lineWidth = isFocused ? 2.6 : 1.5;
+          if (!hasFuel) ctx.setLineDash([6, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.beginPath();
+          ctx.arc(tbPos.x, tbPos.y, isFocused ? 18 + pulseT * 3 : 13, 0, Math.PI * 2);
+          ctx.strokeStyle = hasFuel ? 'rgba(56, 189, 248, 0.7)' : 'rgba(244, 63, 94, 0.6)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Highlight every valid adjacent friendly building when Link Mode is active for this Support Bastion
+      if (this.supportLinkSourceId === sb.id) {
+        for (const cand of this.buildings) {
+          if (cand.id === sb.id || cand.hp <= 0) continue;
+          if (sb.team && cand.team && sb.team !== cand.team) continue;
+          if (!areBuildingsAdjacentOneTile(sb, cand)) continue;
+          const cp = tr.worldToScreen(cand.worldX, cand.worldY, 16);
+          if (!cp.visible) continue;
+          const alreadyLinked = linkedIds.includes(cand.id);
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cp.x, cp.y, 24 + pulseT * 4, 0, Math.PI * 2);
+          ctx.strokeStyle = alreadyLinked ? '#34d399' : '#22d3ee';
+          ctx.lineWidth = 2.4;
+          ctx.setLineDash(alreadyLinked ? [] : [5, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = alreadyLinked ? 'rgba(16, 185, 129, 0.16)' : 'rgba(34, 211, 238, 0.14)';
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+
+    // 1. Projected Health Bars for Buildings (when damaged, selected, forging Titan, or Support/Harvester status)
     for (const b of this.buildings) {
       if (b.hp <= 0) continue;
       const isSelected = this.selectedBuilding?.id === b.id;
       const isDamaged = b.hp < b.maxHp;
-      if (!isSelected && !isDamaged && !b.isProducingTitan) continue;
+      const showSupportBar = b.type === 'support_bastion' && (isSelected || (b.linkedBuildingIds?.length || 0) > 0);
+      const showHarvesterBuffer =
+        b.type === 'harvester' && this.hasActiveStorageDepot(b.team) && (b.localFood || 0) >= 1 && isSelected;
+      if (!isSelected && !isDamaged && !b.isProducingTitan && !showSupportBar && !showHarvesterBuffer) continue;
 
       const sp = tr.worldToScreen(b.worldX, b.worldY, b.type === 'titan_chamber' ? 68 : 42);
       if (!sp.visible || sp.x < -80 || sp.x > cw + 80 || sp.y < -40 || sp.y > ch + 40) continue;
@@ -5940,6 +7049,20 @@ export class AntColonyEngine {
         ctx.fillRect(bx - 1, by + barH + 3, barW + 2, 4);
         ctx.fillStyle = this.queenType === 'fire' ? '#f97316' : '#818cf8';
         ctx.fillRect(bx, by + barH + 4, barW * prog, 2);
+      } else if (showSupportBar) {
+        const cap = Math.max(1, calculateSupportInternalFoodCap(b));
+        const fuelRatio = Math.max(0, Math.min(1, (b.internalFood || 0) / cap));
+        ctx.fillStyle = 'rgba(10, 8, 7, 0.85)';
+        ctx.fillRect(bx - 1, by + barH + 3, barW + 2, 4);
+        ctx.fillStyle = fuelRatio > 0.15 ? '#22d3ee' : '#f43f5e';
+        ctx.fillRect(bx, by + barH + 4, barW * fuelRatio, 2);
+      } else if (showHarvesterBuffer) {
+        const cap = Math.max(1, b.localFoodCapacity || HARVESTER_LOCAL_FOOD_CAP);
+        const bufRatio = Math.max(0, Math.min(1, (b.localFood || 0) / cap));
+        ctx.fillStyle = 'rgba(10, 8, 7, 0.85)';
+        ctx.fillRect(bx - 1, by + barH + 3, barW + 2, 4);
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(bx, by + barH + 4, barW * bufRatio, 2);
       }
     }
 
@@ -6328,7 +7451,11 @@ export class AntColonyEngine {
       row,
       this.colonyResources,
       (c, r) => this.getTile(c, r),
-      this.buildings
+      this.buildings,
+      {
+        existingStorageCount: this.getPlayerStorageDepotCount(true),
+        existingHarvesterCount: this.getPlayerHarvesterCount(true),
+      }
     );
 
     const isValid = check.canPlace;

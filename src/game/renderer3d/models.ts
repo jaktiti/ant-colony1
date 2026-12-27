@@ -1055,6 +1055,68 @@ export class ColonyModelLibrary {
       bulb.castShadow = castShadow;
       root.add(bulb);
       pulseCore = bulb;
+    } else if (type === 'storage_depot') {
+      // Vaulted amber honey granary dome with 4 nectar silos
+      const base = new THREE.Mesh(this.domeMoundGeo, this.hiveDarkMat);
+      base.scale.set(25, 19, 25);
+      base.castShadow = castShadow;
+      base.receiveShadow = true;
+      root.add(base);
+
+      const collar = new THREE.Mesh(this.ringGeo, teamMat);
+      collar.scale.set(21, 21, 9);
+      collar.rotation.x = Math.PI * 0.5;
+      collar.position.y = 10;
+      root.add(collar);
+
+      for (let i = 0; i < 4; i++) {
+        const a = (i / 4) * Math.PI * 2 + Math.PI * 0.25;
+        const silo = new THREE.Mesh(this.cylGeo, this.foodNuggetMat);
+        silo.scale.set(6.5, 15, 6.5);
+        silo.position.set(Math.cos(a) * 14, 11, Math.sin(a) * 14);
+        silo.castShadow = castShadow;
+        root.add(silo);
+      }
+
+      const vaultOrb = new THREE.Mesh(this.crystalGeo, this.foodNuggetMat);
+      vaultOrb.scale.setScalar(8.5);
+      vaultOrb.position.y = 27;
+      root.add(vaultOrb);
+      pulseCore = vaultOrb;
+    } else if (type === 'support_bastion') {
+      // Crystalline cyan shield bastion spire with levitating protective halo
+      const base = new THREE.Mesh(this.domeMoundGeo, this.hiveDarkMat);
+      base.scale.set(23, 18, 23);
+      base.castShadow = castShadow;
+      base.receiveShadow = true;
+      root.add(base);
+
+      const corePillar = new THREE.Mesh(this.cylGeo, teamMat);
+      corePillar.scale.set(9, 20, 9);
+      corePillar.position.y = 14;
+      corePillar.castShadow = castShadow;
+      root.add(corePillar);
+
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * Math.PI * 2;
+        const pylon = new THREE.Mesh(this.spikeGeo, this.cyanStealthMat);
+        pylon.scale.set(5, 17, 5);
+        pylon.position.set(Math.cos(a) * 15, 13, Math.sin(a) * 15);
+        pylon.castShadow = castShadow;
+        root.add(pylon);
+      }
+
+      const halo = new THREE.Mesh(this.ringGeo, this.cyanStealthMat);
+      halo.scale.set(20, 20, 4.5);
+      halo.rotation.x = Math.PI * 0.5;
+      halo.position.y = 24;
+      root.add(halo);
+
+      const crystal = new THREE.Mesh(this.crystalGeo, this.cyanStealthMat);
+      crystal.scale.setScalar(8);
+      crystal.position.y = 32;
+      root.add(crystal);
+      pulseCore = crystal;
     } else if (type === 'defense_nest') {
       // Fortified carapace bunker dome with guard tunnels & spikes
       const bunker = new THREE.Mesh(this.domeMoundGeo, this.hiveDarkMat);

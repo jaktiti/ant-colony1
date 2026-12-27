@@ -23,12 +23,23 @@ import {
 import { AntColonyEngine } from '../game/engine';
 import {
   BUILDING_CONFIGS,
+  BASE_NO_DEPOT_FOOD_CAP,
+  HARVESTER_LOCAL_FOOD_CAP,
+  getHarvesterProductionMultiplier,
+  getHarvesterLocalFoodCap,
   DEFENSE_GUARD_MAX_UPGRADE_LEVEL,
   calculateBuildingRegenPerSec,
   calculateDefenseNestMaxGuards,
   calculateTurretStats,
   calculateUnitRegenPerSec,
   getArmorReductionPercent,
+  calculateStorageDepotCapacity,
+  calculateStorageDepotMaxWorkers,
+  calculateStorageDepotWaveUpkeep,
+  getStorageDepotEffectiveTier,
+  calculateSupportMitigationRatio,
+  calculateSupportMaxLinks,
+  calculateSupportInternalFoodCap,
 } from '../game/rules';
 import { Minimap } from './Minimap';
 import { CommandCard, CommandSubmenu } from './CommandCard';
@@ -69,6 +80,7 @@ import {
   Repeat,
   Video,
   ShieldAlert,
+  Link2,
 } from 'lucide-react';
 
 export type { CommandSubmenu };
@@ -110,6 +122,10 @@ interface HUDProps {
   queenType?: QueenType;
   queenMiningMode?: boolean;
   commandCursor?: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
+  supportLinkSourceId?: string | null;
+  storageDepotCount?: number;
+  harvesterCount?: number;
+  harvesterBuiltCount?: number;
   pendingBuildsCount?: number;
   controlGroups?: Record<number, number>;
   keybinds?: KeybindMap;
@@ -165,6 +181,10 @@ export const HUD: React.FC<HUDProps> = ({
   queenType = 'standard',
   queenMiningMode = true,
   commandCursor = null,
+  supportLinkSourceId = null,
+  storageDepotCount = 0,
+  harvesterCount = 0,
+  harvesterBuiltCount = 0,
   pendingBuildsCount = 0,
   controlGroups = {},
   keybinds = DEFAULT_KEYBINDS,
@@ -426,23 +446,125 @@ export const HUD: React.FC<HUDProps> = ({
             </div>
           )}
 
-          {b.type === 'harvester' && (
-            <div className="flex items-center gap-2 text-[10px] font-mono">
-              <span
-                className={`df-kbd px-2 py-1 rounded ${
-                  b.specialization === 'stealth_worker'
-                    ? 'text-cyan-300'
+          {b.type === 'harvester' && (() => {
+            const prodMult = getHarvesterProductionMultiplier(b.harvesterProductionLevel || 0);
+            const bufCap = b.localFoodCapacity || getHarvesterLocalFoodCap(b.harvesterProductionLevel || 0);
+            const siphonPer4s = 2 * prodMult;
+            return (
+              <div className="flex flex-wrap items-center gap-2 text-[10px] font-mono tabular-nums">
+                <span
+                  className={`df-kbd px-2 py-1 rounded ${
+                    b.specialization === 'stealth_worker'
+                      ? 'text-cyan-300'
+                      : b.specialization === 'passive_siphon'
+                        ? 'text-purple-300'
+                        : 'text-emerald-300'
+                  }`}
+                >
+                  {b.specialization === 'stealth_worker'
+                    ? 'Spécialisation : Ouvrier furtif souterrain'
                     : b.specialization === 'passive_siphon'
-                      ? 'text-purple-300'
-                      : 'text-emerald-300'
-                }`}
-              >
-                {b.specialization === 'stealth_worker'
-                  ? 'Spécialisation : Ouvrier furtif souterrain'
-                  : b.specialization === 'passive_siphon'
-                    ? 'Spécialisation : Siphon passif (+2 N / 4s)'
-                    : 'Forager Nest standard · 1 ouvrière'}
-              </span>
+                      ? `Spécialisation : Siphon passif (+${siphonPer4s} N / 4s)`
+                      : 'Forager Nest standard · 1 ouvrière'}
+                </span>
+                <span
+                  className={`df-kbd px-2 py-1 rounded ${
+                    prodMult > 1 ? 'text-emerald-200 border-emerald-500/55' : 'text-stone-300'
+                  }`}
+                >
+                  PROD <strong className="text-emerald-100">×{prodMult}</strong>
+                </span>
+                {storageDepotCount > 0 && (
+                  <span className="df-kbd px-2 py-1 rounded text-amber-200 border-amber-500/45">
+                    TAMPON{' '}
+                    <strong className="text-amber-100">
+                      {Math.floor(b.localFood || 0)}/{bufCap} N
+                    </strong>
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
+          {b.type === 'storage_depot' && (
+            <div className="flex flex-col gap-1.5 text-[10px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="df-kbd px-2 py-1 rounded text-amber-200 border-amber-500/45">
+                  CAP{' '}
+                  <strong className="text-amber-100">
+                    {calculateStorageDepotCapacity(b).toLocaleString('fr-FR')} N
+                  </strong>{' '}
+                  (P{getStorageDepotEffectiveTier(b)}/{b.storageTierLevel || 0})
+                </span>
+                <span className="df-kbd px-2 py-1 rounded text-emerald-200">
+                  PORTEURS{' '}
+                  <strong>
+                    {b.spawnedUnitIds?.length ?? 0}/{calculateStorageDepotMaxWorkers(b)}
+                  </strong>
+                </span>
+                {calculateStorageDepotWaveUpkeep(b) > 0 && (
+                  <span
+                    className={`df-kbd px-2 py-1 rounded ${
+                      b.storageUpkeepPaused
+                        ? 'text-rose-200 border-rose-500/70 bg-rose-950/60'
+                        : 'text-sky-200'
+                    }`}
+                  >
+                    {b.storageUpkeepPaused
+                      ? `VEILLE PALIER 4 (${calculateStorageDepotWaveUpkeep(b)} N requis)`
+                      : `Entretien ${calculateStorageDepotWaveUpkeep(b)} N / vague`}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {b.type === 'support_bastion' && (
+            <div className="flex flex-col gap-1.5 text-[10px] font-mono tabular-nums">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={`df-kbd px-2 py-1 rounded ${
+                    (b.internalFood || 0) > 0
+                      ? 'text-cyan-200 border-cyan-500/55'
+                      : 'text-rose-200 border-rose-500/70 bg-rose-950/60'
+                  }`}
+                >
+                  BOUCLIER{' '}
+                  <strong>
+                    {(b.internalFood || 0) > 0
+                      ? `-${Math.round(calculateSupportMitigationRatio(b) * 100)}%`
+                      : '0% (VIDE)'}
+                  </strong>
+                </span>
+                <span className="df-kbd px-2 py-1 rounded text-amber-200">
+                  LIENS{' '}
+                  <strong>
+                    {b.linkedBuildingIds?.length || 0}/{calculateSupportMaxLinks(b)}
+                  </strong>{' '}
+                  (1 bloc)
+                </span>
+                <span className="df-kbd px-2 py-1 rounded text-cyan-200">
+                  RÉSERVOIR{' '}
+                  <strong>
+                    {Math.floor(b.internalFood || 0)}/{calculateSupportInternalFoodCap(b)} N
+                  </strong>
+                </span>
+              </div>
+              <div className="df-hud-bar w-full h-1.5 rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all ${
+                    (b.internalFood || 0) > 0
+                      ? 'bg-gradient-to-r from-cyan-600 to-sky-300'
+                      : 'bg-rose-600'
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      ((b.internalFood || 0) / Math.max(1, calculateSupportInternalFoodCap(b))) * 100
+                    )}%`,
+                  }}
+                />
+              </div>
             </div>
           )}
 
@@ -829,12 +951,25 @@ export const HUD: React.FC<HUDProps> = ({
         {/* Center: Economy & Match Objective Strip */}
         <div className="pointer-events-auto df-hud-panel flex items-center gap-3.5 px-4 py-2 whitespace-nowrap">
           {/* Food hero counter */}
-          <div className="flex items-center gap-1.5" title="Nourriture de la colonie">
+          <div
+            className="flex items-center gap-1.5"
+            title={`Nourriture stockée : ${Math.floor(resources.food)} / ${resources.maxFood ?? BASE_NO_DEPOT_FOOD_CAP} N (${storageDepotCount}/3 Greniers)`}
+          >
             <span className="font-display text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-300/90">
               Nourr.
             </span>
-            <span className="text-sm font-mono font-bold text-emerald-300 tabular-nums" data-testid="hud-food">
-              {Math.floor(resources.food)} N
+            <span
+              className={`text-sm font-mono font-bold tabular-nums ${
+                resources.food >= (resources.maxFood ?? BASE_NO_DEPOT_FOOD_CAP)
+                  ? 'text-amber-300'
+                  : 'text-emerald-300'
+              }`}
+              data-testid="hud-food"
+            >
+              {Math.floor(resources.food)}
+              <span className="text-[11px] font-semibold text-stone-400">
+                /{resources.maxFood ?? BASE_NO_DEPOT_FOOD_CAP} N
+              </span>
             </span>
           </div>
 
@@ -998,7 +1133,9 @@ export const HUD: React.FC<HUDProps> = ({
           ) : (
             <Crown className="w-3.5 h-3.5 text-amber-300 shrink-0" />
           )}
-          <span className="text-emerald-300 font-bold">{Math.floor(resources.food)}N</span>
+          <span className="text-emerald-300 font-bold">
+            {Math.floor(resources.food)}/{resources.maxFood ?? BASE_NO_DEPOT_FOOD_CAP}N
+          </span>
           <span className="text-amber-700/80">·</span>
           <span className="text-amber-200 font-semibold">
             {resources.population}/{resources.maxPopulation}
@@ -1061,11 +1198,36 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 3. CONTEXTUAL BUILD / COMMAND CURSOR / QUEEN BUILD QUEUE BANNER      */}
       {/* =================================================================== */}
-      {(activeBuildConfig || commandCursor || pendingBuildsCount > 0) && (
+      {(activeBuildConfig || commandCursor || supportLinkSourceId || pendingBuildsCount > 0) && (
         <div
           className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-2 max-w-[96vw] flex flex-col items-center gap-1"
           style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.1rem)' }}
         >
+          {supportLinkSourceId && (
+            <div
+              data-testid="support-link-banner"
+              className="pointer-events-auto df-hud-panel flex items-center gap-2 lg:gap-3 px-2.5 lg:px-3.5 py-1 lg:py-1.5 border-cyan-500/85 text-[11px] lg:text-xs whitespace-nowrap"
+            >
+              <Link2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+              <span className="font-display font-bold tracking-wider uppercase text-cyan-200">
+                Liaison Soutien
+              </span>
+              <span className="inline lg:hidden text-[10px] text-stone-300 font-mono">
+                Touchez un bâtiment adjacent (1 bloc)
+              </span>
+              <span className="hidden lg:inline text-[11px] text-stone-300 font-mono">
+                Cliquez sur un bâtiment allié adjacent (1 bloc max) · Clic D / Échap : annuler
+              </span>
+              <button
+                tabIndex={-1}
+                onClick={blurThen(() => engine?.cancelSupportLinkMode())}
+                className="df-hud-btn df-hud-btn-sky px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer"
+              >
+                Terminer
+              </button>
+            </div>
+          )}
+
           {activeBuildConfig && (
             <div className="pointer-events-auto df-hud-panel flex items-center gap-2 lg:gap-3 px-2.5 lg:px-3.5 py-1 lg:py-1.5 border-amber-500/80 text-[11px] lg:text-xs whitespace-nowrap">
               <Hammer className="w-3.5 h-3.5 text-amber-300 shrink-0" />
@@ -1335,6 +1497,10 @@ export const HUD: React.FC<HUDProps> = ({
           queenType={queenType}
           queenMiningMode={queenMiningMode}
           commandCursor={commandCursor}
+          supportLinkSourceId={supportLinkSourceId}
+          storageDepotCount={storageDepotCount}
+          harvesterCount={harvesterCount}
+          harvesterBuiltCount={harvesterBuiltCount}
           keybinds={keybinds}
         />
       </footer>
@@ -1473,6 +1639,10 @@ export const HUD: React.FC<HUDProps> = ({
                   queenType={queenType}
                   queenMiningMode={queenMiningMode}
                   commandCursor={commandCursor}
+                  supportLinkSourceId={supportLinkSourceId}
+                  storageDepotCount={storageDepotCount}
+                  harvesterCount={harvesterCount}
+                  harvesterBuiltCount={harvesterBuiltCount}
                   keybinds={keybinds}
                   compact
                 />

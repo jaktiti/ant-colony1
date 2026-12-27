@@ -104,6 +104,8 @@ test('all procedural 3D ant, enemy, building, and resource models are composite 
     ['soldier_chamber', 1, 1],
     ['spitter_den', 2, 1],
     ['titan_chamber', 2, 2],
+    ['storage_depot', 1, 1],
+    ['support_bastion', 1, 1],
   ];
   for (const [bType, tw, th] of buildings) {
     const rig = lib.createBuildingRig(bType, tw, th, 'red', 'standard', false);

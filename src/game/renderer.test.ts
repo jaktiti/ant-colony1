@@ -133,7 +133,7 @@ test('HighCraftRenderer renders terrain, resources, all 7 buildings, all castes,
   ];
   renderer.renderResources(ctx, resources, state);
 
-  // 3. All 7 building types
+  // 3. All 9 building types
   const buildingTypes: BuildingType[] = [
     'harvester',
     'defense_nest',
@@ -142,6 +142,8 @@ test('HighCraftRenderer renders terrain, resources, all 7 buildings, all castes,
     'titan_chamber',
     'turret',
     'mucus_spreader',
+    'storage_depot',
+    'support_bastion',
   ];
   const buildings: BuildingEntity[] = buildingTypes.map((type, idx) => ({
     id: `b-${type}`,

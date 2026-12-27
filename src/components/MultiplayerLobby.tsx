@@ -34,14 +34,17 @@ import {
   RoomData,
   RoomSummary,
   GameMode,
-  LobbyPlayer,
-  ChatMessage,
   NetworkStats,
+  normalizeRoomCode,
+  validateMultiplayerStart,
 } from '../game/multiplayer';
+import { MAX_PSEUDO_LENGTH, validatePseudo } from '../game/playerProfile';
 import { QueenType } from '../game/types';
 import { FantasyButton } from './FantasyButton';
 
 interface MultiplayerLobbyProps {
+  pseudo: string;
+  onChangePseudo: (next: string) => void;
   onStartGame: (options: {
     gameMode: GameMode;
     isMultiplayer: boolean;
@@ -70,27 +73,25 @@ const TEAM_BG: Record<string, string> = {
 };
 
 export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
+  pseudo,
+  onChangePseudo,
   onStartGame,
   onClose,
   onSoloStart,
 }) => {
-  const [pseudo, setPseudo] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('ant_colony_pseudo') || `Fourmi-${Math.floor(100 + Math.random() * 900)}`;
-    }
-    return 'Fourmi-Alpha';
-  });
-
   const [activeTab, setActiveTab] = useState<'browse' | 'create'>('browse');
   const [currentRoom, setCurrentRoom] = useState<RoomData | null>(multiplayer.currentRoom);
   const [availableRooms, setAvailableRooms] = useState<RoomSummary[]>(multiplayer.availableRooms);
-  const [isConnected, setIsConnected] = useState<boolean>(multiplayer.isConnected || multiplayer.p2pConnected);
+  const [isConnected, setIsConnected] = useState<boolean>(
+    multiplayer.isConnected || multiplayer.p2pConnected || multiplayer.transportType === 'p2p_ready'
+  );
   const [transportType, setTransportType] = useState<string>(multiplayer.transportType);
   const [netStats, setNetStats] = useState<NetworkStats>(() => multiplayer.getNetworkStats());
   const [joinCodeInput, setJoinCodeInput] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const autoJoinedRef = useRef<boolean>(false);
 
   // Create Room Form State
   const [createRoomName, setCreateRoomName] = useState<string>('');
@@ -102,27 +103,34 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
   const [chatInput, setChatInput] = useState<string>('');
   const chatContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Sync pseudo to localStorage
   const handlePseudoChange = (val: string) => {
-    const cleaned = val.substring(0, 16);
-    setPseudo(cleaned);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('ant_colony_pseudo', cleaned);
+    onChangePseudo(val);
+    const check = validatePseudo(val);
+    if (check.valid && currentRoom) {
+      multiplayer.updatePseudo(check.cleaned);
     }
   };
 
   // Check URL query parameters for auto-join (?room=CODE or ?join=CODE)
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || autoJoinedRef.current || currentRoom) return;
     const params = new URLSearchParams(window.location.search);
     const roomParam = params.get('room') || params.get('join');
-    if (roomParam && !currentRoom) {
-      const code = roomParam.trim().toUpperCase();
+    if (roomParam) {
+      const code = normalizeRoomCode(roomParam);
+      if (!code) return;
+      autoJoinedRef.current = true;
       setJoinCodeInput(code);
-      console.log(`[Multiplayer] Auto-joining room from URL parameter: ${code}`);
-      multiplayer.joinRoom(code, pseudo);
+      const effectivePseudo =
+        validatePseudo(pseudo).valid
+          ? validatePseudo(pseudo).cleaned
+          : `Fourmi-${Math.floor(100 + Math.random() * 900)}`;
+      if (!validatePseudo(pseudo).valid) {
+        onChangePseudo(effectivePseudo);
+      }
+      multiplayer.joinRoom(code, effectivePseudo);
     }
-  }, [pseudo, currentRoom]);
+  }, [pseudo, currentRoom, onChangePseudo]);
 
   useEffect(() => {
     // Multiplayer Client event bindings
@@ -152,6 +160,13 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
     const unbindUpdated = multiplayer.on('room_updated', (room: RoomData) => {
       setCurrentRoom({ ...room });
       setTransportType(multiplayer.transportType);
+      setNetStats(multiplayer.getNetworkStats());
+    });
+
+    const unbindLeft = multiplayer.on('room_left', () => {
+      setCurrentRoom(null);
+      setTransportType(multiplayer.transportType);
+      setNetStats(multiplayer.getNetworkStats());
     });
 
     const unbindChat = multiplayer.on('chat_message', () => {
@@ -192,6 +207,7 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
       unbindRooms();
       unbindJoined();
       unbindUpdated();
+      unbindLeft();
       unbindChat();
       unbindError();
       unbindGameStarted();
@@ -209,23 +225,25 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
   const handleCreateRoom = (e: React.FormEvent) => {
     e.preventDefault();
-    const rName = createRoomName.trim() || `Colonie de ${pseudo}`;
-    multiplayer.createRoom(pseudo, rName, createMode, createWaveLimit, createFlagScore);
+    const check = validatePseudo(pseudo);
+    if (!check.valid) {
+      setErrorMessage(check.error || 'Veuillez choisir un pseudo valide.');
+      return;
+    }
+    const rName = createRoomName.trim() || `Colonie de ${check.cleaned}`;
+    multiplayer.createRoom(check.cleaned, rName, createMode, createWaveLimit, createFlagScore);
   };
 
   const handleJoinByCode = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!joinCodeInput.trim()) return;
-    let input = joinCodeInput.trim();
-    if (input.includes('room=')) {
-      const match = input.match(/[?&]room=([^&]+)/);
-      if (match) input = decodeURIComponent(match[1]);
-    } else if (input.includes('join=')) {
-      const match = input.match(/[?&]join=([^&]+)/);
-      if (match) input = decodeURIComponent(match[1]);
+    const check = validatePseudo(pseudo);
+    if (!check.valid) {
+      setErrorMessage(check.error || 'Veuillez choisir un pseudo valide.');
+      return;
     }
-    input = input.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase();
-    multiplayer.joinRoom(input, pseudo);
+    const cleanCode = normalizeRoomCode(joinCodeInput);
+    if (!cleanCode) return;
+    multiplayer.joinRoom(cleanCode, check.cleaned);
   };
 
   const handleSendChat = (e: React.FormEvent) => {
@@ -256,6 +274,8 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
 
   const myPlayer = currentRoom?.players.find((p) => p.id === multiplayer.myPlayerId);
   const isHost = myPlayer?.isHost ?? false;
+  const startValidation = validateMultiplayerStart(currentRoom);
+  const canShareWebLink = netStats.canBrowsePublicRooms;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/90 font-sans text-stone-100 animate-fadeIn">
@@ -281,36 +301,43 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             {/* Worldwide P2P Connection Status & Ping Indicator */}
             <div
+              data-testid="mp-network-status"
               className={`df-kbd flex items-center gap-1.5 px-2.5 py-1 rounded text-[10px] font-mono ${
-                transportType === 'reconnecting'
+                transportType === 'reconnecting' || transportType === 'connecting'
                   ? 'text-amber-300 border-amber-500/70'
-                  : isConnected
-                  ? transportType === 'webrtc'
-                    ? 'text-emerald-300 border-emerald-500/70'
-                    : 'text-sky-300 border-sky-500/60'
+                  : transportType === 'webrtc'
+                  ? 'text-emerald-300 border-emerald-500/70'
+                  : transportType === 'p2p_ready' || transportType === 'websocket' || isConnected
+                  ? 'text-sky-300 border-sky-500/60'
                   : 'text-rose-300 border-rose-500/70'
               }`}
               title={
                 transportType === 'webrtc'
-                  ? `Connecté directement en P2P WebRTC (${netStats.usingTurn ? 'Relais TURN anti-NAT' : 'STUN Direct'})`
+                  ? `Connecté en P2P WebRTC (${netStats.usingTurn ? 'Relais TURN anti-NAT' : 'STUN Direct'})`
+                  : netStats.phase === 'ice_relay'
+                  ? 'Passage automatique sur relais TURN anti-NAT...'
                   : transportType === 'reconnecting'
                   ? `Tentative de reconnexion P2P #${netStats.reconnectAttempt}...`
-                  : 'Réseau prêt (P2P WebRTC STUN + TURN)'
+                  : 'Réseau P2P prêt (STUN + relais TURN automatique)'
               }
             >
               <Globe className="w-3 h-3 shrink-0" />
               <span className="hidden sm:inline">
-                {transportType === 'reconnecting'
+                {netStats.phase === 'ice_relay'
+                  ? 'Relais TURN...'
+                  : transportType === 'connecting'
+                  ? 'Connexion P2P...'
+                  : transportType === 'reconnecting'
                   ? `Reconnexion (#${netStats.reconnectAttempt})...`
-                  : !isConnected
-                  ? 'Hors Ligne'
                   : transportType === 'webrtc'
-                  ? `P2P Direct${netStats.usingTurn ? ' (TURN)' : ''}${netStats.latencyMs !== null && netStats.latencyMs > 0 ? ` · ${netStats.latencyMs}ms` : ''}`
-                  : 'Réseau P2P Prêt'}
+                  ? `${netStats.usingTurn ? 'P2P TURN' : 'P2P Direct'}${netStats.latencyMs !== null && netStats.latencyMs > 0 ? ` · ${netStats.latencyMs}ms` : ''}`
+                  : transportType === 'p2p_ready' || isConnected
+                  ? 'P2P Prêt'
+                  : 'Hors Ligne'}
               </span>
             </div>
 
-            {(!isConnected || transportType === 'reconnecting') && (
+            {(transportType === 'disconnected' || transportType === 'reconnecting' || netStats.phase === 'error') && (
               <button
                 type="button"
                 onClick={() => multiplayer.reconnectNow()}
@@ -333,19 +360,24 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
           </div>
         </div>
 
-        {/* Global Pseudo Configuration Banner */}
+        {/* Global Pseudo Configuration Banner (Synced with Title Screen) */}
         <div className="px-4 py-2.5 bg-[#120d0a] border-b border-amber-900/40 flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
           <div className="flex items-center gap-2">
             <User className="w-4 h-4 text-amber-300" />
-            <span className="font-display text-[11px] text-amber-200/85 font-bold uppercase tracking-wider">
-              Pseudo :
-            </span>
+            <label
+              htmlFor="lobby-pseudo-input"
+              className="font-display text-[11px] text-amber-200/85 font-bold uppercase tracking-wider"
+            >
+              Pseudo public :
+            </label>
             <input
+              id="lobby-pseudo-input"
+              data-testid="lobby-pseudo-input"
               type="text"
               value={pseudo}
               onChange={(e) => handlePseudoChange(e.target.value)}
               placeholder="Pseudo de joueur"
-              maxLength={16}
+              maxLength={MAX_PSEUDO_LENGTH}
               className="bg-[#090605] border border-amber-800/60 rounded px-2.5 py-1 text-amber-200 font-bold text-xs focus:outline-none focus:border-amber-400 shadow-inner"
             />
           </div>
@@ -392,28 +424,29 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                   <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
                     <span className="text-stone-400">Code salon :</span>
                     <button
+                      type="button"
+                      data-testid="mp-copy-room-code"
                       onClick={copyRoomCode}
-                      className="df-hud-btn px-2.5 py-1 text-amber-200 font-bold flex items-center gap-1.5 cursor-pointer"
-                      title="Copier le code pour inviter un ami"
+                      className="df-hud-btn df-hud-btn-gold px-3 py-1 text-amber-100 font-bold tracking-[0.16em] flex items-center gap-1.5 cursor-pointer"
+                      title="Copier le code court pour inviter un ami"
                     >
                       <span>{currentRoom.id}</span>
-                      {copiedCode ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                      {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
                     </button>
                     {copiedCode && <span className="text-emerald-400 text-[10px]">Code copié !</span>}
 
-                    {/* Direct Invite Link Button for Remote Players outside Local Network */}
-                    <button
-                      onClick={copyShareLink}
-                      className="df-hud-btn df-hud-btn-gold px-2.5 py-1 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                      title="Copier le lien direct d'invitation pour les amis distants (4G/5G, autre réseau Wi-Fi)"
-                    >
-                      <Link className="w-3 h-3 text-amber-200" />
-                      <span>{copiedLink ? 'Lien copié !' : 'Copier le lien d’invitation'}</span>
-                    </button>
-                    {copiedLink && (
-                      <span className="text-emerald-400 text-[10px]">
-                        Lien prêt à envoyer (compatible tout réseau) !
-                      </span>
+                    {canShareWebLink && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={copyShareLink}
+                          className="df-hud-btn px-2.5 py-1 text-xs font-bold flex items-center gap-1.5 cursor-pointer text-amber-200"
+                          title="Copier le lien direct d'invitation web"
+                        >
+                          <Link className="w-3 h-3 text-amber-200" />
+                          <span>{copiedLink ? 'Lien copié !' : 'Copier le lien'}</span>
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -543,21 +576,29 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                   </div>
                   <div>
                     <span className="font-bold text-emerald-200 block text-[11px] sm:text-xs">
-                      Partie ouverte à distance (4G/5G, box différentes, hors réseau local) :
+                      P2P direct + bascule relais TURN automatique (PC Windows, Android & Web) :
                     </span>
                     <p className="text-[10px] sm:text-[11px] text-emerald-200/75 mt-0.5">
-                      Partagez le <strong>lien d'invitation direct</strong> ou le code <strong>{currentRoom.id}</strong>.
+                      Donnez le code <strong className="tracking-wider text-amber-200">{currentRoom.id}</strong> à vos amis (box différentes ou 4G/5G supportées).
                     </p>
                   </div>
                 </div>
 
                 <button
                   type="button"
-                  onClick={copyShareLink}
+                  onClick={canShareWebLink ? copyShareLink : copyRoomCode}
                   className="df-hud-btn df-hud-btn-emerald px-3 py-1.5 text-xs font-bold shrink-0 cursor-pointer flex items-center gap-1.5"
                 >
                   <Share2 className="w-3.5 h-3.5 text-emerald-200" />
-                  <span>{copiedLink ? 'Lien copié !' : 'Partager l’invitation'}</span>
+                  <span>
+                    {canShareWebLink
+                      ? copiedLink
+                        ? 'Lien copié !'
+                        : 'Partager le lien'
+                      : copiedCode
+                      ? 'Code copié !'
+                      : 'Copier le code'}
+                  </span>
                 </button>
               </div>
 
@@ -768,24 +809,38 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                   Quitter le Salon
                 </FantasyButton>
 
-                <div className="flex items-center gap-2.5">
-                  <FantasyButton
-                    variant={myPlayer?.isReady ? 'emerald' : 'iron'}
-                    size="sm"
-                    onClick={() => multiplayer.toggleReady()}
-                  >
-                    {myPlayer?.isReady ? 'Vous êtes Prêt' : 'Se déclarer Prêt'}
-                  </FantasyButton>
+                <div className="flex flex-wrap items-center justify-end gap-2.5">
+                  {!isHost && (
+                    <FantasyButton
+                      variant={myPlayer?.isReady ? 'emerald' : 'iron'}
+                      size="sm"
+                      onClick={() => multiplayer.toggleReady()}
+                    >
+                      {myPlayer?.isReady ? 'Vous êtes Prêt' : 'Se déclarer Prêt'}
+                    </FantasyButton>
+                  )}
 
                   {isHost ? (
-                    <FantasyButton
-                      variant="gold"
-                      size="md"
-                      onClick={() => multiplayer.startGame()}
-                      icon={<Play className="w-4 h-4 fill-current" />}
-                    >
-                      Lancer ({currentRoom.players.length} jou.)
-                    </FantasyButton>
+                    <div className="flex flex-col sm:flex-row items-end sm:items-center gap-2">
+                      {!startValidation.canStart && startValidation.reason && (
+                        <span
+                          data-testid="mp-start-guard-reason"
+                          className="text-[11px] font-mono text-amber-300/90"
+                        >
+                          {startValidation.reason}
+                        </span>
+                      )}
+                      <FantasyButton
+                        variant="gold"
+                        size="md"
+                        data-testid="mp-start-game-btn"
+                        disabled={!startValidation.canStart}
+                        onClick={() => multiplayer.startGame()}
+                        icon={<Play className="w-4 h-4 fill-current" />}
+                      >
+                        Lancer ({currentRoom.players.length}/4 jou.)
+                      </FantasyButton>
+                    </div>
                   ) : (
                     <div className="text-xs text-stone-400 italic">
                       En attente que l'hôte lance la partie...
@@ -837,21 +892,39 @@ export const MultiplayerLobby: React.FC<MultiplayerLobbyProps> = ({
                       </span>
                       <input
                         type="text"
+                        data-testid="mp-join-code-input"
                         value={joinCodeInput}
                         onChange={(e) => setJoinCodeInput(e.target.value.toUpperCase())}
-                        placeholder="Ex: FOURMI-42"
-                        className="bg-[#090605] border border-amber-800/60 rounded px-2.5 py-1.5 text-xs text-amber-200 font-bold uppercase tracking-wider flex-1 focus:outline-none focus:border-amber-400"
+                        placeholder="Ex: K7M9X"
+                        className="bg-[#090605] border border-amber-800/60 rounded px-2.5 py-1.5 text-xs text-amber-200 font-bold uppercase tracking-[0.14em] flex-1 focus:outline-none focus:border-amber-400"
                       />
                     </div>
                     <FantasyButton
                       type="submit"
                       variant="gold"
                       size="sm"
-                      disabled={!joinCodeInput.trim()}
+                      disabled={!joinCodeInput.trim() || transportType === 'connecting'}
                     >
-                      Rejoindre le Code
+                      {transportType === 'connecting' ? 'Connexion...' : 'Rejoindre le Code'}
                     </FantasyButton>
                   </form>
+
+                  {(transportType === 'connecting' || transportType === 'reconnecting') && (
+                    <div className="df-option border-amber-500/60 p-2.5 text-xs text-amber-200 flex items-center justify-between gap-2">
+                      <span>
+                        {netStats.phase === 'ice_relay'
+                          ? 'Connexion directe bloquée par la box/4G — bascule automatique sur relais TURN...'
+                          : 'Recherche du salon et négociation P2P directe (STUN + TURN)...'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => multiplayer.leaveRoom()}
+                        className="df-hud-btn px-2.5 py-1 text-[11px] text-stone-300 cursor-pointer shrink-0"
+                      >
+                        Annuler
+                      </button>
+                    </div>
+                  )}
 
                   {/* Remote players connection notice */}
                   <div className="df-option p-3 text-xs text-stone-300 flex items-start gap-2.5">

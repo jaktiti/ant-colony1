@@ -1,12 +1,15 @@
 /**
  * Ant Colony - StarCraft II Arcade Sim
- * Resilient Direct WebRTC Peer-to-Peer (PeerJS with STUN + Public TURN Relays) & WebSocket Fallback
+ * Hardened Zero-Server WebRTC Peer-to-Peer Engine (Multi-STUN + Multi-TURN + Auto-Relay Failover)
+ *
  * Features:
- * - Multi-STUN + Public TURN ICE traversal (4G/5G, symmetric NATs, cross-network)
- * - Heartbeat PING/PONG latency measurement & connection quality tracking
- * - Automatic reconnection with exponential backoff & pending message queue
- * - Idempotent room joins & message deduplication (eliminates double WebRTC+WS events)
- * - Dual-path sync (reliable for commands/lobby, fast throttled for real-time positions)
+ * - Unambiguous 5-char short room codes (33M+ combinations) + automatic host ID-collision recovery
+ * - Smart environment detection: pure P2P mode on Windows (.exe) & Android (.apk) with zero dead localhost WS spam
+ * - 2-Stage NAT Punching: fast STUN/TURN ('all') -> automatic forced TURN relay ('relay') failover on strict 4G/box NAT
+ * - Proactive RTCPeerConnection ICE restart on transient drops + 8s connect watchdog timeout
+ * - Mid-match 45s disconnect grace period with idempotent reconnectToken slot recovery & host state resync
+ * - Enforced multiplayer start rules (min 2 players, all ready, >= 2 teams for PvP/CTF)
+ * - Heartbeat PING/PONG RTT monitoring, message deduplication & offline reliable message buffering
  */
 
 import Peer, { DataConnection } from 'peerjs';
@@ -14,7 +17,23 @@ import { QueenType } from './types';
 
 export type GameMode = 'waves' | 'pvp' | 'ctf';
 export type ConnectionQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'offline';
-export type TransportType = 'webrtc' | 'websocket' | 'reconnecting' | 'connecting' | 'disconnected';
+export type TransportType =
+  | 'webrtc'
+  | 'websocket'
+  | 'p2p_ready'
+  | 'reconnecting'
+  | 'connecting'
+  | 'disconnected';
+
+export type ConnectionPhase =
+  | 'idle'
+  | 'p2p_ready'
+  | 'signaling'
+  | 'ice_direct'
+  | 'ice_relay'
+  | 'connected'
+  | 'reconnecting'
+  | 'error';
 
 export interface RoomConfig {
   mode: GameMode;
@@ -31,6 +50,7 @@ export interface LobbyPlayer {
   color: string;
   isHost: boolean;
   isReady: boolean;
+  isConnected?: boolean;
   queenType?: QueenType;
   pingMs?: number;
   reconnectToken?: string;
@@ -73,16 +93,24 @@ export interface RoomSummary {
 
 export interface NetworkStats {
   transport: TransportType;
+  phase: ConnectionPhase;
   latencyMs: number | null;
   quality: ConnectionQuality;
   peerCount: number;
   reconnectAttempt: number;
   usingTurn: boolean;
+  relayForced: boolean;
+  canBrowsePublicRooms: boolean;
+}
+
+export interface MultiplayerStartValidation {
+  canStart: boolean;
+  reason?: string;
 }
 
 type EventListener = (data: any) => void;
 
-// Expanded worldwide ICE pool: STUN (Google, Cloudflare, Mozilla, Twilio) + Public TURN relays for strict NAT/4G/5G
+// Worldwide redundant ICE pool: multi-provider STUN + UDP/TCP/TLS TURN relays for strict NAT/4G/5G/boxes
 export const PEER_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
@@ -92,19 +120,24 @@ export const PEER_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.services.mozilla.com' },
   { urls: 'stun:global.stun.twilio.com:3478' },
+  { urls: 'stun:stun.nextcloud.com:443' },
   { urls: 'stun:stun.relay.metered.ca:80' },
   {
-    urls: 'turn:openrelay.metered.ca:80',
+    urls: [
+      'turn:openrelay.metered.ca:80',
+      'turn:openrelay.metered.ca:443',
+      'turn:openrelay.metered.ca:443?transport=tcp',
+      'turns:openrelay.metered.ca:443?transport=tcp',
+    ],
     username: 'openrelayproject',
     credential: 'openrelayproject',
   },
   {
-    urls: 'turn:openrelay.metered.ca:443',
-    username: 'openrelayproject',
-    credential: 'openrelayproject',
-  },
-  {
-    urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+    urls: [
+      'turn:global.relay.metered.ca:80',
+      'turn:global.relay.metered.ca:443',
+      'turn:global.relay.metered.ca:443?transport=tcp',
+    ],
     username: 'openrelayproject',
     credential: 'openrelayproject',
   },
@@ -117,20 +150,46 @@ const TEAM_COLORS: Record<string, string> = {
   purple: '#a855f7',
 };
 
-const MAX_RECONNECT_ATTEMPTS = 5;
-const HEARTBEAT_INTERVAL_MS = 2500;
-const HEARTBEAT_TIMEOUT_MS = 10000;
+// Unambiguous uppercase alphanumeric set (excludes 0/O/1/I/L for clear voice callouts)
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const ROOM_CODE_LENGTH = 5;
 
-export function formatP2PPeerId(roomCode: string): string {
-  const sanitized = roomCode.toLowerCase().replace(/[^a-z0-9]/g, '');
-  return `ant-colony-p2p-${sanitized}`;
+const MAX_RECONNECT_ATTEMPTS = 6;
+const HEARTBEAT_INTERVAL_MS = 2500;
+const HEARTBEAT_TIMEOUT_MS = 9500;
+const JOIN_CONNECT_TIMEOUT_MS = 7500;
+const IN_GAME_DISCONNECT_GRACE_MS = 45000;
+const PEER_KEEPALIVE_MS = 5000;
+
+export function generateShortRoomCode(): string {
+  let code = '';
+  for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+    code += ROOM_CODE_ALPHABET[Math.floor(Math.random() * ROOM_CODE_ALPHABET.length)];
+  }
+  return code;
 }
 
-function generateRandomCode(): string {
-  const num = Math.floor(10 + Math.random() * 90);
-  const words = ['FOURMI', 'REINE', 'ESSAIM', 'TERRIER', 'COLONIE', 'LARVE', 'MYRMECO'];
-  const prefix = words[Math.floor(Math.random() * words.length)];
-  return `${prefix}-${num}`;
+/**
+ * Normalizes a pasted invite URL, short 5-char code, or legacy WORD-NN code.
+ */
+export function normalizeRoomCode(raw: string): string {
+  let input = String(raw || '').trim();
+  if (!input) return '';
+
+  const urlMatch = input.match(/[?&](?:room|join)=([^&#\s]+)/i);
+  if (urlMatch) {
+    try {
+      input = decodeURIComponent(urlMatch[1]);
+    } catch {
+      input = urlMatch[1];
+    }
+  }
+  return input.replace(/[^a-zA-Z0-9-]/g, '').toUpperCase().slice(0, 20);
+}
+
+export function formatP2PPeerId(roomCode: string): string {
+  const sanitized = normalizeRoomCode(roomCode).toLowerCase().replace(/[^a-z0-9]/g, '');
+  return `ant-colony-p2p-${sanitized}`;
 }
 
 export function classifyConnectionQuality(latencyMs: number | null, connected: boolean): ConnectionQuality {
@@ -142,16 +201,75 @@ export function classifyConnectionQuality(latencyMs: number | null, connected: b
   return 'poor';
 }
 
+/**
+ * Pure validator enforcing multiplayer start rules:
+ * - Minimum 2 connected players required (no solo launch in multiplayer)
+ * - Every non-host player must be Ready
+ * - PvP and CTF modes require at least 2 distinct teams
+ */
+export function validateMultiplayerStart(room: RoomData | null): MultiplayerStartValidation {
+  if (!room) {
+    return { canStart: false, reason: 'Aucun salon actif.' };
+  }
+
+  const activePlayers = room.players.filter((p) => p.isConnected !== false);
+  if (activePlayers.length < 2) {
+    return {
+      canStart: false,
+      reason: 'Minimum 2 joueurs requis pour lancer en multijoueur.',
+    };
+  }
+
+  const unreadyGuests = activePlayers.filter((p) => !p.isHost && !p.isReady);
+  if (unreadyGuests.length > 0) {
+    return {
+      canStart: false,
+      reason: `En attente que tous les joueurs soient prêts (${activePlayers.length - unreadyGuests.length}/${activePlayers.length}).`,
+    };
+  }
+
+  if (room.config.mode === 'pvp' || room.config.mode === 'ctf') {
+    const distinctTeams = new Set(activePlayers.map((p) => p.team));
+    if (distinctTeams.size < 2) {
+      return {
+        canStart: false,
+        reason: 'Choisissez au moins 2 équipes différentes pour ce mode.',
+      };
+    }
+  }
+
+  return { canStart: true };
+}
+
+/**
+ * Returns true only when hosted on a real HTTP/HTTPS web origin (not Electron file:// or Capacitor Android shell).
+ */
+export function canUseSameOriginWsRelay(): boolean {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol;
+  const host = window.location.host;
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  if (!host) return false;
+  // Electron packaged build or Capacitor mobile WebView has no same-origin multiplayer backend
+  if (Boolean((window as any).antDesktop?.isDesktop)) return false;
+  if (Boolean((window as any).Capacitor?.isNativePlatform?.())) return false;
+  return true;
+}
+
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
   private peer: Peer | null = null;
 
-  // Host role: reliable & fast connections to remote guests (keyed by playerId)
+  // Host role: connections to remote guests (keyed by peerId)
   private hostConnections: Map<string, DataConnection> = new Map();
   private hostPeerLastSeen: Map<string, number> = new Map();
+  private hostGraceTimers: Map<string, any> = new Map();
+  private hostCollisionRetries: number = 0;
+
   // Guest role: connection to host
   private guestHostConn: DataConnection | null = null;
   private lastPongAt: number = 0;
+  private forceTurnRelay: boolean = false;
 
   private listeners: Map<string, Set<EventListener>> = new Map();
   private seenMessageIds: Set<string> = new Set();
@@ -162,7 +280,8 @@ export class MultiplayerClient {
   public availableRooms: RoomSummary[] = [];
   public isConnected: boolean = false;
   public p2pConnected: boolean = false;
-  public transportType: TransportType = 'disconnected';
+  public transportType: TransportType = 'p2p_ready';
+  public connectionPhase: ConnectionPhase = 'p2p_ready';
   public isHostRole: boolean = false;
   public latencyMs: number | null = null;
   public usingTurn: boolean = false;
@@ -173,27 +292,42 @@ export class MultiplayerClient {
   private wsReconnectTimer: any = null;
   private p2pReconnectTimer: any = null;
   private wsFallbackTimer: any = null;
+  private connectWatchdogTimer: any = null;
   private roomRefreshInterval: any = null;
   private heartbeatInterval: any = null;
 
   constructor() {
     this.reconnectToken = `tok_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
     if (typeof window !== 'undefined') {
-      this.initWebSocket();
-      this.startRoomPolling();
+      if (canUseSameOriginWsRelay()) {
+        this.initWebSocket();
+        this.startRoomPolling();
+      } else {
+        this.transportType = 'p2p_ready';
+        this.connectionPhase = 'p2p_ready';
+      }
       this.startHeartbeat();
     }
   }
 
   public getNetworkStats(): NetworkStats {
-    const activeConnected = this.p2pConnected || this.isConnected;
+    const canBrowse = canUseSameOriginWsRelay();
+    const activeConnected =
+      this.p2pConnected || this.isConnected || this.transportType === 'p2p_ready';
     return {
       transport: this.transportType,
+      phase: this.connectionPhase,
       latencyMs: this.latencyMs,
       quality: classifyConnectionQuality(this.latencyMs, activeConnected),
-      peerCount: this.isHostRole ? this.hostConnections.size : this.p2pConnected ? 1 : 0,
+      peerCount: this.isHostRole
+        ? this.hostConnections.size
+        : this.p2pConnected
+        ? 1
+        : 0,
       reconnectAttempt: this.reconnectAttempt,
       usingTurn: this.usingTurn,
+      relayForced: this.forceTurnRelay,
+      canBrowsePublicRooms: canBrowse,
     };
   }
 
@@ -205,6 +339,13 @@ export class MultiplayerClient {
     return `${this.myPlayerId || 'local'}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   }
 
+  private clearConnectWatchdog() {
+    if (this.connectWatchdogTimer) {
+      clearTimeout(this.connectWatchdogTimer);
+      this.connectWatchdogTimer = null;
+    }
+  }
+
   /**
    * Deduplicates messages received across WebRTC and WebSocket transports
    */
@@ -212,7 +353,7 @@ export class MultiplayerClient {
     if (!msgId) return false;
     if (this.seenMessageIds.has(msgId)) return true;
     this.seenMessageIds.add(msgId);
-    if (this.seenMessageIds.size > 400) {
+    if (this.seenMessageIds.size > 500) {
       const first = this.seenMessageIds.values().next().value;
       if (first) this.seenMessageIds.delete(first);
     }
@@ -220,10 +361,10 @@ export class MultiplayerClient {
   }
 
   // ========================================================
-  // 1. WEBSOCKET FALLBACK CONNECTION & ROOM DIRECTORY
+  // 1. OPTIONAL SAME-ORIGIN WEBSOCKET DISCOVERY (WEB ONLY)
   // ========================================================
   private initWebSocket() {
-    if (typeof window === 'undefined') return;
+    if (!canUseSameOriginWsRelay()) return;
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -237,8 +378,9 @@ export class MultiplayerClient {
 
       this.ws.onopen = () => {
         this.isConnected = true;
-        if (!this.p2pConnected && this.transportType !== 'reconnecting') {
+        if (!this.p2pConnected && this.transportType !== 'reconnecting' && this.transportType !== 'connecting') {
           this.transportType = 'websocket';
+          this.connectionPhase = 'p2p_ready';
         }
         this.emit('connection_changed', true);
         this.emitNetworkStats();
@@ -253,10 +395,8 @@ export class MultiplayerClient {
             this.emit('rooms_updated', data.payload);
             return;
           }
-          // Skip WS duplicate when active WebRTC P2P is already handling this room
           if (this.p2pConnected && data.type !== 'ERROR') {
             if (data.msgId && this.markMessageSeen(data.msgId)) return;
-            // Avoid clobbering P2P room state or player ID from WS relay echo
             if (data.type === 'ROOM_JOINED' || data.type === 'ROOM_UPDATED') return;
           }
           if (data.msgId && this.markMessageSeen(data.msgId)) return;
@@ -268,38 +408,40 @@ export class MultiplayerClient {
 
       this.ws.onclose = () => {
         this.isConnected = false;
-        if (!this.p2pConnected) {
-          this.transportType = 'disconnected';
+        if (!this.p2pConnected && this.transportType !== 'reconnecting' && this.transportType !== 'connecting') {
+          this.transportType = 'p2p_ready';
+          this.connectionPhase = 'p2p_ready';
         }
         this.emit('connection_changed', this.p2pConnected);
         this.emitNetworkStats();
-        if (!this.wsReconnectTimer) {
+        if (!this.wsReconnectTimer && canUseSameOriginWsRelay()) {
           this.wsReconnectTimer = setTimeout(() => {
             this.wsReconnectTimer = null;
             this.initWebSocket();
-          }, 3500);
+          }, 5000);
         }
       };
 
       this.ws.onerror = () => {
         this.isConnected = false;
       };
-    } catch (e) {
-      console.warn('WebSocket connection attempt failed (relying on WebRTC P2P):', e);
+    } catch {
+      // Rely purely on WebRTC P2P
     }
   }
 
   private startRoomPolling() {
+    if (!canUseSameOriginWsRelay()) return;
     this.fetchRoomsHttp();
     if (!this.roomRefreshInterval) {
       this.roomRefreshInterval = setInterval(() => {
         this.fetchRoomsHttp();
-      }, 5000);
+      }, 6000);
     }
   }
 
   private async fetchRoomsHttp() {
-    if (typeof window === 'undefined') return;
+    if (!canUseSameOriginWsRelay()) return;
     try {
       const res = await fetch('/api/rooms');
       if (res.ok) {
@@ -315,7 +457,7 @@ export class MultiplayerClient {
   }
 
   // ========================================================
-  // 2. HEARTBEAT (PING/PONG) & CONNECTION HEALTH MONITOR
+  // 2. HEARTBEAT (PING/PONG) & ICE HEALTH MONITOR
   // ========================================================
   private startHeartbeat() {
     if (this.heartbeatInterval) return;
@@ -323,7 +465,6 @@ export class MultiplayerClient {
       const now = Date.now();
 
       if (this.isHostRole) {
-        // Host pings connected guests & prunes dead peers
         for (const [peerId, conn] of this.hostConnections.entries()) {
           const lastSeen = this.hostPeerLastSeen.get(peerId) || now;
           if (now - lastSeen > HEARTBEAT_TIMEOUT_MS * 2) {
@@ -338,15 +479,14 @@ export class MultiplayerClient {
             } catch {}
           }
         }
-        // Keep PeerJS signaling socket alive for new late joiners
+        // Keep signaling channel alive for new/reconnecting guests
         if (this.peer && this.peer.disconnected && !this.peer.destroyed) {
           try { this.peer.reconnect(); } catch {}
         }
         this.emitNetworkStats();
       } else if (this.guestHostConn && this.guestHostConn.open) {
         if (this.lastPongAt > 0 && now - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
-          // Stale connection detected -> schedule clean reconnect
-          this.scheduleGuestReconnect();
+          this.scheduleGuestReconnect(false);
           return;
         }
         try {
@@ -354,6 +494,34 @@ export class MultiplayerClient {
         } catch {}
       }
     }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private attachIceStateMonitor(conn: DataConnection, isGuest: boolean) {
+    try {
+      const pc: RTCPeerConnection | undefined = (conn as any).peerConnection;
+      if (!pc) return;
+
+      const handleIceChange = () => {
+        const state = pc.iceConnectionState;
+        if (state === 'connected' || state === 'completed') {
+          this.inspectIceCandidateType(conn);
+        } else if (state === 'disconnected') {
+          // Proactively attempt ICE restart before declaring the link dead
+          if (typeof pc.restartIce === 'function') {
+            try { pc.restartIce(); } catch {}
+          }
+        } else if (state === 'failed') {
+          if (isGuest && this.lastJoinInfo) {
+            // Escalate directly to TURN relay if direct ICE failed
+            this.scheduleGuestReconnect(true);
+          }
+        }
+      };
+
+      pc.addEventListener?.('iceconnectionstatechange', handleIceChange);
+    } catch {
+      // ignore if browser hides underlying peerConnection
+    }
   }
 
   private inspectIceCandidateType(conn: DataConnection) {
@@ -396,11 +564,11 @@ export class MultiplayerClient {
   }
 
   // ========================================================
-  // 3. WEBRTC DIRECT PEER-TO-PEER (STUN + TURN + AUTO-RECONNECT)
+  // 3. WEBRTC DIRECT PEER-TO-PEER (STUN + TURN + AUTO-RELAY)
   // ========================================================
 
   /**
-   * HOST: Creates a globally-accessible WebRTC room (STUN + TURN)
+   * HOST: Creates a globally-accessible WebRTC room with collision-safe short code
    */
   public async createRoom(
     pseudo: string,
@@ -409,14 +577,16 @@ export class MultiplayerClient {
     waveLimit = 10,
     flagScoreLimit = 3
   ) {
-    const rawCode = generateRandomCode();
-    const roomId = rawCode;
-    const peerId = formatP2PPeerId(roomId);
+    const roomId = generateShortRoomCode();
     const playerId = `p_host_${Date.now()}`;
+    const cleanPseudo = pseudo.trim().slice(0, 16) || 'Hôte Fourmi';
+
     this.myPlayerId = playerId;
     this.isHostRole = true;
     this.reconnectAttempt = 0;
+    this.hostCollisionRetries = 0;
     this.usingTurn = false;
+    this.forceTurnRelay = false;
     this.latencyMs = 0;
     this.lastJoinInfo = null;
 
@@ -430,11 +600,12 @@ export class MultiplayerClient {
 
     const hostPlayer: LobbyPlayer = {
       id: playerId,
-      pseudo: pseudo.trim() || 'Hôte Fourmi',
+      pseudo: cleanPseudo,
       team: 'red',
       color: TEAM_COLORS.red,
       isHost: true,
       isReady: true,
+      isConnected: true,
       queenType: 'standard',
       pingMs: 0,
       reconnectToken: this.reconnectToken,
@@ -442,7 +613,7 @@ export class MultiplayerClient {
 
     this.currentRoom = {
       id: roomId,
-      name: roomName || `Partie de ${pseudo}`,
+      name: (roomName || '').trim() || `Colonie de ${cleanPseudo}`,
       hostId: playerId,
       config,
       status: 'lobby',
@@ -451,95 +622,134 @@ export class MultiplayerClient {
         {
           id: `msg_sys_${Date.now()}`,
           sender: 'Système P2P',
-          text: `Salon créé ! Code mondial : ${roomId}. Connexion WebRTC directe (STUN + relais TURN anti-NAT) prête pour vos amis.`,
+          text: `Salon ouvert ! Code : ${roomId}. Partagez ce code à vos amis (2 joueurs minimum pour lancer).`,
           time: Date.now(),
           system: true,
         },
       ],
       createdAt: Date.now(),
-      ctfState: mode === 'ctf' ? {
-        flagCarrierId: null,
-        flagCarrierTeam: null,
-        flagPos: { x: 1200, y: 960 },
-        scores: { red: 0, blue: 0, green: 0, purple: 0 },
-      } : undefined,
+      ctfState:
+        mode === 'ctf'
+          ? {
+              flagCarrierId: null,
+              flagCarrierTeam: null,
+              flagPos: { x: 1200, y: 960 },
+              scores: { red: 0, blue: 0, green: 0, purple: 0 },
+            }
+          : undefined,
     };
 
-    // 1. Register room in HTTP directory (best-effort)
-    if (typeof window !== 'undefined' && typeof fetch !== 'undefined') {
+    // Best-effort same-origin HTTP/WS directory registration (web only)
+    if (canUseSameOriginWsRelay()) {
       fetch('/api/rooms/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           id: roomId,
-          name: this.currentRoom?.name,
-          hostName: pseudo,
+          name: this.currentRoom.name,
+          hostName: cleanPseudo,
           mode,
           waveLimit,
           flagScoreLimit,
         }),
       }).catch(() => {});
+      this.sendWs('CREATE_ROOM', {
+        roomId,
+        playerId,
+        pseudo: cleanPseudo,
+        roomName: this.currentRoom.name,
+        mode,
+        waveLimit,
+        flagScoreLimit,
+      });
     }
 
-    // 2. Register on WebSocket relay for fallback discovery
-    this.sendWs('CREATE_ROOM', { roomId, playerId, pseudo, roomName, mode, waveLimit, flagScoreLimit });
-
-    // 3. Setup WebRTC Host Peer with STUN + TURN + auto-reconnect
-    this.cleanupPeer();
-
-    if (typeof window !== 'undefined') {
-      try {
-        this.transportType = 'connecting';
-        this.peer = new Peer(peerId, {
-          config: {
-            iceServers: PEER_ICE_SERVERS,
-            iceCandidatePoolSize: 10,
-          },
-          debug: 1,
-        });
-
-        this.peer.on('open', (id) => {
-          console.log(`[P2P WebRTC] Host Room Peer opened: ${id}`);
-          this.p2pConnected = true;
-          this.transportType = 'webrtc';
-          this.reconnectAttempt = 0;
-          this.emit('connection_changed', true);
-          this.emitNetworkStats();
-        });
-
-        this.peer.on('connection', (conn) => {
-          console.log(`[P2P WebRTC] Remote guest connecting: ${conn.peer}`);
-          this.setupHostConnection(conn);
-        });
-
-        this.peer.on('disconnected', () => {
-          console.warn('[P2P WebRTC] Host signaling disconnected, reconnecting...');
-          if (this.peer && !this.peer.destroyed) {
-            setTimeout(() => {
-              try { this.peer?.reconnect(); } catch {}
-            }, 1500);
-          }
-        });
-
-        this.peer.on('error', (err: any) => {
-          console.warn('[P2P WebRTC Host Error]:', err);
-          if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
-            setTimeout(() => {
-              try {
-                if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
-                  this.peer.reconnect();
-                }
-              } catch {}
-            }, 2500);
-          }
-        });
-      } catch (e) {
-        console.error('[P2P WebRTC] Failed to initialize Host peer:', e);
-      }
-    }
+    this.openHostPeer(roomId);
 
     this.emit('room_joined', { room: this.currentRoom, playerId });
     this.emitNetworkStats();
+  }
+
+  private openHostPeer(roomId: string) {
+    this.cleanupPeer();
+    if (typeof window === 'undefined') return;
+
+    const peerId = formatP2PPeerId(roomId);
+    try {
+      this.transportType = 'connecting';
+      this.connectionPhase = 'signaling';
+      this.emitNetworkStats();
+
+      this.peer = new Peer(peerId, {
+        pingInterval: PEER_KEEPALIVE_MS,
+        config: {
+          iceServers: PEER_ICE_SERVERS,
+          iceCandidatePoolSize: 10,
+          iceTransportPolicy: 'all',
+        },
+        debug: 1,
+      });
+
+      this.peer.on('open', () => {
+        this.p2pConnected = true;
+        this.transportType = 'webrtc';
+        this.connectionPhase = 'connected';
+        this.reconnectAttempt = 0;
+        this.hostCollisionRetries = 0;
+        this.emit('connection_changed', true);
+        this.emitNetworkStats();
+      });
+
+      this.peer.on('connection', (conn) => {
+        this.setupHostConnection(conn);
+      });
+
+      this.peer.on('disconnected', () => {
+        if (this.peer && !this.peer.destroyed) {
+          this.connectionPhase = 'reconnecting';
+          this.emitNetworkStats();
+          setTimeout(() => {
+            try { this.peer?.reconnect(); } catch {}
+          }, 1500);
+        }
+      });
+
+      this.peer.on('error', (err: any) => {
+        console.warn('[P2P WebRTC Host Error]:', err);
+        if (err?.type === 'unavailable-id' && this.currentRoom && this.hostCollisionRetries < 4) {
+          // Automatic collision recovery with a fresh 5-char code
+          this.hostCollisionRetries++;
+          const freshCode = generateShortRoomCode();
+          this.currentRoom.id = freshCode;
+          this.currentRoom.chat.push({
+            id: `msg_sys_${Date.now()}`,
+            sender: 'Système P2P',
+            text: `Nouveau code salon attribué automatiquement : ${freshCode}`,
+            time: Date.now(),
+            system: true,
+          });
+          this.emit('room_updated', { ...this.currentRoom });
+          this.openHostPeer(freshCode);
+          return;
+        }
+
+        if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
+          this.connectionPhase = 'reconnecting';
+          this.emitNetworkStats();
+          setTimeout(() => {
+            try {
+              if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+                this.peer.reconnect();
+              }
+            } catch {}
+          }, 2200);
+        }
+      });
+    } catch (e) {
+      console.error('[P2P WebRTC] Failed to initialize Host peer:', e);
+      this.connectionPhase = 'error';
+      this.emitNetworkStats();
+    }
   }
 
   /**
@@ -548,11 +758,12 @@ export class MultiplayerClient {
   private setupHostConnection(conn: DataConnection) {
     this.hostConnections.set(conn.peer, conn);
     this.hostPeerLastSeen.set(conn.peer, Date.now());
+    this.attachIceStateMonitor(conn, false);
 
     conn.on('open', () => {
-      console.log(`[P2P WebRTC] DataChannel open with guest: ${conn.peer}`);
       this.p2pConnected = true;
       this.transportType = 'webrtc';
+      this.connectionPhase = 'connected';
       this.hostPeerLastSeen.set(conn.peer, Date.now());
       this.inspectIceCandidateType(conn);
       this.emit('connection_changed', true);
@@ -585,22 +796,59 @@ export class MultiplayerClient {
     });
 
     conn.on('close', () => {
-      console.log(`[P2P WebRTC] Remote guest left: ${conn.peer}`);
       this.hostConnections.delete(conn.peer);
       this.hostPeerLastSeen.delete(conn.peer);
+
       if (this.currentRoom) {
         const leaving = this.currentRoom.players.find((p) => p.id === conn.peer);
         if (leaving) {
-          this.currentRoom.players = this.currentRoom.players.filter((p) => p.id !== conn.peer);
-          this.currentRoom.chat.push({
-            id: `msg_sys_${Date.now()}`,
-            sender: 'Système P2P',
-            text: `${leaving.pseudo} s'est déconnecté.`,
-            time: Date.now(),
-            system: true,
-          });
-          this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
-          this.emit('room_updated', this.currentRoom);
+          if (this.currentRoom.status === 'playing') {
+            // Mid-match grace period: keep player slot alive so auto-reconnect seamlessly restores them
+            leaving.isConnected = false;
+            const graceKey = leaving.reconnectToken || leaving.id;
+            if (this.hostGraceTimers.has(graceKey)) {
+              clearTimeout(this.hostGraceTimers.get(graceKey));
+            }
+            const timer = setTimeout(() => {
+              this.hostGraceTimers.delete(graceKey);
+              if (!this.currentRoom) return;
+              const stillOffline = this.currentRoom.players.find(
+                (p) => (p.reconnectToken || p.id) === graceKey && p.isConnected === false
+              );
+              if (stillOffline) {
+                this.currentRoom.players = this.currentRoom.players.filter((p) => p !== stillOffline);
+                this.broadcastP2P({
+                  type: 'ROOM_UPDATED',
+                  payload: { room: this.currentRoom },
+                  msgId: this.createMsgId(),
+                });
+                this.emit('room_updated', this.currentRoom);
+              }
+            }, IN_GAME_DISCONNECT_GRACE_MS);
+            this.hostGraceTimers.set(graceKey, timer);
+
+            this.broadcastP2P({
+              type: 'ROOM_UPDATED',
+              payload: { room: this.currentRoom },
+              msgId: this.createMsgId(),
+            });
+            this.emit('room_updated', this.currentRoom);
+          } else {
+            this.currentRoom.players = this.currentRoom.players.filter((p) => p.id !== conn.peer);
+            this.currentRoom.chat.push({
+              id: `msg_sys_${Date.now()}`,
+              sender: 'Système P2P',
+              text: `${leaving.pseudo} a quitté le salon.`,
+              time: Date.now(),
+              system: true,
+            });
+            this.broadcastP2P({
+              type: 'ROOM_UPDATED',
+              payload: { room: this.currentRoom },
+              msgId: this.createMsgId(),
+            });
+            this.emit('room_updated', this.currentRoom);
+          }
         }
       }
       this.emitNetworkStats();
@@ -622,28 +870,51 @@ export class MultiplayerClient {
         const guestId = conn.peer;
         const incomingToken = payload?.reconnectToken as string | undefined;
 
-        // Idempotent check: reuse existing slot if player reconnected with same ID or reconnectToken!
+        // Idempotent check: reuse existing slot if player reconnected with same ID or reconnectToken
         const existing = this.currentRoom.players.find(
           (p) => p.id === guestId || (incomingToken && p.reconnectToken === incomingToken)
         );
 
         if (existing) {
-          // Migrate player ID to the new peer ID cleanly
           const oldId = existing.id;
+          const graceKey = existing.reconnectToken || oldId;
+          if (this.hostGraceTimers.has(graceKey)) {
+            clearTimeout(this.hostGraceTimers.get(graceKey));
+            this.hostGraceTimers.delete(graceKey);
+          }
           if (oldId !== guestId && this.hostConnections.has(oldId)) {
             this.hostConnections.delete(oldId);
           }
           existing.id = guestId;
+          existing.isConnected = true;
           if (payload?.pseudo) {
             existing.pseudo = String(payload.pseudo).trim().substring(0, 16) || existing.pseudo;
           }
+
           conn.send({
             type: 'ROOM_JOINED',
             payload: { room: this.currentRoom, playerId: guestId },
             msgId: this.createMsgId(),
           });
-          this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+
+          if (this.currentRoom.status === 'playing') {
+            this.emit('peer_reconnected', { playerId: guestId, team: existing.team, pseudo: existing.pseudo });
+          }
+
+          this.broadcastP2P({
+            type: 'ROOM_UPDATED',
+            payload: { room: this.currentRoom },
+            msgId: this.createMsgId(),
+          });
           this.emit('room_updated', this.currentRoom);
+          return;
+        }
+
+        if (this.currentRoom.status === 'playing') {
+          conn.send({
+            type: 'ERROR',
+            payload: { message: 'Cette partie a déjà commencé.' },
+          });
           return;
         }
 
@@ -666,6 +937,7 @@ export class MultiplayerClient {
           color: TEAM_COLORS[freeTeam] || '#3b82f6',
           isHost: false,
           isReady: false,
+          isConnected: true,
           queenType: 'standard',
           reconnectToken: incomingToken,
         };
@@ -674,7 +946,7 @@ export class MultiplayerClient {
         this.currentRoom.chat.push({
           id: `msg_sys_${Date.now()}`,
           sender: 'Système P2P',
-          text: `${newPlayer.pseudo} a rejoint la partie en P2P direct !`,
+          text: `${newPlayer.pseudo} a rejoint le salon en P2P direct !`,
           time: Date.now(),
           system: true,
         });
@@ -685,8 +957,27 @@ export class MultiplayerClient {
           msgId: this.createMsgId(),
         });
 
-        this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+        this.broadcastP2P({
+          type: 'ROOM_UPDATED',
+          payload: { room: this.currentRoom },
+          msgId: this.createMsgId(),
+        });
         this.emit('room_updated', this.currentRoom);
+        break;
+      }
+
+      case 'SET_PSEUDO': {
+        const player = this.currentRoom.players.find((p) => p.id === conn.peer);
+        const nextPseudo = String(payload?.pseudo || '').trim().substring(0, 16);
+        if (player && nextPseudo.length >= 2) {
+          player.pseudo = nextPseudo;
+          this.broadcastP2P({
+            type: 'ROOM_UPDATED',
+            payload: { room: this.currentRoom },
+            msgId: this.createMsgId(),
+          });
+          this.emit('room_updated', this.currentRoom);
+        }
         break;
       }
 
@@ -694,7 +985,11 @@ export class MultiplayerClient {
         const player = this.currentRoom.players.find((p) => p.id === conn.peer);
         if (player) {
           player.isReady = typeof payload?.isReady === 'boolean' ? payload.isReady : !player.isReady;
-          this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+          this.broadcastP2P({
+            type: 'ROOM_UPDATED',
+            payload: { room: this.currentRoom },
+            msgId: this.createMsgId(),
+          });
           this.emit('room_updated', this.currentRoom);
         }
         break;
@@ -705,7 +1000,11 @@ export class MultiplayerClient {
         if (player && payload?.team && TEAM_COLORS[payload.team]) {
           player.team = payload.team;
           player.color = TEAM_COLORS[payload.team];
-          this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+          this.broadcastP2P({
+            type: 'ROOM_UPDATED',
+            payload: { room: this.currentRoom },
+            msgId: this.createMsgId(),
+          });
           this.emit('room_updated', this.currentRoom);
         }
         break;
@@ -715,7 +1014,11 @@ export class MultiplayerClient {
         const player = this.currentRoom.players.find((p) => p.id === conn.peer);
         if (player && (payload?.queenType === 'standard' || payload?.queenType === 'fire')) {
           player.queenType = payload.queenType;
-          this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+          this.broadcastP2P({
+            type: 'ROOM_UPDATED',
+            payload: { room: this.currentRoom },
+            msgId: this.createMsgId(),
+          });
           this.emit('room_updated', this.currentRoom);
         }
         break;
@@ -752,9 +1055,15 @@ export class MultiplayerClient {
         break;
       }
 
+      case 'STATE_SNAPSHOT_REQUEST': {
+        this.emit('peer_reconnected', { playerId: conn.peer });
+        break;
+      }
+
       case 'CTF_EVENT': {
         if (this.currentRoom.ctfState && payload?.action === 'score') {
-          this.currentRoom.ctfState.scores[payload.team] = (this.currentRoom.ctfState.scores[payload.team] || 0) + 1;
+          this.currentRoom.ctfState.scores[payload.team] =
+            (this.currentRoom.ctfState.scores[payload.team] || 0) + 1;
           this.currentRoom.ctfState.flagPos = { x: 1200, y: 960 };
           this.currentRoom.ctfState.flagCarrierId = null;
         }
@@ -781,77 +1090,126 @@ export class MultiplayerClient {
   }
 
   /**
-   * CLIENT: Joins a room by room code with STUN+TURN WebRTC first, graceful WS fallback only if needed
+   * CLIENT: Joins a room by short code or URL with 2-stage STUN -> Forced TURN Relay failover
    */
-  public async joinRoom(roomCode: string, pseudo: string, isAutoReconnect: boolean = false) {
-    const cleanCode = roomCode.trim().toUpperCase();
-    if (!cleanCode) return;
+  public async joinRoom(
+    roomCode: string,
+    pseudo: string,
+    isAutoReconnect: boolean = false,
+    useForcedRelay: boolean = false
+  ) {
+    const cleanCode = normalizeRoomCode(roomCode);
+    if (!cleanCode) {
+      this.emit('error', 'Veuillez saisir un code de salon valide.');
+      return;
+    }
 
+    const cleanPseudo = pseudo.trim().slice(0, 16) || 'Fourmi';
     const targetPeerId = formatP2PPeerId(cleanCode);
     const guestPeerId = `ant-guest-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     this.myPlayerId = guestPeerId;
     this.isHostRole = false;
-    this.lastJoinInfo = { roomCode: cleanCode, pseudo };
+    this.lastJoinInfo = { roomCode: cleanCode, pseudo: cleanPseudo };
+    this.forceTurnRelay = useForcedRelay;
+
     if (!isAutoReconnect) {
       this.reconnectAttempt = 0;
-      this.usingTurn = false;
+      this.usingTurn = useForcedRelay;
       this.latencyMs = null;
     }
 
     this.transportType = isAutoReconnect ? 'reconnecting' : 'connecting';
+    this.connectionPhase = useForcedRelay ? 'ice_relay' : 'signaling';
     this.emitNetworkStats();
 
     if (this.wsFallbackTimer) {
       clearTimeout(this.wsFallbackTimer);
       this.wsFallbackTimer = null;
     }
-
+    this.clearConnectWatchdog();
     this.cleanupPeer();
 
     if (typeof window !== 'undefined') {
       try {
         this.peer = new Peer(guestPeerId, {
+          pingInterval: PEER_KEEPALIVE_MS,
           config: {
             iceServers: PEER_ICE_SERVERS,
             iceCandidatePoolSize: 10,
+            iceTransportPolicy: useForcedRelay ? 'relay' : 'all',
           },
           debug: 1,
         });
 
-        // Graceful WS relay fallback if WebRTC takes > 4.5s (e.g. corporate firewall)
-        this.wsFallbackTimer = setTimeout(() => {
-          if (!this.p2pConnected && this.ws && this.ws.readyState === WebSocket.OPEN) {
-            console.log('[P2P WebRTC] Slow handshake (>4.5s), trying WebSocket relay fallback...');
-            this.sendWs('JOIN_ROOM', { roomId: cleanCode, pseudo });
+        // Connect watchdog: if STUN/ICE stalls behind symmetric NAT/4G, escalate automatically to forced TURN relay
+        this.connectWatchdogTimer = setTimeout(() => {
+          if (this.p2pConnected) return;
+          if (!this.forceTurnRelay) {
+            console.log('[P2P WebRTC] Direct ICE timed out, escalating automatically to TURN relay...');
+            this.usingTurn = true;
+            this.joinRoom(cleanCode, cleanPseudo, true, true);
+          } else if (this.reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+            this.scheduleGuestReconnect(true);
+          } else {
+            this.transportType = 'p2p_ready';
+            this.connectionPhase = 'error';
+            this.emitNetworkStats();
+            this.emit(
+              'error',
+              `Impossible de joindre le salon "${cleanCode}". Vérifiez le code et que l'hôte a toujours le salon ouvert.`
+            );
           }
-        }, 4500);
+        }, JOIN_CONNECT_TIMEOUT_MS);
+
+        // Optional same-origin WS fallback (web only)
+        if (canUseSameOriginWsRelay()) {
+          this.wsFallbackTimer = setTimeout(() => {
+            if (!this.p2pConnected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.sendWs('JOIN_ROOM', { roomId: cleanCode, pseudo: cleanPseudo });
+            }
+          }, 4500);
+        }
 
         this.peer.on('open', () => {
           if (!this.peer) return;
+          this.connectionPhase = useForcedRelay ? 'ice_relay' : 'ice_direct';
+          this.emitNetworkStats();
+
           const conn = this.peer.connect(targetPeerId, {
             reliable: true,
             serialization: 'json',
           });
           this.guestHostConn = conn;
+          this.attachIceStateMonitor(conn, true);
 
           conn.on('open', () => {
+            this.clearConnectWatchdog();
             if (this.wsFallbackTimer) {
               clearTimeout(this.wsFallbackTimer);
               this.wsFallbackTimer = null;
             }
             this.p2pConnected = true;
             this.transportType = 'webrtc';
+            this.connectionPhase = 'connected';
             this.reconnectAttempt = 0;
             this.lastPongAt = Date.now();
+            if (useForcedRelay) this.usingTurn = true;
             this.inspectIceCandidateType(conn);
             this.emit('connection_changed', true);
             this.emitNetworkStats();
 
             conn.send({
               type: 'JOIN_REQUEST',
-              payload: { pseudo, reconnectToken: this.reconnectToken },
+              payload: { pseudo: cleanPseudo, reconnectToken: this.reconnectToken },
               msgId: this.createMsgId(),
             });
+            if (this.currentRoom?.status === 'playing') {
+              conn.send({
+                type: 'STATE_SNAPSHOT_REQUEST',
+                payload: { reconnectToken: this.reconnectToken },
+                msgId: this.createMsgId(),
+              });
+            }
             this.flushPendingMessages();
           });
 
@@ -860,7 +1218,9 @@ export class MultiplayerClient {
             this.lastPongAt = Date.now();
 
             if (data.type === 'PING') {
-              try { conn.send({ type: 'PONG', payload: { ts: data.payload?.ts } }); } catch {}
+              try {
+                conn.send({ type: 'PONG', payload: { ts: data.payload?.ts } });
+              } catch {}
               return;
             }
             if (data.type === 'PONG') {
@@ -876,13 +1236,15 @@ export class MultiplayerClient {
           });
 
           conn.on('close', () => {
+            this.clearConnectWatchdog();
             this.p2pConnected = false;
             this.latencyMs = null;
             this.emit('connection_changed', this.isConnected);
             if (this.lastJoinInfo && this.currentRoom) {
-              this.scheduleGuestReconnect();
+              this.scheduleGuestReconnect(this.forceTurnRelay);
             } else {
-              this.transportType = this.isConnected ? 'websocket' : 'disconnected';
+              this.transportType = this.isConnected ? 'websocket' : 'p2p_ready';
+              this.connectionPhase = 'p2p_ready';
               this.emitNetworkStats();
             }
           });
@@ -903,48 +1265,61 @@ export class MultiplayerClient {
         this.peer.on('error', (err: any) => {
           console.warn('[P2P WebRTC Guest Error]:', err);
           if (err?.type === 'peer-unavailable') {
+            this.clearConnectWatchdog();
             if (this.wsFallbackTimer) {
               clearTimeout(this.wsFallbackTimer);
               this.wsFallbackTimer = null;
             }
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.sendWs('JOIN_ROOM', { roomId: cleanCode, pseudo });
+            if (canUseSameOriginWsRelay() && this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.sendWs('JOIN_ROOM', { roomId: cleanCode, pseudo: cleanPseudo });
             } else if (!isAutoReconnect) {
-              this.transportType = 'disconnected';
+              this.transportType = 'p2p_ready';
+              this.connectionPhase = 'error';
               this.emitNetworkStats();
-              this.emit('error', `Salon "${cleanCode}" introuvable. Vérifiez le code ou que l'hôte a bien ouvert la partie.`);
+              this.emit(
+                'error',
+                `Salon "${cleanCode}" introuvable. Vérifiez le code ou que l'hôte a bien ouvert la partie.`
+              );
             } else {
-              this.scheduleGuestReconnect();
+              this.scheduleGuestReconnect(this.forceTurnRelay);
             }
-          } else if (err?.type === 'network' || err?.type === 'server-error') {
-            this.scheduleGuestReconnect();
+          } else if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
+            this.scheduleGuestReconnect(true);
           }
         });
       } catch (e) {
         console.error('[P2P WebRTC] Failed to initialize Guest peer:', e);
+        this.clearConnectWatchdog();
+        this.connectionPhase = 'error';
+        this.emitNetworkStats();
       }
     }
   }
 
-  private scheduleGuestReconnect() {
+  private scheduleGuestReconnect(preferRelay: boolean = false) {
     if (!this.lastJoinInfo || this.isHostRole) return;
     if (this.p2pReconnectTimer) return;
     if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
       this.transportType = this.isConnected ? 'websocket' : 'disconnected';
+      this.connectionPhase = 'error';
       this.emitNetworkStats();
       this.emit('error', 'Connexion P2P interrompue. Cliquez sur « Reconnecter » pour réessayer.');
       return;
     }
 
     this.reconnectAttempt++;
+    // Automatically enable TURN relay from attempt #2 onward for bulletproof NAT traversal
+    const nextRelay = preferRelay || this.reconnectAttempt >= 2;
+    this.forceTurnRelay = nextRelay;
     this.transportType = 'reconnecting';
+    this.connectionPhase = nextRelay ? 'ice_relay' : 'reconnecting';
     this.emitNetworkStats();
 
-    const backoffMs = Math.min(8000, 1200 * Math.pow(1.6, this.reconnectAttempt - 1));
+    const backoffMs = Math.min(6000, 1000 * Math.pow(1.5, this.reconnectAttempt - 1));
     this.p2pReconnectTimer = setTimeout(() => {
       this.p2pReconnectTimer = null;
       if (this.lastJoinInfo && !this.p2pConnected) {
-        this.joinRoom(this.lastJoinInfo.roomCode, this.lastJoinInfo.pseudo, true);
+        this.joinRoom(this.lastJoinInfo.roomCode, this.lastJoinInfo.pseudo, true, nextRelay);
       }
     }, backoffMs);
   }
@@ -954,20 +1329,35 @@ export class MultiplayerClient {
    */
   public reconnectNow() {
     this.reconnectAttempt = 0;
+    this.clearConnectWatchdog();
     if (this.p2pReconnectTimer) {
       clearTimeout(this.p2pReconnectTimer);
       this.p2pReconnectTimer = null;
     }
     if (this.isHostRole) {
-      if (this.peer && this.peer.disconnected && !this.peer.destroyed) {
-        try { this.peer.reconnect(); } catch {}
+      if (this.peer && !this.peer.destroyed) {
+        if (this.peer.disconnected) {
+          try { this.peer.reconnect(); } catch {}
+        }
+      } else if (this.currentRoom) {
+        this.openHostPeer(this.currentRoom.id);
       }
-      if (!this.isConnected) this.initWebSocket();
+      if (canUseSameOriginWsRelay() && !this.isConnected) this.initWebSocket();
       this.emitNetworkStats();
     } else if (this.lastJoinInfo) {
-      this.joinRoom(this.lastJoinInfo.roomCode, this.lastJoinInfo.pseudo, true);
-    } else {
+      // Alternate direct vs relay cleanly on manual retry
+      this.joinRoom(
+        this.lastJoinInfo.roomCode,
+        this.lastJoinInfo.pseudo,
+        true,
+        !this.forceTurnRelay
+      );
+    } else if (canUseSameOriginWsRelay()) {
       this.initWebSocket();
+    } else {
+      this.transportType = 'p2p_ready';
+      this.connectionPhase = 'p2p_ready';
+      this.emitNetworkStats();
     }
   }
 
@@ -987,10 +1377,12 @@ export class MultiplayerClient {
         if (source === 'webrtc') {
           this.p2pConnected = true;
           this.transportType = 'webrtc';
+          this.connectionPhase = 'connected';
         } else if (!this.p2pConnected) {
           this.transportType = 'websocket';
+          this.connectionPhase = 'connected';
         }
-        if (typeof window !== 'undefined' && payload?.room?.id) {
+        if (canUseSameOriginWsRelay() && payload?.room?.id) {
           try {
             const url = new URL(window.location.href);
             url.searchParams.set('room', payload.room.id);
@@ -1031,10 +1423,15 @@ export class MultiplayerClient {
         this.emit('peer_sync', payload);
         break;
 
+      case 'STATE_SNAPSHOT':
+        this.emit('state_snapshot', payload);
+        break;
+
       case 'CTF_EVENT':
         if (this.currentRoom && this.currentRoom.ctfState) {
           if (payload.action === 'score') {
-            this.currentRoom.ctfState.scores[payload.team] = (this.currentRoom.ctfState.scores[payload.team] || 0) + 1;
+            this.currentRoom.ctfState.scores[payload.team] =
+              (this.currentRoom.ctfState.scores[payload.team] || 0) + 1;
             this.currentRoom.ctfState.flagPos = { x: 1200, y: 960 };
             this.currentRoom.ctfState.flagCarrierId = null;
           }
@@ -1049,7 +1446,7 @@ export class MultiplayerClient {
   }
 
   // ========================================================
-  // 4. IN-LOBBY & IN-GAME ACTION SENDERS (NO DOUBLE-SEND)
+  // 4. IN-LOBBY & IN-GAME ACTION SENDERS
   // ========================================================
 
   private sendGuestOrFallback(type: string, payload: any, bufferIfOffline: boolean = true) {
@@ -1066,8 +1463,29 @@ export class MultiplayerClient {
       this.sendWs(type, payload, msgId);
       return;
     }
-    if (bufferIfOffline && this.pendingMessages.length < 40) {
+    if (bufferIfOffline && this.pendingMessages.length < 50) {
       this.pendingMessages.push({ type, payload, msgId });
+    }
+  }
+
+  public updatePseudo(nextPseudo: string) {
+    const cleaned = nextPseudo.trim().substring(0, 16);
+    if (cleaned.length < 2 || !this.currentRoom) return;
+
+    if (this.isHostRole) {
+      const me = this.currentRoom.players.find((p) => p.id === this.myPlayerId);
+      if (me && me.pseudo !== cleaned) {
+        me.pseudo = cleaned;
+        this.broadcastP2P({
+          type: 'ROOM_UPDATED',
+          payload: { room: this.currentRoom },
+          msgId: this.createMsgId(),
+        });
+        this.emit('room_updated', this.currentRoom);
+      }
+    } else {
+      if (this.lastJoinInfo) this.lastJoinInfo.pseudo = cleaned;
+      this.sendGuestOrFallback('SET_PSEUDO', { pseudo: cleaned });
     }
   }
 
@@ -1080,7 +1498,7 @@ export class MultiplayerClient {
         this.emit('room_updated', this.currentRoom);
       }
     }
-    if (!this.p2pConnected || this.isHostRole) {
+    if (canUseSameOriginWsRelay() && (!this.p2pConnected || this.isHostRole)) {
       this.sendWs('UPDATE_CONFIG', config);
     }
   }
@@ -1090,7 +1508,11 @@ export class MultiplayerClient {
       const me = this.currentRoom.players.find((p) => p.id === this.myPlayerId);
       if (me) {
         me.isReady = !me.isReady;
-        this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+        this.broadcastP2P({
+          type: 'ROOM_UPDATED',
+          payload: { room: this.currentRoom },
+          msgId: this.createMsgId(),
+        });
         this.emit('room_updated', this.currentRoom);
       }
       if (this.hostConnections.size === 0) {
@@ -1109,7 +1531,11 @@ export class MultiplayerClient {
       if (me) {
         me.team = team;
         me.color = TEAM_COLORS[team] || '#ef4444';
-        this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+        this.broadcastP2P({
+          type: 'ROOM_UPDATED',
+          payload: { room: this.currentRoom },
+          msgId: this.createMsgId(),
+        });
         this.emit('room_updated', this.currentRoom);
       }
       if (this.hostConnections.size === 0) {
@@ -1125,7 +1551,11 @@ export class MultiplayerClient {
       const me = this.currentRoom.players.find((p) => p.id === this.myPlayerId);
       if (me) {
         me.queenType = queenType;
-        this.broadcastP2P({ type: 'ROOM_UPDATED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
+        this.broadcastP2P({
+          type: 'ROOM_UPDATED',
+          payload: { room: this.currentRoom },
+          msgId: this.createMsgId(),
+        });
         this.emit('room_updated', this.currentRoom);
       }
       if (this.hostConnections.size === 0) {
@@ -1159,13 +1589,40 @@ export class MultiplayerClient {
     }
   }
 
-  public startGame() {
-    if (this.isHostRole && this.currentRoom) {
-      this.currentRoom.status = 'playing';
-      this.broadcastP2P({ type: 'GAME_STARTED', payload: { room: this.currentRoom }, msgId: this.createMsgId() });
-      this.emit('game_started', this.currentRoom);
+  /**
+   * Starts the multiplayer match only if minimum-player & team rules are met.
+   */
+  public startGame(): boolean {
+    if (!this.isHostRole || !this.currentRoom) return false;
+
+    const validation = validateMultiplayerStart(this.currentRoom);
+    if (!validation.canStart) {
+      this.emit('error', validation.reason || 'Impossible de lancer la partie.');
+      return false;
     }
+
+    this.currentRoom.status = 'playing';
+    this.broadcastP2P({
+      type: 'GAME_STARTED',
+      payload: { room: this.currentRoom },
+      msgId: this.createMsgId(),
+    });
+    this.emit('game_started', this.currentRoom);
     this.sendWs('START_GAME', {});
+    return true;
+  }
+
+  public sendStateSnapshot(snapshot: any, targetPeerId?: string) {
+    if (!this.isHostRole) return;
+    const message = { type: 'STATE_SNAPSHOT', payload: snapshot, msgId: this.createMsgId() };
+    if (targetPeerId) {
+      const conn = this.hostConnections.get(targetPeerId);
+      if (conn?.open) {
+        try { conn.send(message); } catch {}
+      }
+    } else {
+      this.broadcastP2P(message);
+    }
   }
 
   public sendPeerAction(action: any) {
@@ -1188,7 +1645,6 @@ export class MultiplayerClient {
         this.sendWs('PEER_SYNC', payload);
       }
     } else {
-      // Do not buffer transient position snapshots when offline
       this.sendGuestOrFallback('PEER_SYNC', payload, false);
     }
   }
@@ -1196,7 +1652,8 @@ export class MultiplayerClient {
   public sendCtfEvent(event: any) {
     if (this.isHostRole) {
       if (this.currentRoom?.ctfState && event.action === 'score') {
-        this.currentRoom.ctfState.scores[event.team] = (this.currentRoom.ctfState.scores[event.team] || 0) + 1;
+        this.currentRoom.ctfState.scores[event.team] =
+          (this.currentRoom.ctfState.scores[event.team] || 0) + 1;
         this.currentRoom.ctfState.flagPos = { x: 1200, y: 960 };
         this.currentRoom.ctfState.flagCarrierId = null;
       }
@@ -1217,6 +1674,8 @@ export class MultiplayerClient {
     this.lastJoinInfo = null;
     this.reconnectAttempt = 0;
     this.pendingMessages = [];
+    this.forceTurnRelay = false;
+    this.clearConnectWatchdog();
     if (this.p2pReconnectTimer) {
       clearTimeout(this.p2pReconnectTimer);
       this.p2pReconnectTimer = null;
@@ -1225,6 +1684,9 @@ export class MultiplayerClient {
       clearTimeout(this.wsFallbackTimer);
       this.wsFallbackTimer = null;
     }
+    this.hostGraceTimers.forEach((t) => clearTimeout(t));
+    this.hostGraceTimers.clear();
+
     this.cleanupPeer();
     this.sendWs('LEAVE_ROOM', {});
     this.currentRoom = null;
@@ -1233,8 +1695,9 @@ export class MultiplayerClient {
     this.p2pConnected = false;
     this.latencyMs = null;
     this.usingTurn = false;
-    this.transportType = this.isConnected ? 'websocket' : 'disconnected';
-    if (typeof window !== 'undefined' && window.location.search) {
+    this.transportType = this.isConnected ? 'websocket' : 'p2p_ready';
+    this.connectionPhase = 'p2p_ready';
+    if (canUseSameOriginWsRelay() && window.location.search) {
       try {
         const url = new URL(window.location.href);
         url.searchParams.delete('room');
@@ -1267,6 +1730,7 @@ export class MultiplayerClient {
   }
 
   public getRooms() {
+    if (!canUseSameOriginWsRelay()) return;
     this.fetchRoomsHttp();
     this.sendWs('GET_ROOMS', {});
   }
