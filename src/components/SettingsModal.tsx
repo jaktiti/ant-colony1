@@ -18,6 +18,14 @@ import {
   Check,
   AlertCircle,
   Cpu,
+  KeyRound,
+  Eye,
+  EyeOff,
+  Copy,
+  ShieldCheck,
+  LogOut,
+  RefreshCw,
+  Sparkles,
 } from 'lucide-react';
 import {
   DisplayMode,
@@ -36,9 +44,11 @@ import {
 } from '../game/settings';
 import { sound } from '../game/audio';
 import { detectActiveGpuInfo } from '../game/gpuInfo';
+import { useFirebase } from '../firebase/FirebaseContext';
+import { isValidAccountId, maskAccountId, normalizeAccountId } from '../firebase/socialUtils';
 import { FantasyButton } from './FantasyButton';
 
-type SettingsTab = 'graphics' | 'gameplay' | 'keybinds';
+type SettingsTab = 'graphics' | 'gameplay' | 'keybinds' | 'account';
 
 interface SettingsModalProps {
   settings: GameSettings;
@@ -57,6 +67,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     tone: 'info' | 'warn';
     text: string;
   } | null>(null);
+
+  // Account ID Tab state
+  const {
+    user,
+    authReady,
+    accountId,
+    profile,
+    authBusy,
+    authError,
+    authNotice,
+    clearAuthMessages,
+    createGeneratedAccountId,
+    restoreAccountById,
+    signOutUser,
+  } = useFirebase();
+  const [revealAccountId, setRevealAccountId] = useState(false);
+  const [copiedAccountId, setCopiedAccountId] = useState(false);
+  const [restoreInput, setRestoreInput] = useState('');
+  const [pendingActionConfirm, setPendingActionConfirm] = useState<'restore' | 'signout' | null>(
+    null
+  );
 
   const isDesktopHost =
     typeof window !== 'undefined' && Boolean(window.antDesktop?.isDesktop);
@@ -111,7 +142,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleSelectTab = (tab: SettingsTab) => {
     setCapturingAction(null);
     setKeybindFeedback(null);
+    setPendingActionConfirm(null);
+    clearAuthMessages();
     setActiveTab(tab);
+  };
+
+  const handleCopyAccountId = () => {
+    if (!accountId) return;
+    navigator.clipboard?.writeText(accountId).then(() => {
+      setCopiedAccountId(true);
+      setTimeout(() => setCopiedAccountId(false), 2500);
+    });
+  };
+
+  const handleCreateAccountId = async () => {
+    setPendingActionConfirm(null);
+    const res = await createGeneratedAccountId();
+    if (res.ok) {
+      setRevealAccountId(true);
+    }
+  };
+
+  const handleSubmitRestoreId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeAccountId(restoreInput);
+    if (!isValidAccountId(normalized)) {
+      await restoreAccountById(restoreInput);
+      return;
+    }
+    if (user && pendingActionConfirm !== 'restore') {
+      setPendingActionConfirm('restore');
+      return;
+    }
+    setPendingActionConfirm(null);
+    const ok = await restoreAccountById(normalized);
+    if (ok) {
+      setRestoreInput('');
+      setRevealAccountId(false);
+    }
   };
 
   const handleResetDefaults = () => {
@@ -215,13 +283,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div
           role="tablist"
           aria-label="Catégories de paramètres"
-          className="grid grid-cols-3 gap-1.5 px-4 sm:px-6 pt-2.5 pb-2.5 bg-[#0c0907]/90 border-b border-amber-900/45 shrink-0"
+          className="grid grid-cols-4 gap-1.5 px-4 sm:px-6 pt-2.5 pb-2.5 bg-[#0c0907]/90 border-b border-amber-900/45 shrink-0"
         >
           {(
             [
-              { id: 'graphics', label: 'Affichage & 3D', shortLabel: 'Graphismes', icon: Monitor },
-              { id: 'gameplay', label: 'Gameplay & Audio', shortLabel: 'Gameplay', icon: Sliders },
-              { id: 'keybinds', label: 'Raccourcis', shortLabel: 'Raccourcis', icon: Keyboard },
+              { id: 'graphics', label: 'Affichage & 3D', shortLabel: '3D', icon: Monitor },
+              { id: 'gameplay', label: 'Gameplay & Audio', shortLabel: 'Jeu', icon: Sliders },
+              { id: 'keybinds', label: 'Raccourcis', shortLabel: 'Touches', icon: Keyboard },
+              { id: 'account', label: 'Compte & ID', shortLabel: 'Compte', icon: KeyRound },
             ] as const
           ).map(({ id, label, shortLabel, icon: Icon }) => {
             const active = activeTab === id;
@@ -787,6 +856,238 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   );
                 })}
               </div>
+            </div>
+          )}
+
+          {/* =============================================================== */}
+          {/* TAB 4: COMPTE & ID PORTABLE (WIN / ANDROID / WEB)               */}
+          {/* =============================================================== */}
+          {activeTab === 'account' && (
+            <div data-testid="settings-account-panel" className="space-y-4 font-mono">
+              {authError && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 px-3 py-2.5 rounded-lg text-xs border bg-rose-950/75 border-rose-500/60 text-rose-200"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              {authNotice && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 px-3 py-2.5 rounded-lg text-xs border bg-emerald-950/70 border-emerald-500/55 text-emerald-200"
+                >
+                  <Check className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{authNotice}</span>
+                </div>
+              )}
+
+              {!authReady ? (
+                <div className="p-4 rounded-lg bg-[#100c09]/95 border border-amber-900/50 flex items-center gap-2 text-xs text-stone-400">
+                  <RefreshCw className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Vérification de votre session en cours...</span>
+                </div>
+              ) : user ? (
+                /* Signed-in state: secret Account ID card */
+                <div className="p-4 rounded-lg bg-[#100c09]/95 border border-emerald-700/55 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <h3 className="font-display text-xs font-bold uppercase tracking-[0.12em] text-emerald-200">
+                        Mon ID de connexion (Secret)
+                      </h3>
+                    </div>
+                    <span className="text-[11px] text-emerald-300 font-bold">
+                      Connecté · {profile?.pseudo || user.displayName || 'Fourmi'}
+                    </span>
+                  </div>
+
+                  {accountId ? (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-[#090605] border border-amber-700/60 rounded-lg px-3 py-2.5">
+                        <span
+                          data-testid="settings-account-id-value"
+                          className="text-sm sm:text-base font-bold tracking-[0.16em] text-amber-200 select-text"
+                        >
+                          {revealAccountId ? accountId : maskAccountId(accountId)}
+                        </span>
+
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="settings-toggle-reveal-id"
+                            onClick={() => setRevealAccountId((prev) => !prev)}
+                            className="df-hud-btn px-2.5 py-1.5 text-[11px] font-bold text-stone-200 flex items-center gap-1 cursor-pointer"
+                            title={revealAccountId ? 'Masquer votre ID' : 'Afficher votre ID'}
+                          >
+                            {revealAccountId ? (
+                              <EyeOff className="w-3.5 h-3.5 text-amber-300" />
+                            ) : (
+                              <Eye className="w-3.5 h-3.5 text-amber-300" />
+                            )}
+                            <span>{revealAccountId ? 'Masquer' : 'Afficher'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            data-testid="settings-copy-account-id"
+                            onClick={handleCopyAccountId}
+                            className="df-hud-btn df-hud-btn-gold px-2.5 py-1.5 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                            title="Copier votre ID de connexion secret"
+                          >
+                            {copiedAccountId ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-300" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                            <span>{copiedAccountId ? 'Copié !' : 'Copier'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="text-[11px] text-stone-300 leading-relaxed">
+                        Conservez cet ID précieusement (note, gestionnaire de mots de passe…). Il vous permet de retrouver votre compte et votre liste d’amis sur <strong className="text-amber-200">Windows, Android ou Web</strong> après un changement d’appareil ou une réinstallation.
+                      </p>
+                      <p className="text-[11px] text-amber-300/85 leading-relaxed">
+                        Ne partagez jamais cet ID secret : utilisez uniquement votre <strong>Code Ami</strong> (dans l’onglet Amis) pour retrouver vos amis.
+                      </p>
+                    </>
+                  ) : (
+                    <p className="text-[11px] text-stone-300 leading-relaxed">
+                      Vous êtes connecté avec une session précédente sans ID local enregistré sur cet appareil. Vous pouvez restaurer un ID existant ci-dessous ou créer un nouvel ID portable.
+                    </p>
+                  )}
+
+                  <div className="pt-2 border-t border-amber-900/35 flex flex-wrap items-center justify-between gap-2">
+                    {pendingActionConfirm === 'signout' ? (
+                      <div className="w-full flex flex-wrap items-center justify-between gap-2 bg-rose-950/50 border border-rose-700/60 rounded-lg px-3 py-2">
+                        <span className="text-[11px] text-rose-200">
+                          Avez-vous bien copié votre ID avant de vous déconnecter ?
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPendingActionConfirm(null);
+                              void signOutUser();
+                            }}
+                            disabled={authBusy}
+                            className="df-hud-btn df-hud-btn-crimson px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                          >
+                            Confirmer la déconnexion
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingActionConfirm(null)}
+                            className="df-hud-btn px-2.5 py-1 text-[11px] text-stone-300 cursor-pointer"
+                          >
+                            Annuler
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <span className="text-[11px] text-stone-400">
+                          Connexion automatique sur cet appareil activée.
+                        </span>
+                        <button
+                          type="button"
+                          data-testid="settings-signout-btn"
+                          onClick={() => setPendingActionConfirm('signout')}
+                          disabled={authBusy}
+                          className="df-hud-btn px-3 py-1.5 text-[11px] text-stone-300 hover:text-rose-200 flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <LogOut className="w-3.5 h-3.5" />
+                          <span>Se déconnecter</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                /* Signed-out state: 1-click generate Account ID */
+                <div className="p-4 rounded-lg bg-[#100c09]/95 border border-amber-700/60 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
+                    <h3 className="font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-200">
+                      Créer un ID de connexion (Sans e-mail ni mot de passe)
+                    </h3>
+                  </div>
+                  <p className="text-xs text-stone-300 leading-relaxed">
+                    Cliquez ci-dessous pour générer automatiquement votre ID unique de compte. Il connecte votre colonie aux salons multijoueur centralisés et à la liste d’amis sur Windows, Android et Web.
+                  </p>
+                  <FantasyButton
+                    type="button"
+                    variant="gold"
+                    size="md"
+                    data-testid="settings-create-account-id-btn"
+                    disabled={authBusy}
+                    icon={<KeyRound className="w-4 h-4" />}
+                    onClick={() => void handleCreateAccountId()}
+                    className="w-full sm:w-auto"
+                  >
+                    {authBusy ? 'Création en cours...' : 'Créer mon ID'}
+                  </FantasyButton>
+                </div>
+              )}
+
+              {/* Restore existing Account ID (available both signed-out and signed-in) */}
+              <form
+                onSubmit={handleSubmitRestoreId}
+                className="p-4 rounded-lg bg-[#100c09]/90 border border-amber-900/45 space-y-3"
+              >
+                <div>
+                  <h3 className="font-display text-xs font-bold uppercase tracking-[0.12em] text-amber-200 flex items-center gap-2">
+                    <KeyRound className="w-4 h-4 text-amber-300 shrink-0" />
+                    <span>
+                      {user ? 'Restaurer / Changer d’ID de compte' : 'Restaurer un ID existant'}
+                    </span>
+                  </h3>
+                  <p className="text-[11px] text-stone-400 mt-1 leading-relaxed">
+                    Vous avez réinstallé le jeu ou changé d’appareil (PC ↔ Android) ? Saisissez votre ID à 16 caractères pour retrouver instantanément votre compte et vos amis.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    data-testid="settings-restore-id-input"
+                    value={restoreInput}
+                    onChange={(e) => {
+                      setRestoreInput(normalizeAccountId(e.target.value));
+                      setPendingActionConfirm(null);
+                    }}
+                    placeholder="XXXX-XXXX-XXXX-XXXX"
+                    maxLength={19}
+                    autoComplete="off"
+                    spellCheck={false}
+                    aria-label="ID de compte à restaurer"
+                    className="flex-1 bg-[#090605] border border-amber-800/65 rounded-md px-3 py-2 text-xs sm:text-sm text-amber-100 font-bold uppercase tracking-[0.14em] focus:outline-none focus:border-amber-400"
+                  />
+                  <FantasyButton
+                    type="submit"
+                    variant="emerald"
+                    size="sm"
+                    data-testid="settings-restore-id-submit"
+                    disabled={authBusy || !restoreInput.trim()}
+                    className="shrink-0"
+                  >
+                    {authBusy
+                      ? 'Connexion...'
+                      : pendingActionConfirm === 'restore'
+                      ? 'Confirmer le changement'
+                      : 'Restaurer mon ID'}
+                  </FantasyButton>
+                </div>
+
+                {pendingActionConfirm === 'restore' && user && (
+                  <p className="text-[11px] text-amber-300 bg-amber-950/45 border border-amber-600/50 rounded px-2.5 py-1.5">
+                    Attention : vous allez basculer vers un autre compte. Assurez-vous d’avoir copié votre ID actuel si vous souhaitez le conserver, puis cliquez à nouveau sur « Confirmer le changement ».
+                  </p>
+                )}
+              </form>
             </div>
           )}
         </div>

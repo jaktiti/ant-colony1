@@ -296,7 +296,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   className="[@media(max-height:540px)]:min-h-[54px] [@media(max-height:540px)]:py-2"
                   icon={<Users className="w-5 h-5" />}
                   titleText="Multijoueur"
-                  subtitle="Salons P2P en ligne · Coop, PvP & CTF"
+                  subtitle="Salons en ligne, mot de passe & liste d'amis"
                   rightAdornment={<ChevronRight className="w-5 h-5 text-[#8adbb8]" />}
                   onClick={handleOpenMultiplayer}
                 />

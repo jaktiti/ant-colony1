@@ -340,12 +340,22 @@ export function computeEffectivePixelRatio(
   return Math.round(clamp(targetRatio, 0.5, 2.0) * 100) / 100;
 }
 
+function getSafeLocalStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function loadSettings(): GameSettings {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  const storage = getSafeLocalStorage();
+  if (!storage) {
     return createDefaultSettings();
   }
   try {
-    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    const raw = storage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return createDefaultSettings();
     return sanitizeSettings(JSON.parse(raw));
   } catch {
@@ -354,11 +364,12 @@ export function loadSettings(): GameSettings {
 }
 
 export function saveSettings(settings: GameSettings): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
   try {
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    storage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
   } catch {
-    // Ignore storage quota errors
+    // Ignore storage quota or iframe privacy-mode errors
   }
 }
 

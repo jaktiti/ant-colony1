@@ -20,7 +20,8 @@ import {
   AntCaste,
   ResearchQueueItem,
 } from '../game/types';
-import { AntColonyEngine } from '../game/engine';
+import { AntColonyEngine, CONTROL_GROUP_SLOTS } from '../game/engine';
+import { getBuildMeta } from '../game/desktopUpdater';
 import {
   BUILDING_CONFIGS,
   BASE_NO_DEPOT_FOOD_CAP,
@@ -123,6 +124,9 @@ interface HUDProps {
   queenMiningMode?: boolean;
   commandCursor?: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
   supportLinkSourceId?: string | null;
+  rallyPointSourceId?: string | null;
+  rallyPlacementMode?: 'rally' | 'patrol' | null;
+  patrolDraftCount?: number;
   storageDepotCount?: number;
   harvesterCount?: number;
   harvesterBuiltCount?: number;
@@ -182,6 +186,9 @@ export const HUD: React.FC<HUDProps> = ({
   queenMiningMode = true,
   commandCursor = null,
   supportLinkSourceId = null,
+  rallyPointSourceId = null,
+  rallyPlacementMode = null,
+  patrolDraftCount = 0,
   storageDepotCount = 0,
   harvesterCount = 0,
   harvesterBuiltCount = 0,
@@ -203,6 +210,22 @@ export const HUD: React.FC<HUDProps> = ({
   );
   const [isShiftQueueActive, setIsShiftQueueActive] = useState<boolean>(false);
   const lastCasteClickRef = useRef<{ key: string; time: number }>({ key: '', time: 0 });
+  const lastControlGroupClickRef = useRef<{ slot: number; time: number }>({ slot: -1, time: 0 });
+  const isAndroidPlatform = getBuildMeta().platform === 'android';
+
+  const handleControlGroupClick = (slot: number, count: number) => {
+    if (!engine) return;
+    if (count > 0) {
+      const now = performance.now();
+      const isDoubleClick =
+        lastControlGroupClickRef.current.slot === slot &&
+        now - lastControlGroupClickRef.current.time < 380;
+      lastControlGroupClickRef.current = { slot, time: now };
+      engine.selectControlGroup(slot, false, isDoubleClick);
+    } else {
+      engine.assignControlGroup(slot, false, false);
+    }
+  };
 
   const hasQueenSelected = !selectedBuilding && selectedAnts.some((a) => a.caste === 'queen');
 
@@ -692,9 +715,13 @@ export const HUD: React.FC<HUDProps> = ({
       single && singleMeta
         ? isFireQueen && singleMeta.fireLabel
           ? singleMeta.fireLabel
-          : single.isCloaked
-            ? `${singleMeta.label} Furtive`
-            : singleMeta.label
+          : single.caste === 'spitter' && single.spitterForm === 'heavy'
+            ? 'Artilleur Lourd'
+            : single.caste === 'spitter' && single.isMorphing
+              ? 'Cocon Artilleur'
+              : single.isCloaked
+                ? `${singleMeta.label} Furtive`
+                : singleMeta.label
         : '';
     const queuedCount = selectedAnts.reduce((sum, a) => sum + (a.orderQueue?.length || 0), 0);
     const singleRegen = single ? calculateUnitRegenPerSec(single.caste, upgrades) : 0;
@@ -720,17 +747,19 @@ export const HUD: React.FC<HUDProps> = ({
                   {singleName}
                 </span>
                 <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded uppercase shrink-0">
-                  {single.commandMode === 'hold'
-                    ? 'TENIR'
-                    : single.commandMode === 'patrol'
-                      ? 'PATROUILLE'
-                      : single.commandMode === 'attack_move'
-                        ? 'ATT.-MOUV.'
-                        : single.commandMode === 'move'
-                          ? 'DÉGAGER'
-                          : single.commandMode === 'build'
-                            ? 'BÂTIR'
-                            : single.state}
+                  {single.isMorphing
+                    ? 'MUTATION'
+                    : single.commandMode === 'hold'
+                      ? 'TENIR'
+                      : single.commandMode === 'patrol'
+                        ? 'PATROUILLE'
+                        : single.commandMode === 'attack_move'
+                          ? 'ATT.-MOUV.'
+                          : single.commandMode === 'move'
+                            ? 'DÉGAGER'
+                            : single.commandMode === 'build'
+                              ? 'BÂTIR'
+                              : single.state}
                 </span>
                 {queuedCount > 0 && (
                   <span className="df-kbd text-[9px] font-mono px-1.5 py-0.5 rounded text-cyan-300 tabular-nums shrink-0">
@@ -743,7 +772,7 @@ export const HUD: React.FC<HUDProps> = ({
               </span>
             </div>
 
-            {/* HP & Queen Energy Bars */}
+            {/* HP, Queen Energy & Spitter Morph Cocoon Bars */}
             <div className="flex flex-col gap-1.5">
               <div className="df-hud-bar w-full h-2 rounded-full overflow-hidden">
                 <div
@@ -753,6 +782,28 @@ export const HUD: React.FC<HUDProps> = ({
                   }}
                 />
               </div>
+
+              {single.isMorphing && (
+                <div className="flex items-center gap-2">
+                  <div className="df-hud-bar flex-1 h-1.5 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-lime-500 to-amber-300 transition-all"
+                      style={{
+                        width: `${Math.max(
+                          4,
+                          Math.min(
+                            100,
+                            (1 - (single.morphTimer ?? 0) / Math.max(0.1, single.morphDuration || 4)) * 100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="text-[10px] font-mono font-bold text-lime-300 tabular-nums shrink-0">
+                    ŒUF {Math.max(0, single.morphTimer ?? 0).toFixed(1)}s
+                  </span>
+                </div>
+              )}
 
               {single.caste === 'queen' && (
                 <div className="flex items-center gap-2">
@@ -814,6 +865,11 @@ export const HUD: React.FC<HUDProps> = ({
                   %
                 </strong>
               </span>
+              {single.caste === 'spitter' && single.spitterForm === 'heavy' && (
+                <span>
+                  MORTIER <strong className="text-lime-300">ZONE</strong>
+                </span>
+              )}
               {singleRegen > 0 && (
                 <span>
                   RÉGÉN <strong className="text-emerald-300">+{singleRegen}/s</strong>
@@ -1198,33 +1254,117 @@ export const HUD: React.FC<HUDProps> = ({
       {/* =================================================================== */}
       {/* 3. CONTEXTUAL BUILD / COMMAND CURSOR / QUEEN BUILD QUEUE BANNER      */}
       {/* =================================================================== */}
-      {(activeBuildConfig || commandCursor || supportLinkSourceId || pendingBuildsCount > 0) && (
+      {(activeBuildConfig || commandCursor || supportLinkSourceId || rallyPointSourceId || pendingBuildsCount > 0) && (
         <div
-          className="pointer-events-none fixed left-1/2 -translate-x-1/2 z-30 px-2 max-w-[96vw] flex flex-col items-center gap-1"
+          className="pointer-events-none fixed inset-x-0 z-30 px-2 flex flex-col items-center gap-1"
           style={{ top: 'calc(env(safe-area-inset-top, 0px) + 3.1rem)' }}
         >
           {supportLinkSourceId && (
             <div
               data-testid="support-link-banner"
-              className="pointer-events-auto df-hud-panel flex items-center gap-2 lg:gap-3 px-2.5 lg:px-3.5 py-1 lg:py-1.5 border-cyan-500/85 text-[11px] lg:text-xs whitespace-nowrap"
+              className="pointer-events-auto df-hud-panel flex items-center gap-1.5 lg:gap-3 px-2 lg:px-3.5 py-1 lg:py-1.5 border-cyan-500/85 text-[10px] lg:text-xs max-w-[94vw]"
             >
               <Link2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
-              <span className="font-display font-bold tracking-wider uppercase text-cyan-200">
-                Liaison Soutien
+              <span className="font-display font-bold tracking-wider uppercase text-cyan-200 shrink-0">
+                <span className="inline lg:hidden">Liaison</span>
+                <span className="hidden lg:inline">Liaison Soutien</span>
               </span>
-              <span className="inline lg:hidden text-[10px] text-stone-300 font-mono">
-                Touchez un bâtiment adjacent (1 bloc)
+              <span className="inline lg:hidden text-[10px] text-stone-300 font-mono truncate">
+                Touchez un bât. adjacent
               </span>
-              <span className="hidden lg:inline text-[11px] text-stone-300 font-mono">
+              <span className="hidden lg:inline text-[11px] text-stone-300 font-mono whitespace-nowrap">
                 Cliquez sur un bâtiment allié adjacent (1 bloc max) · Clic D / Échap : annuler
               </span>
               <button
                 tabIndex={-1}
                 onClick={blurThen(() => engine?.cancelSupportLinkMode())}
-                className="df-hud-btn df-hud-btn-sky px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer"
+                className="df-hud-btn df-hud-btn-sky px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer shrink-0"
               >
                 Terminer
               </button>
+            </div>
+          )}
+
+          {rallyPointSourceId && (
+            <div
+              data-testid="rally-point-banner"
+              className={`pointer-events-auto df-hud-panel flex items-center gap-1.5 lg:gap-3 px-2 lg:px-3.5 py-1 lg:py-1.5 text-[10px] lg:text-xs max-w-[94vw] ${
+                rallyPlacementMode === 'patrol' ? 'border-sky-500/85' : 'border-amber-500/85'
+              }`}
+            >
+              {rallyPlacementMode === 'patrol' ? (
+                <>
+                  <Repeat className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                  <span className="font-display font-bold tracking-wider uppercase text-sky-200 shrink-0">
+                    <span className="inline lg:hidden">
+                      {patrolDraftCount === 0
+                        ? 'Patrouille'
+                        : patrolDraftCount === 1
+                          ? 'Patr. (A)'
+                          : `Patr. (A→${String.fromCharCode(64 + patrolDraftCount)})`}
+                    </span>
+                    <span className="hidden lg:inline">
+                      {patrolDraftCount === 0
+                        ? 'Patrouille Multi-Points'
+                        : patrolDraftCount === 1
+                          ? 'Patrouille · Point A posé'
+                          : `Patrouille · ${patrolDraftCount} points (A→${String.fromCharCode(64 + patrolDraftCount)})`}
+                    </span>
+                  </span>
+                  <span className="inline lg:hidden text-[10px] text-stone-300 font-mono whitespace-nowrap">
+                    {patrolDraftCount === 0
+                      ? 'Posez pt A (min 2)'
+                      : patrolDraftCount === 1
+                        ? 'Posez pt B'
+                        : `${patrolDraftCount} pts · +pt`}
+                  </span>
+                  <span className="hidden lg:inline text-[11px] text-stone-300 font-mono whitespace-nowrap">
+                    {patrolDraftCount === 0
+                      ? 'Cliquez pour poser le point A (min. 2 points : A → B...)'
+                      : patrolDraftCount === 1
+                        ? 'Posez au moins le point B pour activer la patrouille'
+                        : 'Cliquez pour ajouter un point (C, D...) · Clic D ou Terminer'}
+                  </span>
+                  {patrolDraftCount >= 2 ? (
+                    <button
+                      tabIndex={-1}
+                      onClick={blurThen(() => engine?.finishPatrolRallyMode())}
+                      className="df-hud-btn df-hud-btn-sky px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer shrink-0"
+                    >
+                      Terminer
+                    </button>
+                  ) : (
+                    <button
+                      tabIndex={-1}
+                      onClick={blurThen(() => engine?.cancelRallyPointMode())}
+                      className="df-hud-btn df-hud-btn-crimson px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer shrink-0"
+                    >
+                      Annuler
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Flag className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="font-display font-bold tracking-wider uppercase text-amber-200 shrink-0">
+                    <span className="inline lg:hidden">Rallier</span>
+                    <span className="hidden lg:inline">Point de Ralliement</span>
+                  </span>
+                  <span className="inline lg:hidden text-[10px] text-stone-300 font-mono truncate">
+                    Touchez la carte
+                  </span>
+                  <span className="hidden lg:inline text-[11px] text-stone-300 font-mono whitespace-nowrap">
+                    Cliquez sur la carte (les nouvelles unités s’y rassemblent) · Clic D / Échap : annuler
+                  </span>
+                  <button
+                    tabIndex={-1}
+                    onClick={blurThen(() => engine?.cancelRallyPointMode())}
+                    className="df-hud-btn df-hud-btn-crimson px-2 lg:px-2.5 py-0.5 text-[10px] lg:text-[11px] font-semibold cursor-pointer shrink-0"
+                  >
+                    Annuler
+                  </button>
+                </>
+              )}
             </div>
           )}
 
@@ -1393,8 +1533,9 @@ export const HUD: React.FC<HUDProps> = ({
                 </h3>
                 <ul className="space-y-1.5 text-stone-300 font-mono text-[11px]">
                   <li className="flex justify-between gap-2"><span>Castes : Ouvr. / Sold. / Crach. / Tit.</span><kbd className="df-kbd px-1.5 rounded text-emerald-200">1 / 2 / 3 / 4</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Créer / Voler groupe de contrôle</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Ctrl / Alt + 1..5</kbd></li>
-                  <li className="flex justify-between gap-2"><span>Rappeler groupe (x2 centrer)</span><kbd className="df-kbd px-1.5 rounded text-amber-200">1..5</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Créer / Ajouter groupe (10 max)</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Shift + 1..9 / 0</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Remplacer / Voler groupe</span><kbd className="df-kbd px-1.5 rounded text-amber-200">Ctrl / Alt + 1..0</kbd></li>
+                  <li className="flex justify-between gap-2"><span>Rappeler groupe (x2 centrer)</span><kbd className="df-kbd px-1.5 rounded text-amber-200">1..9 / 0</kbd></li>
                   <li className="flex justify-between gap-2"><span>Même caste / Sous-groupe</span><kbd className="df-kbd px-1.5 rounded text-sky-200">Ctrl+Clic / {formatKeyCode(keybinds.cycleSubgroup)}</kbd></li>
                   <li className="flex justify-between gap-2"><span>Toute l'armée</span><kbd className="df-kbd px-1.5 rounded text-amber-200">{formatKeyCode(keybinds.selectAllArmy)} ou F2</kbd></li>
                 </ul>
@@ -1444,40 +1585,71 @@ export const HUD: React.FC<HUDProps> = ({
           pvpQueens={pvpQueens}
         />
 
-        {/* Bottom-Center: Clean 2-Column Inspector (Stats Left + 3-Slot Research Queue Right) */}
-        <div
-          className="pointer-events-auto df-hud-panel flex-1 max-w-[540px] flex flex-col overflow-hidden"
-          data-testid="center-console"
-        >
-          {/* Optional StarCraft Control Groups Strip (only visible when Ctrl+1..5 is bound) */}
-          {Object.values(controlGroups).some((c) => c > 0) && (
-            <div className="df-hud-header flex items-center gap-1.5 px-2.5 py-1 font-mono text-[10px]">
-              <span className="font-display text-[9px] font-bold uppercase tracking-[0.14em] text-amber-300/70 mr-1">
-                Groupes
-              </span>
-              {[1, 2, 3, 4, 5].map((slot) => {
+        {/* Bottom-Center: Desktop 10-Slot Control Groups Bar (1..9, 0 — Windows/PC only) + 2-Column Inspector */}
+        <div className="flex-1 max-w-[540px] flex flex-col gap-1.5 min-w-0">
+          {!isAndroidPlatform && (
+            <div
+              data-testid="desktop-control-groups-bar"
+              className="pointer-events-auto df-hud-panel px-1.5 py-1 grid grid-cols-10 gap-1"
+              aria-label="Groupes de contrôle (1 à 0)"
+            >
+              {CONTROL_GROUP_SLOTS.map((slot) => {
                 const count = controlGroups[slot] || 0;
-                if (count === 0) return null;
+                const isActive = count > 0 && Boolean(engine?.isControlGroupSelected(slot));
                 return (
                   <button
                     key={slot}
+                    type="button"
                     tabIndex={-1}
-                    onClick={blurThen(() => engine?.selectControlGroup(slot, false))}
-                    className="df-hud-btn df-hud-btn-gold px-2 py-0.5 text-[10px] font-bold cursor-pointer tabular-nums"
-                    title={`Groupe ${slot} (${count} unités) · [${slot}] rappeler · Ctrl+${slot} redéfinir`}
+                    data-testid={`control-group-slot-${slot}`}
+                    onClick={blurThen(() => handleControlGroupClick(slot, count))}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      if (count > 0) engine?.clearControlGroup(slot);
+                    }}
+                    className={`relative h-[30px] rounded px-1 flex flex-col items-center justify-center leading-none transition-colors cursor-pointer select-none ${
+                      isActive
+                        ? 'df-hud-btn df-hud-btn-gold text-amber-100 ring-1 ring-amber-300/75'
+                        : count > 0
+                          ? 'df-hud-btn border-amber-500/65 bg-amber-950/55 text-amber-200 hover:border-amber-400/90'
+                          : 'bg-[#0b0806]/75 border border-amber-900/30 text-stone-500 hover:border-amber-700/55 hover:text-stone-300'
+                    }`}
+                    title={
+                      count > 0
+                        ? `Groupe ${slot} (${count}) · [${slot}] rappeler · x2 centrer · Shift+${slot} ajouter · Ctrl+${slot} remplacer · Clic droit vider`
+                        : `Groupe ${slot} vide · Shift+${slot} ou clic pour assigner la sélection`
+                    }
                   >
-                    G{slot} · {count}
+                    <span
+                      className={`absolute top-0.5 left-1 font-mono text-[9px] font-bold tabular-nums ${
+                        count > 0 ? 'text-amber-300' : 'text-stone-500'
+                      }`}
+                    >
+                      {slot}
+                    </span>
+                    <span
+                      className={`mt-1.5 font-mono text-[11px] font-bold tabular-nums ${
+                        count > 0 ? 'text-amber-50' : 'text-stone-600'
+                      }`}
+                    >
+                      {count > 0 ? count : '·'}
+                    </span>
                   </button>
                 );
               })}
             </div>
           )}
 
-          {/* Inspector Body */}
-          <div className="p-3 min-h-[128px]">
-            {selectedBuilding
-              ? renderBuildingCenterPanel(selectedBuilding, false)
-              : renderUnitCenterPanel(false)}
+          <div
+            className="pointer-events-auto df-hud-panel flex flex-col overflow-hidden"
+            data-testid="center-console"
+          >
+            {/* Inspector Body */}
+            <div className="p-3 min-h-[128px]">
+              {selectedBuilding
+                ? renderBuildingCenterPanel(selectedBuilding, false)
+                : renderUnitCenterPanel(false)}
+            </div>
           </div>
         </div>
 
@@ -1498,6 +1670,9 @@ export const HUD: React.FC<HUDProps> = ({
           queenMiningMode={queenMiningMode}
           commandCursor={commandCursor}
           supportLinkSourceId={supportLinkSourceId}
+          rallyPointSourceId={rallyPointSourceId}
+          rallyPlacementMode={rallyPlacementMode}
+          patrolDraftCount={patrolDraftCount}
           storageDepotCount={storageDepotCount}
           harvesterCount={harvesterCount}
           harvesterBuiltCount={harvesterBuiltCount}
@@ -1640,6 +1815,9 @@ export const HUD: React.FC<HUDProps> = ({
                   queenMiningMode={queenMiningMode}
                   commandCursor={commandCursor}
                   supportLinkSourceId={supportLinkSourceId}
+                  rallyPointSourceId={rallyPointSourceId}
+                  rallyPlacementMode={rallyPlacementMode}
+                  patrolDraftCount={patrolDraftCount}
                   storageDepotCount={storageDepotCount}
                   harvesterCount={harvesterCount}
                   harvesterBuiltCount={harvesterBuiltCount}

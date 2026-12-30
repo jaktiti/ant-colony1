@@ -973,6 +973,76 @@ export function calculateAntAttackCooldown(
   return CASTE_CONFIGS[caste].attackCooldown;
 }
 
+// ---------------------------------------------------------------------------
+// SPITTER -> HEAVY ARTILLERY SPITTER ("CRACHEUR LOURD / ARTILLEUR LOURD") MORPH
+// ---------------------------------------------------------------------------
+export const HEAVY_SPITTER_MORPH_COST = 80;
+export const HEAVY_SPITTER_MORPH_DURATION = 4.0;
+export const HEAVY_SPITTER_HP_BONUS = 75;
+export const HEAVY_SPITTER_RANGE_BONUS = 75;
+export const HEAVY_SPITTER_DAMAGE_MULTIPLIER = 1.7;
+export const HEAVY_SPITTER_COOLDOWN = 1.5;
+export const HEAVY_SPITTER_SPEED_MULTIPLIER = 0.84;
+export const HEAVY_SPITTER_SPLASH_RADIUS = 62;
+export const HEAVY_SPITTER_SPLASH_RATIO = 0.45;
+
+export interface SpitterResolvedStats {
+  maxHp: number;
+  damage: number;
+  range: number;
+  speed: number;
+  attackCooldown: number;
+}
+
+export function calculateSpitterStats(
+  form: 'base' | 'heavy',
+  upgrades: UpgradesState
+): SpitterResolvedStats {
+  const baseCfg = CASTE_CONFIGS.spitter;
+  const baseDmg = calculateAntDamage('spitter', upgrades);
+  if (form === 'heavy') {
+    return {
+      maxHp: baseCfg.maxHp + HEAVY_SPITTER_HP_BONUS,
+      damage: Math.round(baseDmg * HEAVY_SPITTER_DAMAGE_MULTIPLIER),
+      range: baseCfg.range + HEAVY_SPITTER_RANGE_BONUS,
+      speed: Math.round(baseCfg.speed * HEAVY_SPITTER_SPEED_MULTIPLIER),
+      attackCooldown: HEAVY_SPITTER_COOLDOWN,
+    };
+  }
+  return {
+    maxHp: baseCfg.maxHp,
+    damage: baseDmg,
+    range: baseCfg.range,
+    speed: baseCfg.speed,
+    attackCooldown: baseCfg.attackCooldown,
+  };
+}
+
+export function canMorphSpitterToHeavy(
+  ant: { caste: AntCaste; hp: number; spitterForm?: 'base' | 'heavy'; isMorphing?: boolean },
+  availableFood: number
+): { canMorph: boolean; reason?: string } {
+  if (ant.caste !== 'spitter') {
+    return { canMorph: false, reason: 'Seul un Cracheur peut muter en Artilleur Lourd.' };
+  }
+  if (ant.hp <= 0) {
+    return { canMorph: false, reason: 'Unité hors combat.' };
+  }
+  if (ant.spitterForm === 'heavy') {
+    return { canMorph: false, reason: 'Déjà muté en Artilleur Lourd.' };
+  }
+  if (ant.isMorphing) {
+    return { canMorph: false, reason: 'Mutation en cours...' };
+  }
+  if (availableFood < HEAVY_SPITTER_MORPH_COST) {
+    return {
+      canMorph: false,
+      reason: `Nourriture insuffisante (${Math.floor(availableFood)}/${HEAVY_SPITTER_MORPH_COST} N)`,
+    };
+  }
+  return { canMorph: true };
+}
+
 export function calculateWorkerHarvestYield(baseAmount: number, _upgrades?: UpgradesState): number {
   return Math.max(1, Math.round(baseAmount));
 }
@@ -1042,7 +1112,15 @@ export function isWithinWallBreakReach(
   tileY: number,
   tileSize: number = 60
 ): boolean {
-  return distanceToTileBox(antX, antY, tileX, tileY, tileSize) <= antRadius + 16;
+  const isCardinalFace =
+    (antX >= tileX && antX <= tileX + tileSize) ||
+    (antY >= tileY && antY <= tileY + tileSize);
+  const maxReach = isCardinalFace
+    ? antRadius >= 22
+      ? 24
+      : antRadius + 5
+    : antRadius + 6;
+  return distanceToTileBox(antX, antY, tileX, tileY, tileSize) <= maxReach;
 }
 
 export function getArmorReductionPercent(globalArmorLevel: number): number {

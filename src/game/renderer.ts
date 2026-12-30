@@ -476,16 +476,13 @@ export class HighCraftRenderer {
           ctx.fillRect(tile.x + TILE_SIZE - 10, tile.y, 10, TILE_SIZE);
         }
       } else {
-        // Elevated Solid Burrow Wall Block (Dirt or Volcanic Rock)
-        const isRock = tile.type === 'wall_rock';
-        const tex = isRock
-          ? this.atlas.getRockWall(tile.col, tile.row)
-          : this.atlas.getDirtWall(tile.col, tile.row);
+        // Elevated Solid Burrow Wall Block (all walls rendered as sculpted rock blocks)
+        const tex = this.atlas.getRockWall(tile.col, tile.row);
 
         if (tex) {
           ctx.drawImage(tex, tile.x, tile.y);
         } else {
-          ctx.fillStyle = isRock ? '#292524' : '#2e1e13';
+          ctx.fillStyle = '#292524';
           ctx.fillRect(tile.x, tile.y, TILE_SIZE, TILE_SIZE);
         }
 
@@ -496,18 +493,18 @@ export class HighCraftRenderer {
         const openEast = getTile(tile.col + 1, tile.row)?.blocked === false;
 
         if (openNorth) {
-          ctx.fillStyle = isRock ? 'rgba(168, 162, 158, 0.35)' : 'rgba(180, 120, 74, 0.38)';
+          ctx.fillStyle = 'rgba(168, 162, 158, 0.35)';
           ctx.fillRect(tile.x, tile.y, TILE_SIZE, 4);
         }
         if (openWest) {
-          ctx.fillStyle = isRock ? 'rgba(140, 134, 130, 0.25)' : 'rgba(155, 102, 62, 0.3)';
+          ctx.fillStyle = 'rgba(140, 134, 130, 0.25)';
           ctx.fillRect(tile.x, tile.y, 4, TILE_SIZE);
         }
         if (openSouth) {
           // Thick 3D cliff underside face
-          ctx.fillStyle = isRock ? '#141110' : '#180d07';
+          ctx.fillStyle = '#141110';
           ctx.fillRect(tile.x, tile.y + TILE_SIZE - 8, TILE_SIZE, 8);
-          ctx.fillStyle = isRock ? 'rgba(120, 113, 108, 0.25)' : 'rgba(146, 94, 56, 0.28)';
+          ctx.fillStyle = 'rgba(120, 113, 108, 0.25)';
           ctx.fillRect(tile.x, tile.y + TILE_SIZE - 9, TILE_SIZE, 2);
         }
         if (openEast) {
@@ -566,7 +563,15 @@ export class HighCraftRenderer {
       ctx.ellipse(3, 6, res.radius * 1.05 * scaleRatio, res.radius * 0.68 * scaleRatio, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const style = res.visualStyle || 'sugar';
+      const rawStyle = res.visualStyle || 'sugar';
+      const style =
+        rawStyle === 'honeycomb_mound' || rawStyle === 'sweet_bulb'
+          ? 'sugar'
+          : rawStyle === 'amber_mushrooms' || rawStyle === 'violet_fungus'
+            ? 'aphid'
+            : rawStyle === 'nectar_flower' || rawStyle === 'berry_bush'
+              ? 'seed'
+              : rawStyle;
 
       if (style === 'sugar') {
         // Bioluminescent icy-blue crystalline sugar cluster
@@ -892,6 +897,26 @@ export class HighCraftRenderer {
         ctx.moveTo(7, 6);
         ctx.quadraticCurveTo(2, -6, -7, -7);
         ctx.stroke();
+
+        // Incubating Soldier Egg indicator beside entrance during active production
+        const isIncubating =
+          !b.isConstructing &&
+          (b.spawnedUnitIds?.length || 0) < (b.targetUnitCapacity || 1) &&
+          (b.unitRespawnTimer || 0) > 0;
+        if (isIncubating) {
+          const eggProg = Math.min(1, (b.unitRespawnTimer || 0) / 8.0);
+          const eggScale = 0.55 + eggProg * 0.55 + pulse * 0.08;
+          ctx.save();
+          ctx.translate(b.radius * 0.88, b.radius * 0.72);
+          ctx.fillStyle = '#fde68a';
+          ctx.strokeStyle = '#ea580c';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 5.2 * eggScale, 7.2 * eggScale, 0.25, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
       } else if (b.type === 'spitter_den') {
         // SPITTER DEN: Translucent Bubbling Acid Gland (2x1)
         const rx = b.radius * 1.32;
@@ -924,6 +949,26 @@ export class HighCraftRenderer {
         ctx.arc(-14, -2.5, 2.2, 0, Math.PI * 2);
         ctx.arc(10, -2.5, 2.4, 0, Math.PI * 2);
         ctx.fill();
+
+        // Incubating Acid Spitter Egg beside the entrance during respawn
+        const isSpitterIncubating =
+          !b.isConstructing &&
+          (b.spawnedUnitIds?.length || 0) < (b.targetUnitCapacity || 1) &&
+          (b.unitRespawnTimer || 0) > 0;
+        if (isSpitterIncubating) {
+          const eggProg = Math.min(1, (b.unitRespawnTimer || 0) / 10.0);
+          const eggScale = 0.55 + eggProg * 0.55 + pulse * 0.08;
+          ctx.save();
+          ctx.translate(rx * 0.85, ry * 0.85);
+          ctx.fillStyle = '#d9f99d';
+          ctx.strokeStyle = '#65a30d';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, 5.4 * eggScale, 7.4 * eggScale, 0.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
       } else if (b.type === 'titan_chamber') {
         // TITAN CHAMBER: Colossal Fortified 2x2 Citadel
         const isFire = state.queenType === 'fire';
@@ -1051,43 +1096,54 @@ export class HighCraftRenderer {
         ctx.lineWidth = 2.4;
         ctx.stroke();
 
-        // 4 honey silos
+        // 4 breathing honeycomb amber silos
+        const breathR = 5.2 + pulse * 1.1;
         for (let i = 0; i < 4; i++) {
           const ang = (i * Math.PI) / 2 + Math.PI / 4;
           ctx.fillStyle = '#f59e0b';
           ctx.beginPath();
-          ctx.arc(Math.cos(ang) * (b.radius * 0.56), Math.sin(ang) * (b.radius * 0.56), 5, 0, Math.PI * 2);
+          ctx.arc(Math.cos(ang) * (b.radius * 0.56), Math.sin(ang) * (b.radius * 0.56), breathR, 0, Math.PI * 2);
           ctx.fill();
         }
         ctx.fillStyle = '#fef3c7';
         ctx.beginPath();
-        ctx.arc(0, 0, 5.5 + pulse * 1.2, 0, Math.PI * 2);
+        ctx.arc(0, 0, 5.5 + pulse * 1.6, 0, Math.PI * 2);
         ctx.fill();
       } else if (b.type === 'support_bastion') {
-        // SUPPORT BASTION: Crystalline Cyan Shield Conduit
-        const hasFuel = (b.internalFood || 0) > 0;
+        // SUPPORT BASTION: Spiked Dark-Chitin Golden-Amber Conduit Hub (Active vs Dull/Terne when dry)
+        const hasFuel = !b.isConstructing && (b.internalFood || 0) > 0;
         const g = ctx.createRadialGradient(-b.radius * 0.2, -b.radius * 0.2, 2, 0, 0, b.radius);
-        g.addColorStop(0, hasFuel ? '#67e8f9' : '#64748b');
-        g.addColorStop(0.55, hasFuel ? '#0e7490' : '#334155');
-        g.addColorStop(1, '#082f49');
+        g.addColorStop(0, hasFuel ? '#fde68a' : '#6b675f');
+        g.addColorStop(0.55, hasFuel ? '#78350f' : '#3f3b35');
+        g.addColorStop(1, '#1e293b');
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(0, 0, b.radius, 0, Math.PI * 2);
         ctx.fill();
-        ctx.strokeStyle = hasFuel ? '#22d3ee' : '#f43f5e';
+        ctx.strokeStyle = hasFuel ? '#f59e0b' : '#64748b';
         ctx.lineWidth = 2.4;
         ctx.stroke();
 
-        // Outer shield ring
-        ctx.strokeStyle = hasFuel ? 'rgba(34, 211, 238, 0.55)' : 'rgba(244, 63, 94, 0.45)';
+        // 8 radial armored resin nozzles
+        for (let i = 0; i < 8; i++) {
+          const ang = (i * Math.PI) / 4;
+          ctx.fillStyle = hasFuel ? '#fbbf24' : '#57534e';
+          ctx.beginPath();
+          ctx.arc(Math.cos(ang) * (b.radius * 0.88), Math.sin(ang) * (b.radius * 0.88), 3.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Outer active shield pulse or dull inactive ring
+        ctx.strokeStyle = hasFuel ? 'rgba(251, 191, 36, 0.62)' : 'rgba(120, 113, 108, 0.4)';
         ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.arc(0, 0, b.radius + 4 + pulse * 1.5, 0, Math.PI * 2);
+        ctx.arc(0, 0, b.radius + 4 + (hasFuel ? pulse * 1.6 : 0), 0, Math.PI * 2);
         ctx.stroke();
 
-        ctx.fillStyle = hasFuel ? '#ecfeff' : '#fca5a5';
+        // Apex golden crystal (glowing when active, dull grey-amber when dry)
+        ctx.fillStyle = hasFuel ? '#fef08a' : '#78716c';
         ctx.beginPath();
-        ctx.arc(0, 0, 5 + pulse * 1.4, 0, Math.PI * 2);
+        ctx.arc(0, 0, 5.5 + (hasFuel ? pulse * 1.4 : 0), 0, Math.PI * 2);
         ctx.fill();
       }
 
@@ -1298,11 +1354,31 @@ export class HighCraftRenderer {
         ctx.arc(abdX + r * 0.28, 0, 3.0, 0, Math.PI * 2);
         ctx.fill();
       } else if (ant.caste === 'spitter' && !isFlashing) {
-        // Glowing translucent bio-acid bladder veins
+        // Glowing translucent bio-acid bladder veins (or dorsal mortar cannon for Heavy Artillery Form 2)
         ctx.fillStyle = isFireMode ? 'rgba(251, 146, 60, 0.65)' : 'rgba(190, 242, 100, 0.65)';
         ctx.beginPath();
         ctx.ellipse(abdX - 1, 0, abdRx * 0.55, abdRy * 0.42, 0, 0, Math.PI * 2);
         ctx.fill();
+        if (ant.spitterForm === 'heavy') {
+          ctx.fillStyle = '#d6c29f';
+          ctx.strokeStyle = '#334155';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.roundRect(-r * 0.35, -r * 0.24, r * 1.28, r * 0.48, 3);
+          ctx.fill();
+          ctx.stroke();
+        }
+        if (ant.isMorphing) {
+          const mp = 1 - (ant.morphTimer ?? 0) / Math.max(0.1, ant.morphDuration || 4);
+          const pulseEgg = 1 + Math.sin(t * 7) * 0.08;
+          ctx.fillStyle = 'rgba(217, 249, 157, 0.9)';
+          ctx.strokeStyle = '#65a30d';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, r * (1.1 + mp * 0.3) * pulseEgg, r * (0.9 + mp * 0.25) * pulseEgg, 0, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
       } else if (ant.caste === 'titan' && !isFlashing) {
         // Armored dorsal carapace chevron plates
         ctx.strokeStyle = '#94a3b8';
@@ -2014,43 +2090,93 @@ export class HighCraftRenderer {
         ctx.arc(p.x, p.y, 10, 0, Math.PI * 2);
         ctx.fill();
       } else if (p.type === 'spine') {
-        // High-velocity cyan plasma needle
-        const tg = ctx.createLinearGradient(p.x, p.y, tailX, tailY);
-        tg.addColorStop(0, '#e0f2fe');
-        tg.addColorStop(0.4, '#38bdf8');
-        tg.addColorStop(1, 'rgba(56, 189, 248, 0)');
-        ctx.strokeStyle = tg;
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(p.x, p.y);
-        ctx.lineTo(tailX, tailY);
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        // Acid globule with luminous lime trail
-        const tg = ctx.createLinearGradient(p.x, p.y, tailX, tailY);
-        tg.addColorStop(0, 'rgba(163, 230, 53, 0.9)');
-        tg.addColorStop(1, 'rgba(132, 204, 22, 0)');
+        // Redesigned Bio-Amber Barbed Venom Bolt with glowing amber wake and swept dark chitin fins
+        const boltTailX = p.x - Math.cos(angle) * 22;
+        const boltTailY = p.y - Math.sin(angle) * 22;
+        const tg = ctx.createLinearGradient(p.x, p.y, boltTailX, boltTailY);
+        tg.addColorStop(0, 'rgba(254, 240, 138, 0.95)');
+        tg.addColorStop(0.4, 'rgba(245, 158, 11, 0.72)');
+        tg.addColorStop(1, 'rgba(234, 88, 12, 0)');
         ctx.strokeStyle = tg;
         ctx.lineWidth = 5;
         ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(p.x, p.y);
+        ctx.lineTo(boltTailX, boltTailY);
+        ctx.stroke();
+
+        ctx.translate(p.x, p.y);
+        ctx.rotate(angle);
+
+        // Swept-back dark forged-chitin stabilizing barbs
+        ctx.fillStyle = '#334155';
+        ctx.beginPath();
+        ctx.moveTo(-1, 0);
+        ctx.lineTo(-9, -5.5);
+        ctx.lineTo(-5, 0);
+        ctx.lineTo(-9, 5.5);
+        ctx.closePath();
+        ctx.fill();
+
+        // Glowing golden-amber crystal spearhead
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.moveTo(9, 0);
+        ctx.lineTo(-2, -3.2);
+        ctx.lineTo(-5, 0);
+        ctx.lineTo(-2, 3.2);
+        ctx.closePath();
+        ctx.fill();
+
+        // Incandescent white-gold tip core
+        ctx.fillStyle = '#fef9c3';
+        ctx.beginPath();
+        ctx.ellipse(2.5, 0, 4.2, 1.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (p.type === 'acid_heavy') {
+        // Heavy Artillery Acid Mortar Shell with wide glowing lime-gold wake
+        const mTailX = p.x - Math.cos(angle) * 24;
+        const mTailY = p.y - Math.sin(angle) * 24;
+        const tg = ctx.createLinearGradient(p.x, p.y, mTailX, mTailY);
+        tg.addColorStop(0, 'rgba(217, 249, 157, 0.95)');
+        tg.addColorStop(0.5, 'rgba(132, 204, 22, 0.65)');
+        tg.addColorStop(1, 'rgba(101, 163, 13, 0)');
+        ctx.strokeStyle = tg;
+        ctx.lineWidth = 9;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(mTailX, mTailY);
+        ctx.stroke();
+
+        const glow = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, 14);
+        glow.addColorStop(0, '#fef08a');
+        glow.addColorStop(0.45, '#a3e635');
+        glow.addColorStop(1, 'rgba(101, 163, 13, 0)');
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, 14, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Redesigned Bio-Acid Spit Glob with bright lime-yellow core & trailing droplets
+        const tg = ctx.createLinearGradient(p.x, p.y, tailX, tailY);
+        tg.addColorStop(0, 'rgba(190, 242, 100, 0.95)');
+        tg.addColorStop(1, 'rgba(132, 204, 22, 0)');
+        ctx.strokeStyle = tg;
+        ctx.lineWidth = 5.5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
         ctx.lineTo(tailX, tailY);
         ctx.stroke();
 
-        const glow = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, 9);
-        glow.addColorStop(0, '#ecfccb');
+        const glow = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, 9.5);
+        glow.addColorStop(0, '#fef9c3');
         glow.addColorStop(0.5, '#84cc16');
         glow.addColorStop(1, 'rgba(132, 204, 22, 0)');
         ctx.fillStyle = glow;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, 9.5, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();

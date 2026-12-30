@@ -13,6 +13,7 @@ import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { MandatoryUpdateOverlay } from './components/MandatoryUpdateOverlay';
 import { SettingsModal } from './components/SettingsModal';
 import { ReleaseNotesModal } from './components/ReleaseNotesModal';
+import { FirebaseErrorBoundary, FirebaseProvider } from './firebase/FirebaseContext';
 import { AntColonyEngine } from './game/engine';
 import {
   ColonyResources,
@@ -124,6 +125,9 @@ export default function App() {
   const [passiveHarvesterCount, setPassiveHarvesterCount] = useState<number>(0);
   const [commandCursor, setCommandCursor] = useState<'attack_move' | 'patrol' | 'move' | 'break_wall' | null>(null);
   const [supportLinkSourceId, setSupportLinkSourceId] = useState<string | null>(null);
+  const [rallyPointSourceId, setRallyPointSourceId] = useState<string | null>(null);
+  const [rallyPlacementMode, setRallyPlacementMode] = useState<'rally' | 'patrol' | null>(null);
+  const [patrolDraftCount, setPatrolDraftCount] = useState<number>(0);
   const [storageDepotCount, setStorageDepotCount] = useState<number>(0);
   const [harvesterCount, setHarvesterCount] = useState<number>(0);
   const [harvesterBuiltCount, setHarvesterBuiltCount] = useState<number>(0);
@@ -268,6 +272,9 @@ export default function App() {
             if (data.queenMiningMode !== undefined) setQueenMiningMode(data.queenMiningMode);
             if (data.commandCursor !== undefined) setCommandCursor(data.commandCursor);
             if (data.supportLinkSourceId !== undefined) setSupportLinkSourceId(data.supportLinkSourceId);
+            if (data.rallyPointSourceId !== undefined) setRallyPointSourceId(data.rallyPointSourceId);
+            if (data.rallyPlacementMode !== undefined) setRallyPlacementMode(data.rallyPlacementMode);
+            if (data.patrolDraftCount !== undefined) setPatrolDraftCount(data.patrolDraftCount);
             if (data.storageDepotCount !== undefined) setStorageDepotCount(data.storageDepotCount);
             if (data.harvesterCount !== undefined) setHarvesterCount(data.harvesterCount);
             if (data.harvesterBuiltCount !== undefined) setHarvesterBuiltCount(data.harvesterBuiltCount);
@@ -488,6 +495,8 @@ export default function App() {
   ]);
 
   return (
+    <FirebaseErrorBoundary>
+      <FirebaseProvider pseudo={playerPseudo} onSyncLocalPseudo={handleChangePseudo}>
     <div className="relative w-screen h-screen overflow-hidden bg-neutral-950 font-sans">
       {/* Simulation 3D WebGL + 2D Tactical Overlay Canvas Mount - isolated outside React HUD state */}
       <div className="absolute inset-0 z-0">
@@ -498,7 +507,7 @@ export default function App() {
         <canvas
           ref={canvasRef}
           data-testid="ant-colony-canvas"
-          className="absolute inset-0 z-10 w-full h-full block"
+          className="absolute inset-0 z-10 w-full h-full block touch-none"
         />
       </div>
 
@@ -564,6 +573,9 @@ export default function App() {
           queenMiningMode={queenMiningMode}
           commandCursor={commandCursor}
           supportLinkSourceId={supportLinkSourceId}
+          rallyPointSourceId={rallyPointSourceId}
+          rallyPlacementMode={rallyPlacementMode}
+          patrolDraftCount={patrolDraftCount}
           storageDepotCount={storageDepotCount}
           harvesterCount={harvesterCount}
           harvesterBuiltCount={harvesterBuiltCount}
@@ -625,5 +637,7 @@ export default function App() {
       {/* Mandatory Windows Desktop Auto-Update Gate (invisible in web browser) */}
       <MandatoryUpdateOverlay onBlockingChange={setIsUpdateBlocked} />
     </div>
+      </FirebaseProvider>
+    </FirebaseErrorBoundary>
   );
 }

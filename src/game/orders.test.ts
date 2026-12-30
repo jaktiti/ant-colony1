@@ -175,11 +175,19 @@ describe('RTS Shift-Queuing System (File d\'attente d\'ordres)', () => {
     assert.strictEqual(worker.orderQueue[0].type, 'dig');
     assert.strictEqual(worker.orderQueue[0].targetTileKey, `${wallTile.col},${wallTile.row}`);
 
-    // Complete first move: ant switches to digging
+    // Complete first move: ant walks toward wall in 'moving' state (must NOT slash/dig before reaching the block!)
+    engine.queenMiningMode = false;
     engine.advanceAntOrder(worker);
-    assert.strictEqual(worker.state, 'digging');
     assert.strictEqual(worker.targetTileKey, `${wallTile.col},${wallTile.row}`);
     assert.strictEqual(worker.orderQueue?.length, 0);
+    assert.strictEqual(worker.state, 'moving');
+
+    // Once right in front of the wall tile, ticking transitions unit into 'digging'
+    const contactOffset = worker.caste === 'queen' ? 22 : worker.radius + 4;
+    worker.x = wallTile.x - contactOffset;
+    worker.y = wallTile.y + 30;
+    (engine as unknown as { updateAnts: (dt: number) => void }).updateAnts(0.05);
+    assert.strictEqual(worker.state, 'digging');
   });
 
   it('Chained actions: Shift-queueing an enemy attack advances when the targeted enemy dies', () => {

@@ -7,6 +7,7 @@
  */
 
 import {
+  Vector2D,
   AntEntity,
   EnemyEntity,
   ResourceNode,
@@ -41,6 +42,18 @@ import { multiplayer } from './multiplayer';
 import { DEFAULT_KEYBINDS, GameSettings, loadSettings } from './settings';
 import { GameCursorKind, getGameCursorCss, resolveCanvasCursorKind } from './cursors';
 import { getUnitsInScreenBox, pickUnitAtScreen, WorldToScreenProjector } from './selection';
+import { HARVESTER_CONSTRUCTION_DURATION } from './renderer3d/harvesterAnimation';
+import { TURRET_CONSTRUCTION_DURATION } from './renderer3d/turretAnimation';
+import { SUPPORT_CONSTRUCTION_DURATION } from './renderer3d/supportBastionAnimation';
+import { STORAGE_CONSTRUCTION_DURATION } from './renderer3d/storageDepotAnimation';
+import { SOLDIER_CHAMBER_CONSTRUCTION_DURATION } from './renderer3d/soldierChamberAnimation';
+import { SPITTER_DEN_CONSTRUCTION_DURATION } from './renderer3d/spitterDenAnimation';
+import {
+  FOOD_RESOURCE_VARIANTS,
+  MUCUS_DIFFUSER_CONSTRUCTION_DURATION,
+  TITAN_CHAMBER_CONSTRUCTION_DURATION,
+} from './renderer3d/environmentAssetsAnimation';
+import { DEFENSE_NEST_CONSTRUCTION_DURATION } from './renderer3d/defenseNestAndLarvaAnimation';
 import {
   CASTE_CONFIGS,
   BUILDING_CONFIGS,
@@ -115,6 +128,13 @@ import {
   calculateSupportInternalFoodCap,
   areBuildingsAdjacentOneTile,
   applySupportDamageMitigation,
+  HEAVY_SPITTER_MORPH_COST,
+  HEAVY_SPITTER_MORPH_DURATION,
+  HEAVY_SPITTER_HP_BONUS,
+  HEAVY_SPITTER_SPLASH_RADIUS,
+  HEAVY_SPITTER_SPLASH_RATIO,
+  calculateSpitterStats,
+  canMorphSpitterToHeavy,
 } from './rules';
 import { sound } from './audio';
 import {
@@ -154,6 +174,17 @@ export const TEAM_BASES: Record<'red' | 'blue' | 'green' | 'purple', { x: number
   green: { x: 1260, y: 210, name: 'Nord (Verte)' },
   purple: { x: 1260, y: 1710, name: 'Sud (Violette)' },
 };
+
+export function isUnitProductionBuilding(type: BuildingType): boolean {
+  return type === 'soldier_chamber' || type === 'spitter_den' || type === 'titan_chamber';
+}
+
+export const CONTROL_GROUP_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0] as const;
+export const MAX_CONTROL_GROUPS = 10;
+
+export function isValidControlGroupSlot(slot: number): boolean {
+  return Number.isInteger(slot) && slot >= 0 && slot <= 9;
+}
 
 export interface EngineOptions {
   isEndlessMode?: boolean;
@@ -197,6 +228,9 @@ export interface EngineCallbacks {
     controlGroups?: Record<number, number>;
     queenResearchQueue?: ResearchQueueItem[];
     supportLinkSourceId?: string | null;
+    rallyPointSourceId?: string | null;
+    rallyPlacementMode?: 'rally' | 'patrol' | null;
+    patrolDraftCount?: number;
     storageDepotCount?: number;
     harvesterCount?: number;
     harvesterBuiltCount?: number;
@@ -263,10 +297,14 @@ export class AntColonyEngine {
   public buildMode: BuildingType | null = null;
   public commandCursor: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null = null;
   public supportLinkSourceId: string | null = null;
+  public rallyPointSourceId: string | null = null;
+  public rallyPlacementMode: 'rally' | 'patrol' | null = null;
+  public patrolDraftPoints: Vector2D[] = [];
   public queenMiningMode: boolean = true; // When true, Queen spends 20 energy to instant-smash walls; when false, Queen chips walls with upgraded damage at 0 energy
   public selectedBuilding: BuildingEntity | null = null;
   public pendingBuilds: PendingBuildOrder[] = [];
   public controlGroups: Record<number, string[]> = {};
+  public controlGroupBuildings: Record<number, string> = {};
   private activeSubgroupCasteIndex: number = 0;
 
   // Game Entities
@@ -590,8 +628,8 @@ export class AntColonyEngine {
     const x = col * TILE_SIZE + TILE_SIZE * 0.2 + Math.random() * (TILE_SIZE * 0.6);
     const y = row * TILE_SIZE + TILE_SIZE * 0.2 + Math.random() * (TILE_SIZE * 0.6);
 
-    const styles: ('sugar' | 'seed' | 'aphid')[] = ['sugar', 'aphid', 'seed'];
-    const visualStyle = styles[Math.floor(Math.random() * styles.length)];
+    const visualStyle =
+      FOOD_RESOURCE_VARIANTS[Math.floor(Math.random() * FOOD_RESOURCE_VARIANTS.length)];
 
     this.resources.push({
       id: `res_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
@@ -715,13 +753,28 @@ export class AntColonyEngine {
     if (this.supportLinkSourceId === b.id) {
       this.supportLinkSourceId = null;
     }
+    if (this.rallyPointSourceId === b.id) {
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
+    }
     // Remove destroyed building from any Support Bastion links
     for (const other of this.buildings) {
       if (other.linkedBuildingIds && other.linkedBuildingIds.length > 0) {
         other.linkedBuildingIds = other.linkedBuildingIds.filter((id) => id !== b.id);
       }
     }
-    // Free any worker or guard assigned to this building
+    // Free or handle workers/guards assigned to this building
+    const isDestroyedHarvester = b.type === 'harvester';
+    const hasRemainingForagerNest =
+      isDestroyedHarvester &&
+      this.buildings.some(
+        (other) =>
+          other.type === 'harvester' &&
+          other.hp > 0 &&
+          (!b.team || !other.team || other.team === b.team)
+      );
+
     for (let i = this.ants.length - 1; i >= 0; i--) {
       const ant = this.ants[i];
       if (ant.assignedBuildingId === b.id) {
@@ -729,11 +782,44 @@ export class AntColonyEngine {
           this.ants.splice(i, 1);
           continue;
         }
+        if (isDestroyedHarvester && ant.caste === 'worker') {
+          ant.workerActionTimer = 0;
+          ant.isCloaked = false;
+          // If carrying food AND another alive friendly Forager Nest exists, keep assignedBuildingId
+          // pointing to the destroyed nest so updateAnts routes her to deposit once and then die.
+          // Otherwise (empty or no remaining Forager Nest), die immediately even if carrying food.
+          if (ant.carryingAmount > 0 && hasRemainingForagerNest) {
+            ant.hasManualOrder = false;
+            ant.depositTargetBuildingId = undefined;
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+          } else {
+            this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+            this.ants.splice(i, 1);
+          }
+          continue;
+        }
         ant.assignedBuildingId = undefined;
         ant.state = 'idle';
         ant.isCloaked = false;
         if (ant.caste === 'temp_guard') {
           ant.tempLifetime = 15;
+        }
+      } else if (
+        isDestroyedHarvester &&
+        !hasRemainingForagerNest &&
+        ant.caste === 'worker' &&
+        ant.assignedBuildingId &&
+        ant.workerRole !== 'storage_carrier' &&
+        ant.workerRole !== 'support_supplier' &&
+        (!b.team || !ant.team || ant.team === b.team)
+      ) {
+        // Last friendly Forager Nest just died: any already-orphaned forager worker carrying food
+        // en route to it also perishes immediately!
+        const hasOwnHome = this.buildings.some((other) => other.id === ant.assignedBuildingId && other.hp > 0);
+        if (!hasOwnHome) {
+          this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+          this.ants.splice(i, 1);
         }
       }
     }
@@ -767,6 +853,7 @@ export class AntColonyEngine {
       (sb) =>
         sb.type === 'support_bastion' &&
         sb.hp > 0 &&
+        !sb.isConstructing &&
         sb.id !== building.id &&
         (!sb.team || !building.team || sb.team === building.team) &&
         (sb.internalFood || 0) > 0 &&
@@ -784,9 +871,13 @@ export class AntColonyEngine {
       blockedDamage = result.blockedDamage;
       activeSupport.internalFood = result.remainingInternalFood;
       if (blockedDamage > 0) {
+        const nowSec = performance.now() / 1000;
+        activeSupport.lastSupportAbsorbTime = nowSec;
+        activeSupport.lastSupportAbsorbTargetId = building.id;
+        building.lastSupportProtectedTime = nowSec;
         shieldBuildingId = activeSupport.id;
-        this.spawnParticleBurst(building.worldX, building.worldY, '#22d3ee', 5);
-        this.spawnParticleBurst(activeSupport.worldX, activeSupport.worldY, '#38bdf8', 3);
+        this.spawnParticleBurst(building.worldX, building.worldY, '#fbbf24', 6);
+        this.spawnParticleBurst(activeSupport.worldX, activeSupport.worldY, '#f59e0b', 5);
       }
     }
 
@@ -825,6 +916,12 @@ export class AntColonyEngine {
             linkedBuildingIds: this.selectedBuilding.linkedBuildingIds
               ? [...this.selectedBuilding.linkedBuildingIds]
               : undefined,
+            rallyPoint: this.selectedBuilding.rallyPoint
+              ? { ...this.selectedBuilding.rallyPoint }
+              : null,
+            patrolRallyPoints: this.selectedBuilding.patrolRallyPoints
+              ? this.selectedBuilding.patrolRallyPoints.map((pt) => ({ ...pt }))
+              : [],
             researchQueue: this.selectedBuilding.researchQueue
               ? this.selectedBuilding.researchQueue.map((r) => ({ ...r }))
               : [],
@@ -860,6 +957,9 @@ export class AntColonyEngine {
       controlGroups: this.getControlGroupCounts(),
       queenResearchQueue: this.queenResearchQueue.map((r) => ({ ...r })),
       supportLinkSourceId: this.supportLinkSourceId,
+      rallyPointSourceId: this.rallyPointSourceId,
+      rallyPlacementMode: this.rallyPlacementMode,
+      patrolDraftCount: this.patrolDraftPoints.length,
       storageDepotCount: this.getPlayerStorageDepotCount(true),
       harvesterCount: this.getPlayerHarvesterCount(true),
       harvesterBuiltCount: this.getPlayerHarvesterCount(false),
@@ -1042,6 +1142,11 @@ export class AntColonyEngine {
       tempLifetime: options?.tempLifetime,
       isCloaked: options?.isCloaked,
       workerRole: options?.workerRole,
+      spitterForm: caste === 'spitter' ? 'base' : undefined,
+      isMorphing: false,
+      morphTimer: 0,
+      morphDuration: 0,
+      lastMorphCompleteTime: 0,
     };
   }
 
@@ -1158,6 +1263,9 @@ export class AntColonyEngine {
     if (type) {
       this.commandCursor = null;
       this.supportLinkSourceId = null;
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
     }
     this.refreshCanvasCursor();
     this.syncUIState();
@@ -1168,6 +1276,9 @@ export class AntColonyEngine {
     if (this.commandCursor) {
       this.buildMode = null;
       this.supportLinkSourceId = null;
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
     }
     this.refreshCanvasCursor();
     this.syncUIState();
@@ -1356,11 +1467,55 @@ export class AntColonyEngine {
   /**
    * Shared internal finalizer that materializes a BuildingEntity on the map
    */
-  private finalizeBuildingConstruction(type: BuildingType, col: number, row: number, costFood: number): BuildingEntity {
+  private finalizeBuildingConstruction(
+    type: BuildingType,
+    col: number,
+    row: number,
+    costFood: number,
+    options?: { instant?: boolean }
+  ): BuildingEntity {
     const config = BUILDING_CONFIGS[type];
     const { tileWidth, tileHeight } = config;
     const worldX = (col + tileWidth / 2) * TILE_SIZE;
     const worldY = (row + tileHeight / 2) * TILE_SIZE;
+
+    const useStagedConstruction =
+      (type === 'harvester' ||
+        type === 'turret' ||
+        type === 'support_bastion' ||
+        type === 'storage_depot' ||
+        type === 'soldier_chamber' ||
+        type === 'spitter_den' ||
+        type === 'mucus_spreader' ||
+        type === 'titan_chamber' ||
+        type === 'defense_nest') &&
+      !options?.instant;
+    const stagedDuration =
+      type === 'turret'
+        ? TURRET_CONSTRUCTION_DURATION
+        : type === 'support_bastion'
+          ? SUPPORT_CONSTRUCTION_DURATION
+          : type === 'storage_depot'
+            ? STORAGE_CONSTRUCTION_DURATION
+            : type === 'soldier_chamber'
+              ? SOLDIER_CHAMBER_CONSTRUCTION_DURATION
+              : type === 'spitter_den'
+                ? SPITTER_DEN_CONSTRUCTION_DURATION
+                : type === 'mucus_spreader'
+                  ? MUCUS_DIFFUSER_CONSTRUCTION_DURATION
+                  : type === 'titan_chamber'
+                    ? TITAN_CHAMBER_CONSTRUCTION_DURATION
+                    : type === 'defense_nest'
+                      ? DEFENSE_NEST_CONSTRUCTION_DURATION
+                      : HARVESTER_CONSTRUCTION_DURATION;
+    const buildDuration = useStagedConstruction ? stagedDuration : 1.6;
+
+    const playerQueen = this.getPlayerQueen();
+    if (playerQueen && playerQueen.hp > 0) {
+      playerQueen.angle = Math.atan2(worldY - playerQueen.y, worldX - playerQueen.x);
+      playerQueen.lastBuildTime = performance.now() / 1000;
+      playerQueen.lastBuildDuration = buildDuration;
+    }
 
     const turretStats = calculateTurretStats({});
     const building: BuildingEntity = {
@@ -1420,13 +1575,16 @@ export class AntColonyEngine {
       isProducingTitan: false,
       titanProductionTimer: 0,
       titanProductionDuration: 15.0,
+      isConstructing: useStagedConstruction,
+      constructionProgress: useStagedConstruction ? 0 : 1,
+      constructionDuration: useStagedConstruction ? stagedDuration : 0,
     };
 
     this.buildings.push(building);
     this.fogDirty = true;
     this.stats.buildingsConstructed = (this.stats.buildingsConstructed || 0) + 1;
     sound.playUpgrade();
-    this.spawnParticleBurst(worldX, worldY, '#38bdf8', 18);
+    this.spawnParticleBurst(worldX, worldY, useStagedConstruction ? '#fbbf24' : '#38bdf8', 18);
 
     // If Mucus Spreader: immediately spread mucus in a circle of 3.5 blocks!
     if (type === 'mucus_spreader') {
@@ -1449,8 +1607,8 @@ export class AntColonyEngine {
       });
     }
 
-    // Spawn initial dedicated unit(s) for harvester, soldier chamber, spitter den, storage depot, support bastion
-    if (type === 'harvester') {
+    // Spawn initial dedicated unit(s) for harvester (once built if staged), soldier chamber, spitter den, storage depot, support bastion
+    if (type === 'harvester' && !useStagedConstruction) {
       const dedicatedWorker = this.createAnt('worker', worldX, worldY, {
         assignedBuildingId: building.id,
         isCloaked: false,
@@ -1459,7 +1617,7 @@ export class AntColonyEngine {
       this.ants.push(dedicatedWorker);
       building.spawnedUnitIds.push(dedicatedWorker.id);
       this.spawnParticleBurst(worldX, worldY, '#34d399', 12);
-    } else if (type === 'storage_depot') {
+    } else if (type === 'storage_depot' && !useStagedConstruction) {
       const baseWorkers = calculateStorageDepotMaxWorkers(building);
       for (let w = 0; w < baseWorkers; w++) {
         const angle = (w * Math.PI * 2) / baseWorkers;
@@ -1476,27 +1634,29 @@ export class AntColonyEngine {
         building.spawnedUnitIds.push(carrier.id);
       }
       this.spawnParticleBurst(worldX, worldY, '#f59e0b', 18);
-    } else if (type === 'support_bastion') {
+    } else if (type === 'support_bastion' && !useStagedConstruction) {
       const supplier = this.createAnt('worker', worldX + 14, worldY + 8, {
         assignedBuildingId: building.id,
         workerRole: 'support_supplier',
       });
       this.ants.push(supplier);
       building.spawnedUnitIds.push(supplier.id);
-      this.spawnParticleBurst(worldX, worldY, '#22d3ee', 18);
-    } else if (type === 'soldier_chamber') {
+      this.spawnParticleBurst(worldX, worldY, '#fbbf24', 18);
+    } else if (type === 'soldier_chamber' && !useStagedConstruction) {
       const soldier = this.createAnt('soldier', worldX, worldY + 10, {
         assignedBuildingId: building.id,
       });
       this.ants.push(soldier);
       building.spawnedUnitIds.push(soldier.id);
+      this.dispatchUnitToBuildingPatrolRally(soldier, building);
       this.spawnParticleBurst(worldX, worldY, '#f87171', 14);
-    } else if (type === 'spitter_den') {
+    } else if (type === 'spitter_den' && !useStagedConstruction) {
       const spitter = this.createAnt('spitter', worldX, worldY + 10, {
         assignedBuildingId: building.id,
       });
       this.ants.push(spitter);
       building.spawnedUnitIds.push(spitter.id);
+      this.dispatchUnitToBuildingPatrolRally(spitter, building);
       this.spawnParticleBurst(worldX, worldY, '#a3e635', 14);
     }
     // Titan Chamber requires manual purchase (200 N) with production timer, not auto-spawned!
@@ -1531,7 +1691,7 @@ export class AntColonyEngine {
     }
 
     this.colonyResources.food -= effectiveCost;
-    this.finalizeBuildingConstruction(type, col, row, effectiveCost);
+    this.finalizeBuildingConstruction(type, col, row, effectiveCost, { instant: true });
 
     const nextCost = this.getDynamicBuildCost(type);
     const canKeepBuilding =
@@ -1547,10 +1707,13 @@ export class AntColonyEngine {
   }
 
   public cancelBuildMode(): boolean {
-    if (!this.buildMode && !this.commandCursor && !this.supportLinkSourceId) return false;
+    if (!this.buildMode && !this.commandCursor && !this.supportLinkSourceId && !this.rallyPointSourceId) return false;
     this.buildMode = null;
     this.commandCursor = null;
     this.supportLinkSourceId = null;
+    this.rallyPointSourceId = null;
+    this.rallyPlacementMode = null;
+    this.patrolDraftPoints = [];
     this.refreshCanvasCursor();
     this.syncUIState();
     return true;
@@ -1596,12 +1759,70 @@ export class AntColonyEngine {
     );
     this.ants.push(newUnit);
     b.spawnedUnitIds.push(newUnit.id);
+    b.lastUnitHatchTime = performance.now() / 1000;
+    this.dispatchUnitToBuildingPatrolRally(newUnit, b);
     this.updateColonyPopulation();
     this.stats.antsHatched++;
     sound.playUpgrade();
     this.spawnParticleBurst(b.worldX, b.worldY, caste === 'soldier' ? '#f43f5e' : '#a3e635', 18);
     this.syncUIState();
     return true;
+  }
+
+  /**
+   * Mutates an individual Form 1 Base Spitter ("Cracheur") into a Form 2 Heavy Artillery Spitter
+   * ("Artilleur Lourd" with dorsal acid mortar cannon). Encases the unit inside a glowing Egg Cocoon
+   * for HEAVY_SPITTER_MORPH_DURATION (4.0s). When the Heavy Artillery Spitter dies, its spitter_den
+   * respawns a Form 1 Base Spitter so the player must mutate again.
+   */
+  public morphSpitterToHeavy(antId: string): boolean {
+    const ant = this.ants.find((a) => a.id === antId);
+    if (!ant) return false;
+    const check = canMorphSpitterToHeavy(ant, this.colonyResources.food);
+    if (!check.canMorph) {
+      sound.playAlert();
+      return false;
+    }
+
+    this.colonyResources.food -= HEAVY_SPITTER_MORPH_COST;
+    ant.isMorphing = true;
+    ant.morphDuration = HEAVY_SPITTER_MORPH_DURATION;
+    ant.morphTimer = HEAVY_SPITTER_MORPH_DURATION;
+    ant.vx = 0;
+    ant.vy = 0;
+    ant.targetPos = null;
+    ant.targetEntityId = null;
+    ant.targetTileKey = null;
+    ant.orderQueue = [];
+    ant.commandMode = 'auto';
+    ant.hasManualOrder = false;
+    ant.state = 'idle';
+
+    sound.playUpgrade();
+    this.spawnParticleBurst(ant.x, ant.y, '#a3e635', 16);
+    this.spawnParticleBurst(ant.x, ant.y, '#fde047', 10);
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Mutates all eligible currently selected base Spitters into Heavy Artillery Spitters
+   * (stopping cleanly if food runs out). Returns the number of Spitters that started morphing.
+   */
+  public morphSelectedSpittersToHeavy(): number {
+    let morphed = 0;
+    for (const ant of this.ants) {
+      if (!ant.selected || ant.hp <= 0 || ant.caste !== 'spitter') continue;
+      if (ant.spitterForm === 'heavy' || ant.isMorphing) continue;
+      if (this.colonyResources.food < HEAVY_SPITTER_MORPH_COST) {
+        if (morphed === 0) sound.playAlert();
+        break;
+      }
+      if (this.morphSpitterToHeavy(ant.id)) {
+        morphed++;
+      }
+    }
+    return morphed;
   }
 
   /**
@@ -2005,9 +2226,13 @@ export class AntColonyEngine {
         }
       });
     } else if (upgradeId === 'spitterDamageLevel') {
-      const dmg = calculateAntDamage('spitter', this.upgrades);
       this.ants.forEach((a) => {
-        if (a.caste === 'spitter') a.damage = dmg;
+        if (a.caste === 'spitter') {
+          a.damage = calculateSpitterStats(
+            a.spitterForm === 'heavy' ? 'heavy' : 'base',
+            this.upgrades
+          ).damage;
+        }
       });
     } else if (upgradeId === 'soldierSpeedLevel') {
       const spd = calculateAntSpeed('soldier', this.upgrades);
@@ -2461,6 +2686,9 @@ export class AntColonyEngine {
       this.supportLinkSourceId = buildingId;
       this.buildMode = null;
       this.commandCursor = null;
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
     }
     this.refreshCanvasCursor();
     this.syncUIState();
@@ -2533,6 +2761,290 @@ export class AntColonyEngine {
     return { ok: true, linked: true };
   }
 
+  /**
+   * Resolves a clicked/tapped friendly building while in Support Link mode.
+   * Uses both exact/padded world AABB lookup and 3D screen-space candidate fallback so angled 3D
+   * meshes and Android thumb taps reliably select adjacent buildings without accidentally hitting the Bastion.
+   */
+  private pickSupportLinkTarget(
+    screenX: number,
+    screenY: number,
+    worldPos: { x: number; y: number },
+    worldPadding: number,
+    screenRadius: number
+  ): BuildingEntity | null {
+    const sourceId = this.supportLinkSourceId;
+    if (!sourceId) return null;
+    const bastion = this.buildings.find((b) => b.id === sourceId && b.type === 'support_bastion' && b.hp > 0);
+    if (!bastion) return null;
+
+    // 1. Direct world-space building lookup (exact footprint or nearest padded center)
+    const worldHit = this.getBuildingAtWorld(worldPos.x, worldPos.y, worldPadding);
+    if (worldHit && worldHit.id !== sourceId) {
+      return worldHit;
+    }
+
+    // 2. Screen-space fallback on projected 3D centers of valid adjacent friendly buildings
+    //    (crucial on Android and angled 3D camera where tapping a tall turret's canopy lands behind its footprint)
+    const project = this.makeScreenProjector();
+    let bestCand: BuildingEntity | null = null;
+    let bestDistSq = screenRadius * screenRadius;
+    for (const cand of this.buildings) {
+      if (cand.id === sourceId || cand.hp <= 0) continue;
+      if (bastion.team && cand.team && bastion.team !== cand.team) continue;
+      if (!areBuildingsAdjacentOneTile(bastion, cand)) continue;
+      const sp = project(cand.worldX, cand.worldY, 16);
+      if (!sp.visible) continue;
+      const dx = sp.x - screenX;
+      const dy = sp.y - screenY;
+      const distSq = dx * dx + dy * dy;
+      if (distSq <= bestDistSq) {
+        bestDistSq = distSq;
+        bestCand = cand;
+      }
+    }
+    return bestCand;
+  }
+
+  /**
+   * Enters or toggles classic rally ('rally') or multi-point patrol ('patrol') placement mode
+   * for a unit production building (Soldier Chamber, Spitter Den, or Titan Chamber).
+   */
+  public enterRallyPointMode(buildingId: string, mode: 'rally' | 'patrol' = 'rally'): boolean {
+    const b = this.buildings.find(
+      (bld) => bld.id === buildingId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    if (!b) return false;
+    if (this.rallyPointSourceId === buildingId && this.rallyPlacementMode === mode) {
+      if (mode === 'patrol' && this.patrolDraftPoints.length >= 2) {
+        this.finishPatrolRallyMode();
+      } else {
+        this.cancelRallyPointMode();
+      }
+      return false;
+    }
+    this.rallyPointSourceId = buildingId;
+    this.rallyPlacementMode = mode;
+    this.patrolDraftPoints = [];
+    this.buildMode = null;
+    this.commandCursor = null;
+    this.supportLinkSourceId = null;
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Completes multi-point patrol placement if at least 2 points (A -> B...) were placed.
+   * If fewer than 2 points were placed, discards the incomplete single point cleanly.
+   */
+  public finishPatrolRallyMode(): boolean {
+    if (!this.rallyPointSourceId || this.rallyPlacementMode !== 'patrol') return false;
+    const b = this.buildings.find(
+      (bld) => bld.id === this.rallyPointSourceId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    const hasValidRoute = this.patrolDraftPoints.length >= 2 && Boolean(b);
+    if (hasValidRoute && b) {
+      b.patrolRallyPoints = this.patrolDraftPoints.map((pt) => ({ ...pt }));
+      b.rallyPoint = null;
+      sound.playSelect();
+    }
+    this.rallyPointSourceId = null;
+    this.rallyPlacementMode = null;
+    this.patrolDraftPoints = [];
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return hasValidRoute;
+  }
+
+  public cancelRallyPointMode(): boolean {
+    if (!this.rallyPointSourceId) return false;
+    this.rallyPointSourceId = null;
+    this.rallyPlacementMode = null;
+    this.patrolDraftPoints = [];
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Sets a CLASSIC single rally destination on a unit production building.
+   * Newly spawned units march (attack-move) to this point and guard there (not a patrol).
+   */
+  public setBuildingRallyPoint(buildingId: string, worldX: number, worldY: number): boolean {
+    const b = this.buildings.find(
+      (bld) => bld.id === buildingId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    if (!b) return false;
+
+    const snapped = getWalkableTarget(worldX, worldY, 12, this.mapTiles);
+    b.rallyPoint = { x: snapped.x, y: snapped.y };
+    b.patrolRallyPoints = [];
+    if (this.rallyPointSourceId === buildingId) {
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
+    }
+    sound.playCommand();
+    this.beacons.push({ x: snapped.x, y: snapped.y, type: 'rally', life: 1.0 });
+    this.spawnParticleBurst(snapped.x, snapped.y, '#f59e0b', 12);
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Appends a waypoint (A, B, C, D...) to the active multi-point patrol route of a unit production building.
+   * Rule: The 1st point (A) is NOT a patrol by itself. Patrol only activates once >= 2 points (A -> B...)
+   * are placed, and units then patrol strictly between A -> B -> C -> D -> A (not back to the building).
+   */
+  public addPatrolRallyWaypoint(buildingId: string, worldX: number, worldY: number): number {
+    const b = this.buildings.find(
+      (bld) => bld.id === buildingId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    if (!b) return 0;
+
+    if (this.rallyPointSourceId !== buildingId || this.rallyPlacementMode !== 'patrol') {
+      this.rallyPointSourceId = buildingId;
+      this.rallyPlacementMode = 'patrol';
+      this.patrolDraftPoints = [];
+    }
+
+    const MAX_PATROL_WAYPOINTS = 8;
+    if (this.patrolDraftPoints.length >= MAX_PATROL_WAYPOINTS) {
+      sound.playAlert();
+      return this.patrolDraftPoints.length;
+    }
+
+    const snapped = getWalkableTarget(worldX, worldY, 12, this.mapTiles);
+    const prev = this.patrolDraftPoints[this.patrolDraftPoints.length - 1];
+    if (prev && Math.hypot(snapped.x - prev.x, snapped.y - prev.y) < 20) {
+      sound.playAlert();
+      return this.patrolDraftPoints.length;
+    }
+
+    this.patrolDraftPoints.push({ x: snapped.x, y: snapped.y });
+
+    if (this.patrolDraftPoints.length === 1) {
+      // Point A only: not a valid patrol yet — wait for Point B
+      sound.playSelect();
+      this.spawnParticleBurst(snapped.x, snapped.y, '#7dd3fc', 8);
+    } else {
+      // >= 2 points (A -> B -> C -> D...): commit live multi-point patrol route!
+      b.patrolRallyPoints = this.patrolDraftPoints.map((pt) => ({ ...pt }));
+      b.rallyPoint = null;
+      sound.playCommand();
+      this.beacons.push({ x: snapped.x, y: snapped.y, type: 'rally', life: 1.0 });
+      this.spawnParticleBurst(snapped.x, snapped.y, '#38bdf8', 12);
+    }
+
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return this.patrolDraftPoints.length;
+  }
+
+  /**
+   * Programmatically sets a complete multi-point patrol route (requires at least 2 waypoints).
+   */
+  public setBuildingPatrolRoute(buildingId: string, points: Vector2D[]): boolean {
+    const b = this.buildings.find(
+      (bld) => bld.id === buildingId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    if (!b || points.length < 2) return false;
+    b.patrolRallyPoints = points.slice(0, 8).map((pt) => {
+      const snapped = getWalkableTarget(pt.x, pt.y, 12, this.mapTiles);
+      return { x: snapped.x, y: snapped.y };
+    });
+    b.rallyPoint = null;
+    if (this.rallyPointSourceId === buildingId) {
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
+    }
+    sound.playCommand();
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Clears both classic rally point and multi-point patrol route from a unit production building.
+   */
+  public clearBuildingRallyPoint(buildingId: string): boolean {
+    const b = this.buildings.find(
+      (bld) => bld.id === buildingId && isUnitProductionBuilding(bld.type) && bld.hp > 0
+    );
+    const hasAnything = Boolean(b && (b.rallyPoint || (b.patrolRallyPoints && b.patrolRallyPoints.length > 0)));
+    if (!b || !hasAnything) return false;
+    b.rallyPoint = null;
+    b.patrolRallyPoints = [];
+    if (this.rallyPointSourceId === buildingId) {
+      this.rallyPointSourceId = null;
+      this.rallyPlacementMode = null;
+      this.patrolDraftPoints = [];
+    }
+    sound.playSelect();
+    this.refreshCanvasCursor();
+    this.syncUIState();
+    return true;
+  }
+
+  /**
+   * Automatically dispatches a newly produced military unit according to its building's configuration:
+   * - Multi-point Patrol Route (>= 2 points): unit marches to Point A, then continuously patrols A -> B -> C -> D -> A.
+   * - Classic Rally Point (single point): unit attack-moves to the rally point and guards there.
+   */
+  private dispatchUnitToBuildingPatrolRally(ant: AntEntity, building: BuildingEntity): void {
+    if (!isUnitProductionBuilding(building.type)) return;
+
+    const unitIdx = Math.max(0, building.spawnedUnitIds.length - 1);
+    const spreadAngle = (unitIdx * 2.39996) % (Math.PI * 2); // golden angle
+    const spreadRadius = unitIdx === 0 ? 0 : Math.min(26, 10 + (unitIdx % 4) * 5);
+
+    // 1. Multi-point Patrol Route (strictly requires >= 2 waypoints: A -> B -> C -> D -> A)
+    if (building.patrolRallyPoints && building.patrolRallyPoints.length >= 2) {
+      const patrolWaypoints = building.patrolRallyPoints.map((pt) =>
+        getWalkableTarget(
+          pt.x + Math.cos(spreadAngle) * spreadRadius,
+          pt.y + Math.sin(spreadAngle) * spreadRadius,
+          ant.radius,
+          this.mapTiles
+        )
+      );
+      ant.hasManualOrder = true;
+      ant.orderQueue = [];
+      this.executeAntOrder(ant, {
+        type: 'patrol',
+        targetPos: patrolWaypoints[0],
+        patrolWaypoints,
+        description: `Patrouille (${patrolWaypoints.length} pts)`,
+      });
+      return;
+    }
+
+    // 2. Classic Rally Point (single point: attack-move and guard at destination)
+    if (building.rallyPoint) {
+      const distFromBld = Math.hypot(
+        building.rallyPoint.x - building.worldX,
+        building.rallyPoint.y - building.worldY
+      );
+      if (distFromBld < 10) return;
+      const targetPos = getWalkableTarget(
+        building.rallyPoint.x + Math.cos(spreadAngle) * spreadRadius,
+        building.rallyPoint.y + Math.sin(spreadAngle) * spreadRadius,
+        ant.radius,
+        this.mapTiles
+      );
+      ant.hasManualOrder = true;
+      ant.orderQueue = [];
+      this.executeAntOrder(ant, {
+        type: 'attack_move',
+        targetPos,
+        description: 'Ralliement',
+      });
+    }
+  }
+
   // Events & Controls
   private bindEvents() {
     if (typeof window === 'undefined') return;
@@ -2551,11 +3063,20 @@ export class AntColonyEngine {
 
       if (e.button === 0) {
         if (this.supportLinkSourceId) {
-          const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 10);
+          const clickedBld = this.pickSupportLinkTarget(screenX, screenY, worldPos, 14, 28);
           if (clickedBld && clickedBld.id !== this.supportLinkSourceId) {
             this.toggleSupportBuildingLink(this.supportLinkSourceId, clickedBld.id);
           } else {
             this.cancelSupportLinkMode();
+          }
+          return;
+        }
+
+        if (this.rallyPointSourceId) {
+          if (this.rallyPlacementMode === 'patrol') {
+            this.addPatrolRallyWaypoint(this.rallyPointSourceId, worldPos.x, worldPos.y);
+          } else {
+            this.setBuildingRallyPoint(this.rallyPointSourceId, worldPos.x, worldPos.y);
           }
           return;
         }
@@ -2597,7 +3118,11 @@ export class AntColonyEngine {
         this.middlePanStart = { mouseX: screenX, mouseY: screenY, camX: this.cameraX, camY: this.cameraY };
         this.applyCanvasCursor('grabbing');
       } else if (e.button === 2) {
-        if (this.buildMode || this.commandCursor || this.supportLinkSourceId) {
+        if (this.rallyPointSourceId && this.rallyPlacementMode === 'patrol' && this.patrolDraftPoints.length >= 2) {
+          this.finishPatrolRallyMode();
+          return;
+        }
+        if (this.buildMode || this.commandCursor || this.supportLinkSourceId || this.rallyPointSourceId) {
           this.cancelBuildMode();
           return;
         }
@@ -2800,6 +3325,7 @@ export class AntColonyEngine {
           e.code === kb.selectQueen ||
           e.code === kb.selectQueenAlt ||
           e.code === kb.cycleSubgroup ||
+          (e.shiftKey && /^Digit[0-9]$/.test(e.code)) ||
           e.ctrlKey ||
           e.metaKey)
       ) {
@@ -2846,7 +3372,15 @@ export class AntColonyEngine {
         this.mouseX = screenX;
         this.mouseY = screenY;
 
-        if (this.touchMode === 'pan') {
+        const isTargetingMode = Boolean(
+          this.supportLinkSourceId || this.rallyPointSourceId || this.buildMode || this.commandCursor
+        );
+        if (isTargetingMode) {
+          // Allow pan fallback only after clear drag, never start box-selection while placing a link/rally/building
+          this.touchPanStart = { screenX, screenY, camX: this.cameraX, camY: this.cameraY };
+          this.isMouseDownLeft = false;
+          this.boxSelectStart = null;
+        } else if (this.touchMode === 'pan') {
           this.touchPanStart = { screenX, screenY, camX: this.cameraX, camY: this.cameraY };
         } else if (this.touchMode === 'select') {
           this.isMouseDownLeft = true;
@@ -2912,14 +3446,20 @@ export class AntColonyEngine {
         this.mouseX = screenX;
         this.mouseY = screenY;
 
+        const isTargetingMode = Boolean(
+          this.supportLinkSourceId || this.rallyPointSourceId || this.buildMode || this.commandCursor
+        );
         const moveDist = Math.hypot(screenX - this.touchStartPos.screenX, screenY - this.touchStartPos.screenY);
-        if (moveDist > 10) {
+        if (moveDist > (isTargetingMode ? 18 : 10)) {
           this.isTouchDragging = true;
         }
 
-        if (this.touchMode === 'select' && this.boxSelectStart) {
+        if (!isTargetingMode && this.touchMode === 'select' && this.boxSelectStart) {
           // Drawing selection box on canvas
-        } else if (this.touchMode === 'pan' || (this.touchMode === 'action' && this.isTouchDragging)) {
+        } else if (
+          (this.touchMode === 'pan' && (!isTargetingMode || this.isTouchDragging)) ||
+          ((this.touchMode === 'action' || isTargetingMode) && this.isTouchDragging)
+        ) {
           // Smooth 1-finger camera drag
           if (this.touchPanStart) {
             const dx = (screenX - this.touchPanStart.screenX) / this.cameraZoom;
@@ -2938,99 +3478,14 @@ export class AntColonyEngine {
 
       if (e.touches.length === 0) {
         const duration = performance.now() - this.touchStartTime;
+        const isTargetingMode = Boolean(
+          this.supportLinkSourceId || this.rallyPointSourceId || this.buildMode || this.commandCursor
+        );
+        const maxTapDuration = isTargetingMode ? 550 : 380;
 
-        if (!this.isTouchDragging && duration < 380 && this.touchStartPos) {
-          // Clean single tap!
-          const screenX = this.touchStartPos.screenX;
-          const screenY = this.touchStartPos.screenY;
-          const worldPos = this.screenToWorld(screenX, screenY);
-
-          if (this.buildMode) {
-            const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
-            if (tile) {
-              this.orderQueenToBuild(this.buildMode, tile.col, tile.row, this.isShiftActive);
-            }
-            return;
-          }
-
-          if (this.commandCursor) {
-            const mode = this.commandCursor;
-            let handled = true;
-            if (mode === 'attack_move') {
-              this.issueAttackMoveOrder(worldPos.x, worldPos.y, this.isShiftActive);
-            } else if (mode === 'patrol') {
-              this.issuePatrolOrder(worldPos.x, worldPos.y, this.isShiftActive);
-            } else if (mode === 'move') {
-              this.issueMoveDisengageOrder(worldPos.x, worldPos.y, this.isShiftActive);
-            } else if (mode === 'break_wall') {
-              handled = this.issueBreakWallOrder(worldPos.x, worldPos.y, this.isShiftActive);
-            }
-            if (handled && !this.isShiftActive) {
-              this.commandCursor = null;
-              this.refreshCanvasCursor();
-              this.syncUIState();
-            }
-            return;
-          }
-
-          // 1. HIGHEST TOUCH PRIORITY: Check if a building was tapped!
-          // Generous 24px padding around the entire building rectangle ensures easy thumb taps on mobile
-          const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 24);
-
-          if (clickedBld) {
-            this.selectedBuilding = clickedBld;
-            // CRITICAL: Deselect all ants! Never move Queen or combat units when tapping a building!
-            this.ants.forEach((a) => (a.selected = false));
-            sound.playSelect();
-            this.syncUIState();
-            return;
-          }
-
-          if (this.touchMode === 'select') {
-            const tappedAnt = this.pickAntAtScreen(this.touchStartPos.screenX, this.touchStartPos.screenY, 10);
-            if (tappedAnt) {
-              this.selectedBuilding = null;
-              this.ants.forEach((a) => (a.selected = a.id === tappedAnt.id));
-              sound.playSelect();
-              this.syncUIState();
-            } else {
-              this.selectedBuilding = null;
-              this.ants.forEach((a) => (a.selected = false));
-              this.syncUIState();
-            }
-            return;
-          }
-
-          // 'action' mode tap:
-          // Check if an ant was tapped directly (screen-space 3D capsule with thumb padding)
-          const clickedAnt = this.pickAntAtScreen(this.touchStartPos.screenX, this.touchStartPos.screenY, 10);
-
-          if (clickedAnt) {
-            const now = performance.now();
-            const isDoubleTap = this.lastTapAntId === clickedAnt.id && (now - this.lastTapAntTime < 380);
-            this.lastTapAntTime = now;
-            this.lastTapAntId = clickedAnt.id;
-
-            if (isDoubleTap) {
-              // Double tap selects all units of same caste
-              this.selectAllOfCaste(clickedAnt.caste, false);
-              return;
-            }
-
-            const selectedCount = this.ants.filter((a) => a.selected).length;
-            if (selectedCount === 0) {
-              this.ants.forEach((a) => (a.selected = a.id === clickedAnt.id));
-              this.selectedBuilding = null;
-              sound.playSelect();
-              this.syncUIState();
-              return;
-            }
-          }
-
-          // Otherwise execute move / attack / dig action
-          this.selectedBuilding = null;
-          this.handleRightClick(worldPos.x, worldPos.y);
-        } else if (this.touchMode === 'select' && this.boxSelectStart) {
+        if (e.type !== 'touchcancel' && !this.isTouchDragging && duration < maxTapDuration && this.touchStartPos) {
+          this.handleTouchTapAtScreen(this.touchStartPos.screenX, this.touchStartPos.screenY);
+        } else if (!isTargetingMode && this.touchMode === 'select' && this.boxSelectStart) {
           this.selectBoxScreen(
             this.boxSelectStart.screenX,
             this.boxSelectStart.screenY,
@@ -3062,6 +3517,118 @@ export class AntColonyEngine {
 
     this.canvas.addEventListener('touchend', handleTouchEnd, { passive: false });
     this.canvas.addEventListener('touchcancel', handleTouchEnd, { passive: false });
+  }
+
+  /**
+   * Executes a single-finger touch tap at canvas-relative CSS coordinates.
+   * Extracted as a public method so Android touch flows (Support Link, Patrol Rally, Build, Select)
+   * share one unified priority order and are directly testable.
+   */
+  public handleTouchTapAtScreen(screenX: number, screenY: number): void {
+    const worldPos = this.screenToWorld(screenX, screenY);
+
+    // 0. HIGHEST PRIORITY: Support Bastion link mode on touch/Android
+    if (this.supportLinkSourceId) {
+      const clickedBld = this.pickSupportLinkTarget(screenX, screenY, worldPos, 26, 42);
+      if (clickedBld && clickedBld.id !== this.supportLinkSourceId) {
+        this.toggleSupportBuildingLink(this.supportLinkSourceId, clickedBld.id);
+      } else {
+        this.cancelSupportLinkMode();
+      }
+      return;
+    }
+
+    // 0b. Classic Rally or Multi-Point Patrol placement mode for unit production buildings
+    if (this.rallyPointSourceId) {
+      if (this.rallyPlacementMode === 'patrol') {
+        this.addPatrolRallyWaypoint(this.rallyPointSourceId, worldPos.x, worldPos.y);
+      } else {
+        this.setBuildingRallyPoint(this.rallyPointSourceId, worldPos.x, worldPos.y);
+      }
+      return;
+    }
+
+    if (this.buildMode) {
+      const tile = this.getTileAtWorld(worldPos.x, worldPos.y);
+      if (tile) {
+        this.orderQueenToBuild(this.buildMode, tile.col, tile.row, this.isShiftActive);
+      }
+      return;
+    }
+
+    if (this.commandCursor) {
+      const mode = this.commandCursor;
+      let handled = true;
+      if (mode === 'attack_move') {
+        this.issueAttackMoveOrder(worldPos.x, worldPos.y, this.isShiftActive);
+      } else if (mode === 'patrol') {
+        this.issuePatrolOrder(worldPos.x, worldPos.y, this.isShiftActive);
+      } else if (mode === 'move') {
+        this.issueMoveDisengageOrder(worldPos.x, worldPos.y, this.isShiftActive);
+      } else if (mode === 'break_wall') {
+        handled = this.issueBreakWallOrder(worldPos.x, worldPos.y, this.isShiftActive);
+      }
+      if (handled && !this.isShiftActive) {
+        this.commandCursor = null;
+        this.refreshCanvasCursor();
+        this.syncUIState();
+      }
+      return;
+    }
+
+    // 1. Building tap with generous 24px thumb padding
+    const clickedBld = this.getBuildingAtWorld(worldPos.x, worldPos.y, 24);
+    if (clickedBld) {
+      this.selectedBuilding = clickedBld;
+      // CRITICAL: Deselect all ants! Never move Queen or combat units when tapping a building!
+      this.ants.forEach((a) => (a.selected = false));
+      sound.playSelect();
+      this.syncUIState();
+      return;
+    }
+
+    if (this.touchMode === 'select') {
+      const tappedAnt = this.pickAntAtScreen(screenX, screenY, 10);
+      if (tappedAnt) {
+        this.selectedBuilding = null;
+        this.ants.forEach((a) => (a.selected = a.id === tappedAnt.id));
+        sound.playSelect();
+        this.syncUIState();
+      } else {
+        this.selectedBuilding = null;
+        this.ants.forEach((a) => (a.selected = false));
+        this.syncUIState();
+      }
+      return;
+    }
+
+    // 'action' mode tap: check if an ant was tapped directly
+    const clickedAnt = this.pickAntAtScreen(screenX, screenY, 10);
+    if (clickedAnt) {
+      const now = performance.now();
+      const isDoubleTap = this.lastTapAntId === clickedAnt.id && (now - this.lastTapAntTime < 380);
+      this.lastTapAntTime = now;
+      this.lastTapAntId = clickedAnt.id;
+
+      if (isDoubleTap) {
+        // Double tap selects all units of same caste
+        this.selectAllOfCaste(clickedAnt.caste, false);
+        return;
+      }
+
+      const selectedCount = this.ants.filter((a) => a.selected).length;
+      if (selectedCount === 0) {
+        this.ants.forEach((a) => (a.selected = a.id === clickedAnt.id));
+        this.selectedBuilding = null;
+        sound.playSelect();
+        this.syncUIState();
+        return;
+      }
+    }
+
+    // Otherwise execute move / attack / dig action
+    this.selectedBuilding = null;
+    this.handleRightClick(worldPos.x, worldPos.y);
   }
 
   public setTouchMode(mode: 'action' | 'select' | 'pan') {
@@ -3249,6 +3816,8 @@ export class AntColonyEngine {
       ant.commandMode = 'auto';
       ant.patrolOrigin = null;
       ant.patrolTarget = null;
+      ant.patrolWaypoints = null;
+      ant.patrolWaypointIndex = 0;
       ant.activeBuildId = null;
       ant.state = 'idle';
       ant.vx = 0;
@@ -3289,6 +3858,8 @@ export class AntColonyEngine {
       ant.commandMode = 'hold';
       ant.patrolOrigin = null;
       ant.patrolTarget = null;
+      ant.patrolWaypoints = null;
+      ant.patrolWaypointIndex = 0;
       ant.activeBuildId = null;
       ant.state = 'idle';
       ant.vx = 0;
@@ -3481,73 +4052,150 @@ export class AntColonyEngine {
   }
 
   /**
-   * StarCraft II Control Groups (Ctrl+1..5 to assign, Shift+Ctrl+1..5 to append, Alt+1..5 to steal)
+   * StarCraft II Control Groups (1..9 & 0 — strictly 10 slots max):
+   * - Shift+1..0: create or add current selection to group
+   * - Ctrl+1..0: replace group with current selection
+   * - Alt+1..0: steal selection from other groups and assign
+   * Supports both unit squads and individual buildings.
    */
   public assignControlGroup(slot: number, append: boolean = false, steal: boolean = false): number {
-    if (slot < 1 || slot > 5) return 0;
+    if (!isValidControlGroupSlot(slot)) return 0;
     const selectedIds = this.ants.filter((a) => a.selected && a.hp > 0).map((a) => a.id);
-    if (selectedIds.length === 0) return 0;
 
-    if (steal) {
-      for (const key of Object.keys(this.controlGroups)) {
-        const s = Number(key);
-        if (s !== slot) {
-          this.controlGroups[s] = (this.controlGroups[s] || []).filter((id) => !selectedIds.includes(id));
+    if (selectedIds.length > 0) {
+      delete this.controlGroupBuildings[slot];
+
+      if (steal) {
+        for (const key of Object.keys(this.controlGroups)) {
+          const s = Number(key);
+          if (s !== slot) {
+            this.controlGroups[s] = (this.controlGroups[s] || []).filter((id) => !selectedIds.includes(id));
+          }
         }
       }
+
+      if (append) {
+        const existing = new Set(this.controlGroups[slot] || []);
+        for (const id of selectedIds) existing.add(id);
+        this.controlGroups[slot] = Array.from(existing);
+      } else {
+        this.controlGroups[slot] = selectedIds;
+      }
+
+      sound.playSelect();
+      this.syncUIState();
+      return this.controlGroups[slot].length;
     }
 
-    if (append) {
-      const existing = new Set(this.controlGroups[slot] || []);
-      for (const id of selectedIds) existing.add(id);
-      this.controlGroups[slot] = Array.from(existing);
-    } else {
-      this.controlGroups[slot] = selectedIds;
+    if (this.selectedBuilding && this.selectedBuilding.hp > 0) {
+      const buildingId = this.selectedBuilding.id;
+      if (steal) {
+        for (const key of Object.keys(this.controlGroupBuildings)) {
+          const s = Number(key);
+          if (s !== slot && this.controlGroupBuildings[s] === buildingId) {
+            delete this.controlGroupBuildings[s];
+          }
+        }
+      }
+      delete this.controlGroups[slot];
+      this.controlGroupBuildings[slot] = buildingId;
+      sound.playSelect();
+      this.syncUIState();
+      return 1;
     }
 
-    sound.playSelect();
+    return 0;
+  }
+
+  public clearControlGroup(slot: number): boolean {
+    if (!isValidControlGroupSlot(slot)) return false;
+    const hadUnits = (this.controlGroups[slot]?.length || 0) > 0;
+    const hadBuilding = Boolean(this.controlGroupBuildings[slot]);
+    if (!hadUnits && !hadBuilding) return false;
+    delete this.controlGroups[slot];
+    delete this.controlGroupBuildings[slot];
     this.syncUIState();
-    return this.controlGroups[slot].length;
+    return true;
   }
 
   public getControlGroupCounts(): Record<number, number> {
     const aliveIds = new Set(this.ants.filter((a) => a.hp > 0).map((a) => a.id));
+    const aliveBuildingIds = new Set(this.buildings.filter((b) => b.hp > 0).map((b) => b.id));
     const counts: Record<number, number> = {};
-    for (let slot = 1; slot <= 5; slot++) {
+    for (const slot of CONTROL_GROUP_SLOTS) {
       const ids = (this.controlGroups[slot] || []).filter((id) => aliveIds.has(id));
       if (ids.length > 0) {
         this.controlGroups[slot] = ids;
         counts[slot] = ids.length;
-      } else if (this.controlGroups[slot]) {
+        continue;
+      }
+      if (this.controlGroups[slot]) {
         delete this.controlGroups[slot];
+      }
+      const bId = this.controlGroupBuildings[slot];
+      if (bId && aliveBuildingIds.has(bId)) {
+        counts[slot] = 1;
+      } else if (bId) {
+        delete this.controlGroupBuildings[slot];
       }
     }
     return counts;
   }
 
+  public isControlGroupSelected(slot: number): boolean {
+    if (!isValidControlGroupSlot(slot)) return false;
+    const bId = this.controlGroupBuildings[slot];
+    if (bId) {
+      return Boolean(this.selectedBuilding && this.selectedBuilding.id === bId && this.selectedBuilding.hp > 0);
+    }
+    const ids = this.controlGroups[slot];
+    if (!ids || ids.length === 0) return false;
+    const selectedIds = this.ants.filter((a) => a.selected && a.hp > 0).map((a) => a.id);
+    if (selectedIds.length === 0 || selectedIds.length !== ids.length) return false;
+    const groupSet = new Set(ids);
+    return selectedIds.every((id) => groupSet.has(id));
+  }
+
   public selectControlGroup(slot: number, addToSelection: boolean = false, centerCamera: boolean = false): number {
+    if (!isValidControlGroupSlot(slot)) return 0;
     const aliveIds = new Set(this.ants.filter((a) => a.hp > 0).map((a) => a.id));
     const ids = (this.controlGroups[slot] || []).filter((id) => aliveIds.has(id));
-    if (ids.length === 0) return 0;
-    this.controlGroups[slot] = ids;
-
-    const idSet = new Set(ids);
-    this.selectedBuilding = null;
-    let count = 0;
-    this.ants.forEach((a) => {
-      if (idSet.has(a.id)) {
-        a.selected = true;
-        count++;
-      } else if (!addToSelection) {
-        a.selected = false;
+    if (ids.length > 0) {
+      this.controlGroups[slot] = ids;
+      const idSet = new Set(ids);
+      this.selectedBuilding = null;
+      let count = 0;
+      this.ants.forEach((a) => {
+        if (idSet.has(a.id)) {
+          a.selected = true;
+          count++;
+        } else if (!addToSelection) {
+          a.selected = false;
+        }
+      });
+      if (count > 0) {
+        if (centerCamera) this.centerOnSelection();
+        sound.playSelect();
+        this.syncUIState();
       }
-    });
-    if (count > 0) {
-      if (centerCamera) this.centerOnSelection();
-      sound.playSelect();
-      this.syncUIState();
+      return count;
     }
-    return count;
+
+    const bId = this.controlGroupBuildings[slot];
+    if (bId) {
+      const building = this.buildings.find((b) => b.id === bId && b.hp > 0);
+      if (building) {
+        this.ants.forEach((a) => (a.selected = false));
+        this.selectedBuilding = building;
+        if (centerCamera) this.centerOnSelection();
+        sound.playSelect();
+        this.syncUIState();
+        return 1;
+      }
+      delete this.controlGroupBuildings[slot];
+    }
+
+    return 0;
   }
 
   /**
@@ -3615,11 +4263,17 @@ export class AntColonyEngine {
     this.lastHotkeyCode = code;
     this.lastHotkeyTime = now;
 
-    // StarCraft II Control Group Assignment [Ctrl+1..5 / Alt+1..5]
-    const digitMatch = /^Digit([1-5])$/.exec(code);
+    // StarCraft II Control Group Assignment (10 slots max: 1..9 & 0)
+    // Shift+1..0 creates or appends; Ctrl+1..0 replaces; Alt+1..0 steals from other groups.
+    const digitMatch = /^Digit([0-9])$/.exec(code);
     if (digitMatch && (opts.ctrlKey || opts.metaKey || opts.altKey)) {
       const slot = Number(digitMatch[1]);
       this.assignControlGroup(slot, !!opts.shiftKey, !!opts.altKey);
+      return true;
+    }
+    if (digitMatch && opts.shiftKey) {
+      const slot = Number(digitMatch[1]);
+      this.assignControlGroup(slot, true, false);
       return true;
     }
 
@@ -3674,10 +4328,10 @@ export class AntColonyEngine {
       return true;
     }
 
-    // Control Groups [1-5] with automatic fallback to Caste selection [1-4] + double-tap center
+    // Control Groups [1..9 & 0] with automatic fallback to Caste selection [1-4] + double-tap center
     if (digitMatch) {
       const slot = Number(digitMatch[1]);
-      const groupCount = this.selectControlGroup(slot, !!opts.shiftKey, isDoubleTap);
+      const groupCount = this.selectControlGroup(slot, false, isDoubleTap);
       if (groupCount > 0) return true;
 
       const casteMap: Record<number, AntCaste> = {
@@ -3688,7 +4342,7 @@ export class AntColonyEngine {
       };
       const caste = casteMap[slot];
       if (caste) {
-        this.selectCaste(caste, !!opts.shiftKey);
+        this.selectCaste(caste, false);
         if (isDoubleTap) this.centerOnCaste(caste);
         return true;
       }
@@ -3802,9 +4456,9 @@ export class AntColonyEngine {
     const kind = resolveCanvasCursorKind({
       isPanning,
       hasBuildMode: Boolean(this.buildMode),
-      commandCursor: this.commandCursor,
+      commandCursor: this.rallyPointSourceId ? 'patrol' : this.commandCursor,
       hoveringEnemyWithSelection: false,
-      hoveringSelectable: Boolean(this.hoveredAntId || this.hoveredBuildingId),
+      hoveringSelectable: Boolean(this.hoveredAntId || this.hoveredBuildingId || this.supportLinkSourceId),
     });
     this.applyCanvasCursor(kind);
   }
@@ -3828,7 +4482,13 @@ export class AntColonyEngine {
 
     // Detect if hovering a visible enemy while friendly units are selected -> Attack cursor!
     let hoveringEnemyWithSelection = false;
-    if (!this.buildMode && !this.commandCursor && this.ants.some((a) => a.selected && a.hp > 0)) {
+    if (
+      !this.buildMode &&
+      !this.commandCursor &&
+      !this.supportLinkSourceId &&
+      !this.rallyPointSourceId &&
+      this.ants.some((a) => a.selected && a.hp > 0)
+    ) {
       const project = this.makeScreenProjector();
       for (const enemy of this.enemies) {
         if (enemy.hp <= 0) continue;
@@ -3846,9 +4506,9 @@ export class AntColonyEngine {
     const kind = resolveCanvasCursorKind({
       isPanning: false,
       hasBuildMode: Boolean(this.buildMode),
-      commandCursor: this.commandCursor,
+      commandCursor: this.rallyPointSourceId ? 'patrol' : this.commandCursor,
       hoveringEnemyWithSelection,
-      hoveringSelectable: Boolean(hoveredAnt || hoveredBld),
+      hoveringSelectable: Boolean(hoveredAnt || hoveredBld || this.supportLinkSourceId),
     });
     this.applyCanvasCursor(kind);
   }
@@ -4084,6 +4744,8 @@ export class AntColonyEngine {
     if ((queen.energy || 0) < 20 || tile.maxHp >= 9999) return;
 
     queen.energy = (queen.energy || 20) - 20;
+    queen.angle = Math.atan2(tile.y + TILE_SIZE / 2 - queen.y, tile.x + TILE_SIZE / 2 - queen.x);
+    queen.lastAttackTime = performance.now() / 1000;
 
     tile.blocked = false;
     tile.hasMucus = true; // Burrow gets lined with mucus!
@@ -4108,6 +4770,8 @@ export class AntColonyEngine {
     ant.patrolTimer = 0;
     ant.patrolOrigin = null;
     ant.patrolTarget = null;
+    ant.patrolWaypoints = null;
+    ant.patrolWaypointIndex = 0;
     if (order.type !== 'build') {
       ant.activeBuildId = null;
     }
@@ -4162,7 +4826,9 @@ export class AntColonyEngine {
           ant.pathWaypoints = undefined;
           ant.pathIndex = 0;
           ant.pathTimer = 0;
-          ant.state = 'digging';
+          ant.state = isWithinWallBreakReach(ant.x, ant.y, ant.radius, tile.x, tile.y, TILE_SIZE)
+            ? 'digging'
+            : 'moving';
         } else {
           this.advanceAntOrder(ant);
         }
@@ -4210,9 +4876,27 @@ export class AntColonyEngine {
       }
 
       case 'patrol': {
-        if (order.targetPos) {
+        if (order.patrolWaypoints && order.patrolWaypoints.length >= 2) {
+          const waypoints = order.patrolWaypoints.map((pt) =>
+            getWalkableTarget(pt.x, pt.y, ant.radius, this.mapTiles)
+          );
+          ant.commandMode = 'patrol';
+          ant.patrolWaypoints = waypoints;
+          ant.patrolWaypointIndex = 0;
+          ant.patrolOrigin = { ...waypoints[0] };
+          ant.patrolTarget = { ...waypoints[0] };
+          ant.targetPos = { ...waypoints[0] };
+          ant.targetEntityId = null;
+          ant.targetTileKey = null;
+          ant.pathWaypoints = undefined;
+          ant.pathIndex = 0;
+          ant.pathTimer = 0;
+          ant.state = 'moving';
+        } else if (order.targetPos) {
           const dest = getWalkableTarget(order.targetPos.x, order.targetPos.y, ant.radius, this.mapTiles);
           ant.commandMode = 'patrol';
+          ant.patrolWaypoints = null;
+          ant.patrolWaypointIndex = 0;
           ant.patrolOrigin = order.patrolOrigin ? { ...order.patrolOrigin } : { x: ant.x, y: ant.y };
           ant.patrolTarget = dest;
           ant.targetPos = dest;
@@ -4315,6 +4999,8 @@ export class AntColonyEngine {
     ant.activeBuildId = null;
     ant.patrolOrigin = null;
     ant.patrolTarget = null;
+    ant.patrolWaypoints = null;
+    ant.patrolWaypointIndex = 0;
     ant.pathWaypoints = undefined;
     ant.pathIndex = 0;
     return false;
@@ -4325,7 +5011,17 @@ export class AntColonyEngine {
    */
   public handleRightClick(worldX: number, worldY: number, isShift?: boolean) {
     const selectedAnts = this.ants.filter((a) => a.selected);
-    if (selectedAnts.length === 0) return;
+    if (selectedAnts.length === 0) {
+      // StarCraft-style right-click patrol rally point when a unit production building is selected
+      if (
+        this.selectedBuilding &&
+        this.selectedBuilding.hp > 0 &&
+        isUnitProductionBuilding(this.selectedBuilding.type)
+      ) {
+        this.setBuildingRallyPoint(this.selectedBuilding.id, worldX, worldY);
+      }
+      return;
+    }
 
     sound.playCommand();
 
@@ -4694,6 +5390,12 @@ export class AntColonyEngine {
               linkedBuildingIds: this.selectedBuilding.linkedBuildingIds
                 ? [...this.selectedBuilding.linkedBuildingIds]
                 : undefined,
+              rallyPoint: this.selectedBuilding.rallyPoint
+                ? { ...this.selectedBuilding.rallyPoint }
+                : null,
+              patrolRallyPoints: this.selectedBuilding.patrolRallyPoints
+                ? this.selectedBuilding.patrolRallyPoints.map((pt) => ({ ...pt }))
+                : [],
               researchQueue: this.selectedBuilding.researchQueue
                 ? this.selectedBuilding.researchQueue.map((r) => ({ ...r }))
                 : [],
@@ -4729,6 +5431,9 @@ export class AntColonyEngine {
         controlGroups: this.getControlGroupCounts(),
         queenResearchQueue: this.queenResearchQueue.map((r) => ({ ...r })),
         supportLinkSourceId: this.supportLinkSourceId,
+        rallyPointSourceId: this.rallyPointSourceId,
+        rallyPlacementMode: this.rallyPlacementMode,
+        patrolDraftCount: this.patrolDraftPoints.length,
         storageDepotCount: this.getPlayerStorageDepotCount(true),
         harvesterCount: this.getPlayerHarvesterCount(true),
         harvesterBuiltCount: this.getPlayerHarvesterCount(false),
@@ -4940,6 +5645,87 @@ export class AntColonyEngine {
 
   private updateBuildings(dt: number) {
     for (const b of this.buildings) {
+      if (b.isConstructing) {
+        const dur = Math.max(0.01, b.constructionDuration || HARVESTER_CONSTRUCTION_DURATION);
+        b.constructionProgress = Math.min(1, (b.constructionProgress ?? 0) + dt / dur);
+        b.spawnTimer += dt;
+        if (b.spawnTimer >= 0.45) {
+          b.spawnTimer = 0;
+          this.spawnParticleBurst(b.worldX, b.worldY, '#fbbf24', 3);
+        }
+        if (b.constructionProgress >= 1) {
+          b.isConstructing = false;
+          b.constructionProgress = 1;
+          b.spawnTimer = 0;
+          sound.playUpgrade();
+          this.spawnParticleBurst(b.worldX, b.worldY, '#fbbf24', 18);
+          if (b.type === 'harvester' && b.spawnedUnitIds.length === 0) {
+            const dedicatedWorker = this.createAnt('worker', b.worldX, b.worldY + 18, {
+              assignedBuildingId: b.id,
+              isCloaked: false,
+              workerRole: 'forager',
+            });
+            this.ants.push(dedicatedWorker);
+            b.spawnedUnitIds.push(dedicatedWorker.id);
+            this.spawnParticleBurst(b.worldX, b.worldY + 14, '#34d399', 12);
+            this.updateColonyPopulation();
+          } else if (b.type === 'support_bastion' && b.spawnedUnitIds.length === 0) {
+            const supplier = this.createAnt('worker', b.worldX + 14, b.worldY + 8, {
+              assignedBuildingId: b.id,
+              workerRole: 'support_supplier',
+              team: b.team,
+            });
+            this.ants.push(supplier);
+            b.spawnedUnitIds.push(supplier.id);
+            this.spawnParticleBurst(b.worldX, b.worldY + 10, '#fbbf24', 14);
+            this.updateColonyPopulation();
+          } else if (b.type === 'storage_depot' && b.spawnedUnitIds.length === 0) {
+            const baseWorkers = calculateStorageDepotMaxWorkers(b);
+            for (let w = 0; w < baseWorkers; w++) {
+              const angle = (w * Math.PI * 2) / baseWorkers;
+              const carrier = this.createAnt(
+                'worker',
+                b.worldX + Math.cos(angle) * 16,
+                b.worldY + Math.sin(angle) * 16,
+                {
+                  assignedBuildingId: b.id,
+                  workerRole: 'storage_carrier',
+                  team: b.team,
+                }
+              );
+              this.ants.push(carrier);
+              b.spawnedUnitIds.push(carrier.id);
+            }
+            this.spawnParticleBurst(b.worldX, b.worldY, '#f59e0b', 18);
+            this.updateColonyPopulation();
+          } else if (b.type === 'soldier_chamber' && b.spawnedUnitIds.length === 0) {
+            const soldier = this.createAnt('soldier', b.worldX, b.worldY + 14, {
+              assignedBuildingId: b.id,
+              team: b.team,
+            });
+            this.ants.push(soldier);
+            b.spawnedUnitIds.push(soldier.id);
+            b.lastUnitHatchTime = performance.now() / 1000;
+            this.dispatchUnitToBuildingPatrolRally(soldier, b);
+            this.spawnParticleBurst(b.worldX, b.worldY + 10, '#f87171', 16);
+            this.updateColonyPopulation();
+          } else if (b.type === 'spitter_den' && b.spawnedUnitIds.length === 0) {
+            const spitter = this.createAnt('spitter', b.worldX, b.worldY + 14, {
+              assignedBuildingId: b.id,
+              team: b.team,
+            });
+            this.ants.push(spitter);
+            b.spawnedUnitIds.push(spitter.id);
+            b.lastUnitHatchTime = performance.now() / 1000;
+            this.dispatchUnitToBuildingPatrolRally(spitter, b);
+            this.spawnParticleBurst(b.worldX, b.worldY + 10, '#a3e635', 16);
+            this.updateColonyPopulation();
+          }
+          this.syncUIState();
+        }
+        continue;
+      }
+
       b.spawnTimer += dt;
 
       // Defense Nest: Maintains 2 guards by default (+1 per personal defenseGuardLevel, up to 5 at lvl 3).
@@ -4974,7 +5760,8 @@ export class AntColonyEngine {
           );
           this.ants.push(guard);
           b.spawnedUnitIds.push(guard.id);
-          this.spawnParticleBurst(guard.x, guard.y, '#c084fc', 8);
+          b.lastUnitHatchTime = performance.now() / 1000;
+          this.spawnParticleBurst(guard.x, guard.y, '#fbbf24', 10);
         }
       }
 
@@ -5180,12 +5967,16 @@ export class AntColonyEngine {
               b.turretAttackTimer = 0;
               sound.playAcidSpit();
               const angle = Math.atan2(closestEnemy.y - b.worldY, closestEnemy.x - b.worldX);
+              b.turretAimAngle = angle;
+              b.lastTurretAttackTime = performance.now() / 1000;
               const spineSpeed = 440;
               const spineLife = Math.max(0.85, (turretStats.range + 80) / spineSpeed);
+              const muzzleX = b.worldX + Math.cos(angle) * 20;
+              const muzzleY = b.worldY + Math.sin(angle) * 20;
               this.projectiles.push({
                 id: `proj_turret_${Date.now()}_${Math.random()}`,
-                x: b.worldX,
-                y: b.worldY,
+                x: muzzleX,
+                y: muzzleY,
                 vx: Math.cos(angle) * spineSpeed,
                 vy: Math.sin(angle) * spineSpeed,
                 speed: spineSpeed,
@@ -5195,7 +5986,8 @@ export class AntColonyEngine {
                 life: spineLife,
                 maxLife: spineLife,
               });
-              this.spawnParticleBurst(b.worldX, b.worldY, '#38bdf8', 4);
+              this.spawnParticleBurst(muzzleX, muzzleY, '#fbbf24', 5);
+              this.spawnParticleBurst(muzzleX, muzzleY, '#f59e0b', 3);
             }
           }
         }
@@ -5268,6 +6060,8 @@ export class AntColonyEngine {
                 );
                 this.ants.push(newUnit);
                 b.spawnedUnitIds.push(newUnit.id);
+                b.lastUnitHatchTime = performance.now() / 1000;
+                this.dispatchUnitToBuildingPatrolRally(newUnit, b);
                 this.updateColonyPopulation();
                 sound.playHatch();
                 const color =
@@ -5297,6 +6091,8 @@ export class AntColonyEngine {
             });
             this.ants.push(titan);
             b.spawnedUnitIds.push(titan.id);
+            b.lastUnitHatchTime = performance.now() / 1000;
+            this.dispatchUnitToBuildingPatrolRally(titan, b);
             this.updateColonyPopulation();
             this.stats.antsHatched++;
             sound.playHatch();
@@ -5483,6 +6279,33 @@ export class AntColonyEngine {
     }
   }
 
+  private triggerWorkerActionAnim(
+    ant: AntEntity,
+    kind: 'harvest' | 'deposit',
+    faceX: number,
+    faceY: number,
+    pauseDuration: number
+  ) {
+    const now = performance.now() / 1000;
+    if (kind === 'harvest') {
+      ant.lastHarvestTime = now;
+    } else {
+      ant.lastDepositTime = now;
+    }
+    const fdx = faceX - ant.x;
+    const fdy = faceY - ant.y;
+    if (Math.hypot(fdx, fdy) > 0.5) {
+      ant.angle = Math.atan2(fdy, fdx);
+    }
+    if (pauseDuration > 0) {
+      ant.workerActionTimer = pauseDuration;
+      ant.workerActionStartX = ant.x;
+      ant.workerActionStartY = ant.y;
+      ant.workerActionFaceX = faceX;
+      ant.workerActionFaceY = faceY;
+    }
+  }
+
   private updateAnts(dt: number) {
     const queen = this.ants.find((a) => a.caste === 'queen');
 
@@ -5506,13 +6329,45 @@ export class AntColonyEngine {
 
       const currentTile = this.getTileAtWorld(ant.x, ant.y);
       const isOnMucus = Boolean(currentTile && currentTile.hasMucus);
-      const speed = calculateAntSpeed(ant.caste, this.upgrades, isOnMucus);
+      const speed =
+        ant.caste === 'spitter' && ant.spitterForm === 'heavy'
+          ? calculateSpitterStats('heavy', this.upgrades).speed
+          : calculateAntSpeed(ant.caste, this.upgrades, isOnMucus);
       ant.speed = speed;
 
       // Global Passive Vitality Regeneration for ALL units
       const regenPerSec = calculateUnitRegenPerSec(ant.caste, this.upgrades);
       if (regenPerSec > 0 && ant.hp > 0 && ant.hp < ant.maxHp) {
         ant.hp = Math.min(ant.maxHp, ant.hp + regenPerSec * dt);
+      }
+
+      // Active Egg Cocoon Metamorphosis (Form 1 Spitter -> Form 2 Heavy Artillery Spitter)
+      if (ant.isMorphing) {
+        ant.vx = 0;
+        ant.vy = 0;
+        ant.state = 'idle';
+        ant.targetPos = null;
+        ant.targetEntityId = null;
+        ant.morphTimer = Math.max(0, (ant.morphTimer ?? 0) - dt);
+        if (ant.morphTimer <= 0) {
+          ant.isMorphing = false;
+          ant.morphTimer = 0;
+          ant.morphDuration = 0;
+          ant.spitterForm = 'heavy';
+          const heavyStats = calculateSpitterStats('heavy', this.upgrades);
+          ant.maxHp = heavyStats.maxHp;
+          ant.hp = Math.min(heavyStats.maxHp, ant.hp + HEAVY_SPITTER_HP_BONUS);
+          ant.damage = heavyStats.damage;
+          ant.range = heavyStats.range;
+          ant.attackCooldown = heavyStats.attackCooldown;
+          ant.speed = heavyStats.speed;
+          ant.lastMorphCompleteTime = performance.now() / 1000;
+          sound.playHatch();
+          this.spawnParticleBurst(ant.x, ant.y, '#bef264', 18);
+          this.spawnParticleBurst(ant.x, ant.y, '#facc15', 12);
+          this.syncUIState();
+        }
+        continue;
       }
 
       // Queen Active Construction Order: move straight to blueprint and build on arrival (never distracted by auto-aggro)
@@ -5588,9 +6443,11 @@ export class AntColonyEngine {
           const dist = Math.sqrt(dx * dx + dy * dy);
           ant.angle = Math.atan2(dy, dx);
           if (dist > ant.range) {
+            ant.state = 'moving';
             this.moveAntAvoidingWalls(ant, speed * dt);
             ant.legPhase += dt * 18;
           } else {
+            ant.state = 'attacking';
             const now = performance.now() / 1000;
             if (now - ant.lastAttackTime >= ant.attackCooldown) {
               ant.lastAttackTime = now;
@@ -5598,7 +6455,7 @@ export class AntColonyEngine {
               const guardDamage = Math.max(ant.damage, calculateAntDamage('temp_guard', this.upgrades));
               closestEnemy.hp -= Math.max(1, guardDamage - closestEnemy.armor);
               closestEnemy.hitFlashTimer = 0.08;
-              this.spawnParticleBurst(closestEnemy.x, closestEnemy.y, '#c084fc', 4);
+              this.spawnParticleBurst(closestEnemy.x, closestEnemy.y, '#facc15', 7);
             }
           }
         } else {
@@ -5616,6 +6473,34 @@ export class AntColonyEngine {
           }
         }
         continue;
+      }
+
+      // Active Resource Worker harvest/deposit animation pose pause: keeps worker facing
+      // the resource node or nest while scooping into her back satchel or pouring food out.
+      // Auto-cancels immediately on manual player commands or external repositioning (unit tests).
+      if (ant.caste === 'worker' && ant.workerActionTimer && ant.workerActionTimer > 0) {
+        const movedExternally =
+          ant.workerActionStartX !== undefined &&
+          ant.workerActionStartY !== undefined &&
+          Math.hypot(ant.x - ant.workerActionStartX, ant.y - ant.workerActionStartY) > 14;
+        const assignedNestDestroyed =
+          Boolean(ant.assignedBuildingId) &&
+          ant.workerRole !== 'storage_carrier' &&
+          ant.workerRole !== 'support_supplier' &&
+          !this.buildings.some((b) => b.id === ant.assignedBuildingId && b.hp > 0);
+        if (isPlayerManualControl || ant.hasManualOrder || movedExternally || assignedNestDestroyed) {
+          ant.workerActionTimer = 0;
+        } else {
+          ant.workerActionTimer = Math.max(0, ant.workerActionTimer - dt);
+          if (ant.workerActionFaceX !== undefined && ant.workerActionFaceY !== undefined) {
+            const fdx = ant.workerActionFaceX - ant.x;
+            const fdy = ant.workerActionFaceY - ant.y;
+            if (Math.hypot(fdx, fdy) > 0.5) {
+              ant.angle = Math.atan2(fdy, fdx);
+            }
+          }
+          continue;
+        }
       }
 
       // Storage Depot Carrier Worker: collects buffered food from Forager Nests and delivers it to its Storage Depot
@@ -5642,6 +6527,13 @@ export class AntColonyEngine {
                   ant.carryingAmount = 0;
                   ant.carryingType = null;
                 }
+                this.triggerWorkerActionAnim(
+                  ant,
+                  'deposit',
+                  homeDepot.worldX,
+                  homeDepot.worldY,
+                  ant.carryingAmount <= 0 ? 0.6 : 0
+                );
               }
               ant.pathWaypoints = undefined;
               ant.pathIndex = 0;
@@ -5676,6 +6568,7 @@ export class AntColonyEngine {
                   ant.carryingType = 'food';
                   ant.carryingAmount = take;
                   sound.playGather();
+                  this.triggerWorkerActionAnim(ant, 'harvest', bestHarvester.worldX, bestHarvester.worldY, 0.68);
                 }
                 ant.pathWaypoints = undefined;
                 ant.pathIndex = 0;
@@ -5731,6 +6624,15 @@ export class AntColonyEngine {
               if (ant.carryingAmount <= 0.01) {
                 ant.carryingAmount = 0;
                 ant.carryingType = null;
+              }
+              if (delivered > 0) {
+                this.triggerWorkerActionAnim(
+                  ant,
+                  'deposit',
+                  homeBastion.worldX,
+                  homeBastion.worldY,
+                  ant.carryingAmount <= 0 ? 0.6 : 0
+                );
               }
               ant.pathWaypoints = undefined;
               ant.pathIndex = 0;
@@ -5791,6 +6693,7 @@ export class AntColonyEngine {
                     ant.carryingType = 'food';
                     ant.carryingAmount = take;
                     sound.playGather();
+                    this.triggerWorkerActionAnim(ant, 'harvest', targetSource.worldX, targetSource.worldY, 0.68);
                   }
                 } else {
                   const take = Math.min(SUPPORT_SUPPLIER_CAPACITY, Math.floor(targetSource.localFood || 0), needed);
@@ -5799,6 +6702,7 @@ export class AntColonyEngine {
                     ant.carryingType = 'food';
                     ant.carryingAmount = take;
                     sound.playGather();
+                    this.triggerWorkerActionAnim(ant, 'harvest', targetSource.worldX, targetSource.worldY, 0.68);
                   }
                 }
                 ant.pathWaypoints = undefined;
@@ -5827,9 +6731,103 @@ export class AntColonyEngine {
       // When commanded manually by the player (e.g. Move / Disengage out of danger), obey player control first!
       if (ant.caste === 'worker' && ant.assignedBuildingId) {
         const homeBuilding = this.buildings.find((b) => b.id === ant.assignedBuildingId);
-        if (!homeBuilding || homeBuilding.mode === 'passive_siphon') {
-          // If building destroyed or in passive mode, worker is recalled
+        if (homeBuilding && homeBuilding.hp > 0 && homeBuilding.mode === 'passive_siphon') {
+          // Passive siphon mode recalls worker inside its building
           this.ants.splice(i, 1);
+          continue;
+        }
+
+        const homeDestroyed = !homeBuilding || homeBuilding.hp <= 0;
+        if (homeDestroyed) {
+          // Orphaned Forager Worker: deliver carried food to another alive Forager Nest and then die;
+          // if carrying no food OR no alive Forager Nest remains, die immediately even if carrying food.
+          const aliveFriendlyNests = this.buildings.filter(
+            (b) =>
+              b.type === 'harvester' &&
+              b.hp > 0 &&
+              (!ant.team || !b.team || b.team === ant.team)
+          );
+
+          if (ant.carryingAmount <= 0 || aliveFriendlyNests.length === 0) {
+            this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+            this.ants.splice(i, 1);
+            continue;
+          }
+
+          ant.isCloaked = false;
+          const depotActive = this.hasActiveStorageDepot(ant.team);
+          let targetNest = selectSmartForagerDepositTarget(ant, this.buildings, this.ants, depotActive);
+          if (!targetNest) {
+            let bestDist = Infinity;
+            for (const nest of aliveFriendlyNests) {
+              const d = Math.hypot(nest.worldX - ant.x, nest.worldY - ant.y);
+              if (d < bestDist) {
+                bestDist = d;
+                targetNest = nest;
+              }
+            }
+          }
+
+          if (!targetNest) {
+            this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+            this.ants.splice(i, 1);
+            continue;
+          }
+
+          if (ant.depositTargetBuildingId !== targetNest.id) {
+            ant.depositTargetBuildingId = targetNest.id;
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+          }
+
+          const targetPos = { x: targetNest.worldX, y: targetNest.worldY };
+          const nav = navigateUnitWithAvoidance(ant, targetPos, speed * dt, dt, this.mapTiles, targetNest.radius + 10);
+          if (nav.moved) {
+            ant.legPhase += dt * 14;
+          }
+          if (nav.arrived) {
+            if (depotActive) {
+              const cap =
+                targetNest.localFoodCapacity ||
+                getHarvesterLocalFoodCap(targetNest.harvesterProductionLevel || 0);
+              const room = Math.max(0, cap - (targetNest.localFood || 0));
+              const stored = Math.min(ant.carryingAmount, room);
+              if (stored > 0) {
+                targetNest.localFood = (targetNest.localFood || 0) + stored;
+                ant.carryingAmount = Math.max(0, ant.carryingAmount - stored);
+                sound.playGather();
+                this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
+              }
+              if (ant.carryingAmount > 0) {
+                const anotherOpenNest = aliveFriendlyNests.find((n) => {
+                  if (n.id === targetNest!.id) return false;
+                  const nCap = n.localFoodCapacity || getHarvesterLocalFoodCap(n.harvesterProductionLevel || 0);
+                  return nCap - (n.localFood || 0) > 0;
+                });
+                if (anotherOpenNest) {
+                  ant.depositTargetBuildingId = anotherOpenNest.id;
+                  ant.pathWaypoints = undefined;
+                  ant.pathIndex = 0;
+                  continue;
+                }
+                if (stored <= 0) {
+                  this.addColonyFood(ant.carryingAmount);
+                  sound.playGather();
+                  this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 6);
+                }
+              }
+            } else {
+              this.addColonyFood(ant.carryingAmount);
+              sound.playGather();
+              this.spawnParticleBurst(targetNest.worldX, targetNest.worldY, '#10b981', 8);
+            }
+            ant.carryingAmount = 0;
+            ant.carryingType = null;
+            ant.depositTargetBuildingId = undefined;
+            this.spawnParticleBurst(ant.x, ant.y, '#e11d48', 8);
+            this.ants.splice(i, 1);
+            this.updateColonyPopulation();
+          }
           continue;
         }
 
@@ -5871,9 +6869,11 @@ export class AntColonyEngine {
                     ant.carryingAmount = 0;
                     ant.carryingType = null;
                     ant.depositTargetBuildingId = undefined;
+                    this.triggerWorkerActionAnim(ant, 'deposit', targetNest.worldX, targetNest.worldY, 0.62);
                   } else {
                     // Partial deposit: keep exact remainder and immediately re-route to another open nest
                     ant.depositTargetBuildingId = undefined;
+                    this.triggerWorkerActionAnim(ant, 'deposit', targetNest.worldX, targetNest.worldY, 0);
                   }
                 } else {
                   // Target nest became full right before arrival: clear reservation to divert on next tick
@@ -5886,6 +6886,7 @@ export class AntColonyEngine {
                 ant.carryingAmount = 0;
                 ant.carryingType = null;
                 ant.depositTargetBuildingId = undefined;
+                this.triggerWorkerActionAnim(ant, 'deposit', targetNest.worldX, targetNest.worldY, 0.62);
               }
               ant.pathWaypoints = undefined;
               ant.pathIndex = 0;
@@ -5924,6 +6925,7 @@ export class AntColonyEngine {
                 ant.pathWaypoints = undefined;
                 ant.pathIndex = 0;
                 sound.playGather();
+                this.triggerWorkerActionAnim(ant, 'harvest', closestRes.x, closestRes.y, 0.74);
 
                 if (closestRes.amount <= 0) {
                   this.resources = this.resources.filter((r) => r.id !== closestRes!.id);
@@ -5962,6 +6964,7 @@ export class AntColonyEngine {
             ant.targetPos = null;
             ant.pathWaypoints = undefined;
             ant.pathIndex = 0;
+            this.triggerWorkerActionAnim(ant, 'deposit', targetPos.x, targetPos.y, 0.62);
           }
           continue;
         }
@@ -6056,6 +7059,7 @@ export class AntColonyEngine {
           const dy = tileCenterY - ant.y;
 
           if (!isWithinWallBreakReach(ant.x, ant.y, ant.radius, tile.x, tile.y, TILE_SIZE)) {
+            ant.state = 'moving';
             const distEdge = distanceToTileBox(ant.x, ant.y, tile.x, tile.y, TILE_SIZE);
             if (distEdge > TILE_SIZE * 0.85) {
               const approach = ant.targetPos || this.getClosestWallApproachPoint(ant, tile);
@@ -6075,8 +7079,42 @@ export class AntColonyEngine {
               // Final approach directly toward the closest point on the wall face or diagonal corner
               const cx = Math.max(tile.x, Math.min(ant.x, tile.x + TILE_SIZE));
               const cy = Math.max(tile.y, Math.min(ant.y, tile.y + TILE_SIZE));
-              ant.angle = Math.atan2(cy - ant.y, cx - ant.x);
-              this.moveAntAvoidingWalls(ant, speed * dt);
+              const angleToWall = Math.atan2(cy - ant.y, cx - ant.x);
+              ant.angle = angleToWall;
+              const step = speed * dt;
+              const candX = ant.x + Math.cos(angleToWall) * step;
+              const candY = ant.y + Math.sin(angleToWall) * step;
+              const minTargetDist = ant.caste === 'queen' ? 19 : ant.radius + 1;
+              const distToTarget = distanceToTileBox(candX, candY, tile.x, tile.y, TILE_SIZE);
+
+              // Check clearance against all OTHER blocked tiles so the unit closes right up to the target block face
+              let clearOfOtherWalls = distToTarget >= minTargetDist - 0.5;
+              if (clearOfOtherWalls) {
+                const checkR = ant.radius + 2;
+                const minCol = Math.max(0, Math.floor((candX - checkR) / TILE_SIZE));
+                const maxCol = Math.min(this.mapCols - 1, Math.floor((candX + checkR) / TILE_SIZE));
+                const minRow = Math.max(0, Math.floor((candY - checkR) / TILE_SIZE));
+                const maxRow = Math.min(this.mapRows - 1, Math.floor((candY + checkR) / TILE_SIZE));
+                for (let r = minRow; r <= maxRow && clearOfOtherWalls; r++) {
+                  for (let c = minCol; c <= maxCol; c++) {
+                    if (c === tile.col && r === tile.row) continue;
+                    const other = this.getTile(c, r);
+                    if (other && other.blocked) {
+                      if (distanceToTileBox(candX, candY, other.x, other.y, TILE_SIZE) < checkR) {
+                        clearOfOtherWalls = false;
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (clearOfOtherWalls) {
+                ant.x = candX;
+                ant.y = candY;
+              } else {
+                this.moveAntAvoidingWalls(ant, step);
+              }
               ant.legPhase += dt * 16;
             }
           } else {
@@ -6158,7 +7196,7 @@ export class AntColonyEngine {
             : isAttackOrPatrolMove
               ? Math.max(240, ant.range + 40)
               : ant.caste === 'spitter'
-                ? 220
+                ? Math.max(220, ant.range + 20)
                 : 170;
           for (const enemy of this.enemies) {
             const dx = enemy.x - ant.x;
@@ -6203,6 +7241,7 @@ export class AntColonyEngine {
             // Hold Position units NEVER break formation to chase enemies out of weapon range
             ant.vx = 0;
             ant.vy = 0;
+            ant.state = 'idle';
           } else {
             const nav = navigateUnitWithAvoidance(
               ant,
@@ -6212,11 +7251,13 @@ export class AntColonyEngine {
               this.mapTiles,
               Math.max(12, ant.range * 0.8)
             );
+            ant.state = 'moving';
             if (nav.moved) {
               ant.legPhase += dt * 18;
             }
           }
         } else {
+          ant.state = 'attacking';
           const now = performance.now() / 1000;
           if (now - ant.lastAttackTime >= ant.attackCooldown) {
             ant.lastAttackTime = now;
@@ -6226,22 +7267,38 @@ export class AntColonyEngine {
 
             if (ant.caste === 'spitter') {
               sound.playAcidSpit();
-              const spitterSpeed = 360;
-              const spitterLife = Math.max(0.75, (ant.range + 70) / spitterSpeed);
+              const isHeavy = ant.spitterForm === 'heavy';
+              const spitterStats = calculateSpitterStats(
+                isHeavy ? 'heavy' : 'base',
+                this.upgrades
+              );
+              const spitterSpeed = isHeavy ? 320 : 370;
+              const spitterLife = Math.max(0.85, (ant.range + 80) / spitterSpeed);
+              const muzzleDist = isHeavy ? 14 : 10;
+              const spawnX = ant.x + Math.cos(ant.angle) * muzzleDist;
+              const spawnY = ant.y + Math.sin(ant.angle) * muzzleDist;
               this.projectiles.push({
                 id: `proj_${Date.now()}_${Math.random()}`,
-                x: ant.x,
-                y: ant.y,
+                x: spawnX,
+                y: spawnY,
                 vx: Math.cos(ant.angle) * spitterSpeed,
                 vy: Math.sin(ant.angle) * spitterSpeed,
                 speed: spitterSpeed,
-                damage: dmg,
+                damage: spitterStats.damage,
                 isFriendly: ant.team === this.playerTeam,
-                type: isFireMode ? 'fire' : 'acid',
+                type: isFireMode ? 'fire' : isHeavy ? 'acid_heavy' : 'acid',
                 life: spitterLife,
                 maxLife: spitterLife,
               });
-              this.spawnParticleBurst(ant.x, ant.y, isFireMode ? '#f97316' : '#a3e635', 6);
+              this.spawnParticleBurst(
+                spawnX,
+                spawnY,
+                isFireMode ? '#f97316' : '#a3e635',
+                isHeavy ? 10 : 6
+              );
+              if (isHeavy && !isFireMode) {
+                this.spawnParticleBurst(spawnX, spawnY, '#facc15', 6);
+              }
             } else if (ant.caste === 'titan' && isFireMode) {
               // TITAN CRACHEUR PYROMANE (Fire Queen Ranged Titan — balanced single scaling)
               sound.playAcidSpit();
@@ -6294,14 +7351,33 @@ export class AntColonyEngine {
         continue;
       }
 
+      // No combat target in range: clear lingering 'attacking' state when idle
+      if (ant.state === 'attacking' && !ant.targetPos) {
+        ant.state = 'idle';
+      }
+
       // Moving to target position with dynamic A* pathfinding and obstacle avoidance
       if (ant.targetPos) {
         const nav = navigateUnitWithAvoidance(ant, ant.targetPos, speed * dt, dt, this.mapTiles, 10);
         if (nav.moved) {
+          ant.state = 'moving';
           ant.legPhase += dt * 14;
         }
         if (nav.arrived) {
-          // StarCraft II Patrol loop: swap origin & destination seamlessly on arrival!
+          // Multi-point Patrol loop (A -> B -> C -> D -> A)
+          if (ant.commandMode === 'patrol' && ant.patrolWaypoints && ant.patrolWaypoints.length >= 2) {
+            const nextIdx = ((ant.patrolWaypointIndex ?? 0) + 1) % ant.patrolWaypoints.length;
+            ant.patrolWaypointIndex = nextIdx;
+            const nextPt = ant.patrolWaypoints[nextIdx];
+            ant.patrolTarget = { ...nextPt };
+            ant.targetPos = { ...nextPt };
+            ant.pathWaypoints = undefined;
+            ant.pathIndex = 0;
+            ant.state = 'moving';
+            continue;
+          }
+
+          // StarCraft II 2-point Patrol loop: swap origin & destination seamlessly on arrival!
           if (ant.commandMode === 'patrol' && ant.patrolOrigin && ant.patrolTarget) {
             const prevOrigin = ant.patrolOrigin;
             ant.patrolOrigin = ant.patrolTarget;
@@ -6341,6 +7417,13 @@ export class AntColonyEngine {
                     ant.carryingType = null;
                     ant.depositTargetBuildingId = undefined;
                   }
+                  this.triggerWorkerActionAnim(
+                    ant,
+                    'deposit',
+                    nearestNest.worldX,
+                    nearestNest.worldY,
+                    ant.carryingAmount <= 0 ? 0.62 : 0
+                  );
                 }
               } else {
                 this.addColonyFood(ant.carryingAmount);
@@ -6349,6 +7432,9 @@ export class AntColonyEngine {
                 ant.carryingAmount = 0;
                 ant.carryingType = null;
                 ant.depositTargetBuildingId = undefined;
+                const faceX = isNearNest && nearestNest ? nearestNest.worldX : queen ? queen.x : ant.x;
+                const faceY = isNearNest && nearestNest ? nearestNest.worldY : queen ? queen.y : ant.y;
+                this.triggerWorkerActionAnim(ant, 'deposit', faceX, faceY, 0.62);
               }
             }
           }
@@ -6366,6 +7452,7 @@ export class AntColonyEngine {
               ant.carryingType = 'food';
               ant.carryingAmount = calculateWorkerHarvestYield(harvestAmt, this.upgrades) * prodMult;
               sound.playGather();
+              this.triggerWorkerActionAnim(ant, 'harvest', res.x, res.y, 0.74);
               if (res.amount <= 0) {
                 this.resources = this.resources.filter((r) => r.id !== res.id);
               }
@@ -6698,11 +7785,34 @@ export class AntColonyEngine {
                   }
                 }
               });
+            } else if (p.type === 'acid_heavy') {
+              // Heavy Artillery Spitter dorsal mortar splash blast (62px @ 45%)
+              this.cameraShake = 2.5;
+              this.spawnParticleBurst(enemy.x, enemy.y, '#bef264', 14);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#facc15', 9);
+              this.enemies.forEach((other) => {
+                if (other.id !== enemy.id) {
+                  const odx = other.x - enemy.x;
+                  const ody = other.y - enemy.y;
+                  if (odx * odx + ody * ody < HEAVY_SPITTER_SPLASH_RADIUS * HEAVY_SPITTER_SPLASH_RADIUS) {
+                    const splashDmg = calculateProjectileDamageAfterArmor(
+                      Math.round(p.damage * HEAVY_SPITTER_SPLASH_RATIO),
+                      other.armor || 0
+                    );
+                    other.hp -= splashDmg;
+                    other.hitFlashTimer = 0.08;
+                  }
+                }
+              });
             } else if (p.type === 'fire') {
               this.spawnParticleBurst(enemy.x, enemy.y, '#f97316', 8);
               this.spawnParticleBurst(enemy.x, enemy.y, '#fbbf24', 5);
+            } else if (p.type === 'spine') {
+              this.spawnParticleBurst(enemy.x, enemy.y, '#fbbf24', 7);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#ea580c', 4);
             } else {
-              this.spawnParticleBurst(enemy.x, enemy.y, p.type === 'spine' ? '#38bdf8' : '#84cc16', 6);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#a3e635', 7);
+              this.spawnParticleBurst(enemy.x, enemy.y, '#fde047', 4);
             }
             break;
           }
@@ -6957,6 +8067,7 @@ export class AntColonyEngine {
     ctx.save();
 
     // 0.5. Support Bastion Shield Link Beams & Adjacent Link-Mode Highlights
+    const nowSec = Date.now() / 1000;
     const pulseT = 0.5 + 0.5 * Math.sin(Date.now() / 220);
     for (const sb of this.buildings) {
       if (sb.type !== 'support_bastion' || sb.hp <= 0) continue;
@@ -6967,10 +8078,12 @@ export class AntColonyEngine {
       const linkedIds = sb.linkedBuildingIds || [];
       if (linkedIds.length === 0 && this.supportLinkSourceId !== sb.id) continue;
 
-      const hasFuel = (sb.internalFood || 0) > 0;
+      const hasFuel = !sb.isConstructing && (sb.internalFood || 0) > 0;
       const sbPos = tr.worldToScreen(sb.worldX, sb.worldY, 26);
 
-      if (sbPos.visible) {
+      // In 3D Cinéma, physical 3D Viscous Armored Bio-Links render the connections directly in world space.
+      // Only draw crisp tactical selection rings when the Support Bastion or a linked target is selected/linking.
+      if (isFocused && sbPos.visible) {
         for (const targetId of linkedIds) {
           const tb = this.buildings.find((b) => b.id === targetId && b.hp > 0);
           if (!tb) continue;
@@ -6979,23 +8092,12 @@ export class AntColonyEngine {
 
           ctx.save();
           ctx.beginPath();
-          ctx.moveTo(sbPos.x, sbPos.y);
-          ctx.lineTo(tbPos.x, tbPos.y);
-          ctx.strokeStyle = hasFuel
-            ? isFocused
-              ? 'rgba(34, 211, 238, 0.92)'
-              : 'rgba(34, 211, 238, 0.42)'
-            : 'rgba(244, 63, 94, 0.78)';
-          ctx.lineWidth = isFocused ? 2.6 : 1.5;
-          if (!hasFuel) ctx.setLineDash([6, 4]);
+          ctx.arc(tbPos.x, tbPos.y, 18 + pulseT * 2.5, 0, Math.PI * 2);
+          ctx.strokeStyle = hasFuel ? 'rgba(251, 191, 36, 0.78)' : 'rgba(148, 163, 184, 0.62)';
+          ctx.lineWidth = 1.8;
+          if (!hasFuel) ctx.setLineDash([5, 4]);
           ctx.stroke();
           ctx.setLineDash([]);
-
-          ctx.beginPath();
-          ctx.arc(tbPos.x, tbPos.y, isFocused ? 18 + pulseT * 3 : 13, 0, Math.PI * 2);
-          ctx.strokeStyle = hasFuel ? 'rgba(56, 189, 248, 0.7)' : 'rgba(244, 63, 94, 0.6)';
-          ctx.lineWidth = 1.5;
-          ctx.stroke();
           ctx.restore();
         }
       }
@@ -7012,14 +8114,252 @@ export class AntColonyEngine {
           ctx.save();
           ctx.beginPath();
           ctx.arc(cp.x, cp.y, 24 + pulseT * 4, 0, Math.PI * 2);
-          ctx.strokeStyle = alreadyLinked ? '#34d399' : '#22d3ee';
+          ctx.strokeStyle = alreadyLinked ? '#fbbf24' : '#38bdf8';
           ctx.lineWidth = 2.4;
           ctx.setLineDash(alreadyLinked ? [] : [5, 4]);
           ctx.stroke();
           ctx.setLineDash([]);
-          ctx.fillStyle = alreadyLinked ? 'rgba(16, 185, 129, 0.16)' : 'rgba(34, 211, 238, 0.14)';
+          ctx.fillStyle = alreadyLinked ? 'rgba(251, 191, 36, 0.16)' : 'rgba(56, 189, 248, 0.14)';
           ctx.fill();
           ctx.restore();
+        }
+      }
+    }
+
+    // 0c. Classic Rally Point (Amber/Gold) & Multi-Point Patrol Route (Sky-Blue A -> B -> C -> D -> A)
+    for (const b of this.buildings) {
+      if (b.hp <= 0 || !isUnitProductionBuilding(b.type)) continue;
+      const isSelected = this.selectedBuilding?.id === b.id;
+      const isPlacing = this.rallyPointSourceId === b.id;
+      if (!isSelected && !isPlacing) continue;
+
+      const startPt = tr.worldToScreen(b.worldX, b.worldY, 16);
+      if (!startPt.visible) continue;
+
+      const drawAnimatedVector = (
+        fromPt: { x: number; y: number },
+        toPt: { x: number; y: number },
+        strokeColor: string,
+        chevronColor: string,
+        lineWidth: number,
+        dash: number[] = [8, 6]
+      ) => {
+        const dx = toPt.x - fromPt.x;
+        const dy = toPt.y - fromPt.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 6) return;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(fromPt.x, fromPt.y);
+        ctx.lineTo(toPt.x, toPt.y);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = lineWidth;
+        ctx.setLineDash(dash);
+        ctx.lineDashOffset = -nowSec * 36;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const angle = Math.atan2(dy, dx);
+        const chevronCount = Math.max(1, Math.min(4, Math.floor(dist / 78)));
+        for (let i = 0; i < chevronCount; i++) {
+          const frac = (i / chevronCount + nowSec * 0.45) % 1;
+          const cx = fromPt.x + dx * frac;
+          const cy = fromPt.y + dy * frac;
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(angle);
+          ctx.beginPath();
+          ctx.moveTo(-5, -4);
+          ctx.lineTo(2, 0);
+          ctx.lineTo(-5, 4);
+          ctx.strokeStyle = chevronColor;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.restore();
+      };
+
+      const drawClassicRallyFlag = (destWorldX: number, destWorldY: number, isPreview: boolean) => {
+        const endPt = tr.worldToScreen(destWorldX, destWorldY, 6);
+        if (!endPt.visible) return;
+
+        drawAnimatedVector(
+          startPt,
+          endPt,
+          isPreview ? 'rgba(251, 191, 36, 0.55)' : 'rgba(251, 191, 36, 0.92)',
+          isPreview ? 'rgba(254, 243, 199, 0.65)' : '#fef3c7',
+          isPreview ? 2 : 2.6
+        );
+
+        ctx.save();
+        const ringR = 11 + pulseT * 4;
+        ctx.beginPath();
+        ctx.arc(endPt.x, endPt.y, ringR, 0, Math.PI * 2);
+        ctx.fillStyle = isPreview ? 'rgba(245, 158, 11, 0.14)' : 'rgba(245, 158, 11, 0.24)';
+        ctx.fill();
+        ctx.strokeStyle = isPreview ? 'rgba(252, 211, 77, 0.7)' : '#fbbf24';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        const poleTopY = endPt.y - 22;
+        ctx.beginPath();
+        ctx.moveTo(endPt.x, endPt.y);
+        ctx.lineTo(endPt.x, poleTopY);
+        ctx.strokeStyle = '#fef3c7';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(endPt.x, poleTopY);
+        ctx.lineTo(endPt.x + 14, poleTopY + 4.5);
+        ctx.lineTo(endPt.x, poleTopY + 9.5);
+        ctx.closePath();
+        ctx.fillStyle = isPreview ? 'rgba(245, 158, 11, 0.7)' : '#f59e0b';
+        ctx.fill();
+        ctx.strokeStyle = '#fef3c7';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      const drawWaypointBadge = (
+        pt: { x: number; y: number },
+        letter: string,
+        isPreview: boolean,
+        isIncompleteFirst: boolean
+      ) => {
+        ctx.save();
+        const ringR = 12 + pulseT * 3.5;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, ringR, 0, Math.PI * 2);
+        ctx.fillStyle = isPreview
+          ? 'rgba(56, 189, 248, 0.14)'
+          : isIncompleteFirst
+            ? 'rgba(125, 211, 252, 0.22)'
+            : 'rgba(14, 165, 233, 0.28)';
+        ctx.fill();
+        ctx.strokeStyle = isPreview ? 'rgba(125, 211, 252, 0.75)' : '#38bdf8';
+        ctx.lineWidth = 2.2;
+        if (isIncompleteFirst || isPreview) ctx.setLineDash([4, 3]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Dark obsidian letter badge (A, B, C, D...)
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y - 19, 9.5, 0, Math.PI * 2);
+        ctx.fillStyle = isPreview ? 'rgba(15, 23, 42, 0.78)' : 'rgba(12, 18, 32, 0.94)';
+        ctx.fill();
+        ctx.strokeStyle = isPreview ? 'rgba(125, 211, 252, 0.8)' : '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.font = 'bold 11px monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#e0f2fe';
+        ctx.fillText(letter, pt.x, pt.y - 18.5);
+        ctx.restore();
+      };
+
+      // A. Draw Multi-Point Patrol Route (live draft if placing patrol, else committed patrolRallyPoints >= 2)
+      const activePatrolPts: Vector2D[] =
+        isPlacing && this.rallyPlacementMode === 'patrol' && this.patrolDraftPoints.length > 0
+          ? this.patrolDraftPoints
+          : b.patrolRallyPoints && b.patrolRallyPoints.length >= 2
+            ? b.patrolRallyPoints
+            : [];
+
+      if (activePatrolPts.length > 0) {
+        const screenPts = activePatrolPts.map((wp) => tr.worldToScreen(wp.x, wp.y, 6));
+
+        // Subtle approach connector from building to Point A (not part of the patrol loop)
+        if (screenPts[0]?.visible) {
+          drawAnimatedVector(
+            startPt,
+            screenPts[0],
+            'rgba(125, 211, 252, 0.42)',
+            'rgba(186, 230, 253, 0.55)',
+            1.7,
+            [4, 6]
+          );
+        }
+
+        // Bold patrol segments A -> B -> C -> D
+        for (let i = 0; i < screenPts.length - 1; i++) {
+          const p0 = screenPts[i];
+          const p1 = screenPts[i + 1];
+          if (p0.visible && p1.visible) {
+            drawAnimatedVector(p0, p1, 'rgba(56, 189, 248, 0.94)', '#e0f2fe', 2.7, [8, 6]);
+          }
+        }
+
+        // Loop closure segment Last -> A when >= 2 points (shows continuous circuit)
+        if (screenPts.length >= 2) {
+          const pLast = screenPts[screenPts.length - 1];
+          const pFirst = screenPts[0];
+          if (pLast.visible && pFirst.visible) {
+            drawAnimatedVector(
+              pLast,
+              pFirst,
+              'rgba(56, 189, 248, 0.62)',
+              'rgba(224, 242, 254, 0.85)',
+              2.0,
+              [5, 6]
+            );
+          }
+        }
+
+        // Waypoint rings + A, B, C, D... badges
+        for (let i = 0; i < screenPts.length; i++) {
+          const sp = screenPts[i];
+          if (!sp.visible) continue;
+          const letter = String.fromCharCode(65 + i);
+          drawWaypointBadge(sp, letter, false, screenPts.length === 1);
+        }
+      } else if (b.rallyPoint && !(isPlacing && this.rallyPlacementMode === 'patrol')) {
+        // B. Draw Classic Single Rally Point (amber/gold)
+        drawClassicRallyFlag(b.rallyPoint.x, b.rallyPoint.y, false);
+      }
+
+      // C. Live cursor preview while actively placing on PC (skip if cursor sits on top of last placed point, e.g. right after click/touch tap)
+      if (isPlacing && this.mouseX > 0 && this.mouseY > 0) {
+        const hoverWorld = this.screenToWorld(this.mouseX, this.mouseY);
+        if (this.rallyPlacementMode === 'patrol') {
+          if (this.patrolDraftPoints.length < 8) {
+            const hoverPt = tr.worldToScreen(hoverWorld.x, hoverWorld.y, 6);
+            if (hoverPt.visible) {
+              const anchorPt =
+                this.patrolDraftPoints.length > 0
+                  ? tr.worldToScreen(
+                      this.patrolDraftPoints[this.patrolDraftPoints.length - 1].x,
+                      this.patrolDraftPoints[this.patrolDraftPoints.length - 1].y,
+                      6
+                    )
+                  : startPt;
+              const distFromLast =
+                this.patrolDraftPoints.length > 0 && anchorPt.visible
+                  ? Math.hypot(hoverPt.x - anchorPt.x, hoverPt.y - anchorPt.y)
+                  : Infinity;
+              if (distFromLast > 28) {
+                if (anchorPt.visible) {
+                  drawAnimatedVector(
+                    anchorPt,
+                    hoverPt,
+                    'rgba(56, 189, 248, 0.55)',
+                    'rgba(186, 230, 253, 0.7)',
+                    2.0,
+                    [6, 5]
+                  );
+                }
+                const nextLetter = String.fromCharCode(65 + this.patrolDraftPoints.length);
+                drawWaypointBadge(hoverPt, nextLetter, true, false);
+              }
+            }
+          }
+        } else {
+          drawClassicRallyFlag(hoverWorld.x, hoverWorld.y, true);
         }
       }
     }
@@ -7032,7 +8372,7 @@ export class AntColonyEngine {
       const showSupportBar = b.type === 'support_bastion' && (isSelected || (b.linkedBuildingIds?.length || 0) > 0);
       const showHarvesterBuffer =
         b.type === 'harvester' && this.hasActiveStorageDepot(b.team) && (b.localFood || 0) >= 1 && isSelected;
-      if (!isSelected && !isDamaged && !b.isProducingTitan && !showSupportBar && !showHarvesterBuffer) continue;
+      if (!isSelected && !isDamaged && !b.isProducingTitan && !b.isConstructing && !showSupportBar && !showHarvesterBuffer) continue;
 
       const sp = tr.worldToScreen(b.worldX, b.worldY, b.type === 'titan_chamber' ? 68 : 42);
       if (!sp.visible || sp.x < -80 || sp.x > cw + 80 || sp.y < -40 || sp.y > ch + 40) continue;
@@ -7048,7 +8388,13 @@ export class AntColonyEngine {
       ctx.fillStyle = ratio > 0.5 ? '#22c55e' : ratio > 0.25 ? '#f59e0b' : '#ef4444';
       ctx.fillRect(bx, by, barW * ratio, barH);
 
-      if (b.isProducingTitan && b.titanProductionDuration) {
+      if (b.isConstructing) {
+        const prog = Math.max(0, Math.min(1, b.constructionProgress ?? 0));
+        ctx.fillStyle = 'rgba(10, 8, 7, 0.88)';
+        ctx.fillRect(bx - 1, by + barH + 3, barW + 2, 5);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(bx, by + barH + 4, barW * prog, 3);
+      } else if (b.isProducingTitan && b.titanProductionDuration) {
         const prog = Math.max(
           0,
           Math.min(1, 1 - (b.titanProductionTimer || 0) / b.titanProductionDuration)

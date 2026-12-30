@@ -14,6 +14,7 @@
 
 import Peer, { DataConnection } from 'peerjs';
 import { QueenType } from './types';
+import { hashRoomPassword } from '../firebase/socialUtils';
 
 export type GameMode = 'waves' | 'pvp' | 'ctf';
 export type ConnectionQuality = 'excellent' | 'good' | 'fair' | 'poor' | 'offline';
@@ -73,6 +74,8 @@ export interface RoomData {
   players: LobbyPlayer[];
   chat: ChatMessage[];
   createdAt: number;
+  hasPassword?: boolean;
+  passwordHash?: string;
   ctfState?: {
     flagCarrierId: string | null;
     flagCarrierTeam: string | null;
@@ -89,6 +92,10 @@ export interface RoomSummary {
   maxPlayers: number;
   mode: GameMode;
   status: 'lobby' | 'playing' | 'ended';
+  hasPassword?: boolean;
+  passwordHash?: string;
+  hostUid?: string;
+  source?: 'firebase' | 'ws';
 }
 
 export interface NetworkStats {
@@ -288,7 +295,8 @@ export class MultiplayerClient {
   public reconnectAttempt: number = 0;
 
   private reconnectToken: string;
-  private lastJoinInfo: { roomCode: string; pseudo: string } | null = null;
+  private hostRoomPasswordRaw: string = '';
+  private lastJoinInfo: { roomCode: string; pseudo: string; passwordHash?: string } | null = null;
   private wsReconnectTimer: any = null;
   private p2pReconnectTimer: any = null;
   private wsFallbackTimer: any = null;
@@ -575,11 +583,16 @@ export class MultiplayerClient {
     roomName?: string,
     mode: GameMode = 'waves',
     waveLimit = 10,
-    flagScoreLimit = 3
+    flagScoreLimit = 3,
+    password = ''
   ) {
     const roomId = generateShortRoomCode();
     const playerId = `p_host_${Date.now()}`;
     const cleanPseudo = pseudo.trim().slice(0, 16) || 'Hôte Fourmi';
+    const trimmedPassword = String(password || '').trim().slice(0, 32);
+    const passwordHash = trimmedPassword ? await hashRoomPassword(roomId, trimmedPassword) : '';
+    const hasPassword = passwordHash.length === 64;
+    this.hostRoomPasswordRaw = trimmedPassword;
 
     this.myPlayerId = playerId;
     this.isHostRole = true;
@@ -618,11 +631,15 @@ export class MultiplayerClient {
       config,
       status: 'lobby',
       players: [hostPlayer],
+      hasPassword,
+      passwordHash,
       chat: [
         {
           id: `msg_sys_${Date.now()}`,
           sender: 'Système P2P',
-          text: `Salon ouvert ! Code : ${roomId}. Partagez ce code à vos amis (2 joueurs minimum pour lancer).`,
+          text: hasPassword
+            ? `Salon protégé par mot de passe ouvert ! Code : ${roomId}. Partagez le code ou invitez vos amis.`
+            : `Salon ouvert ! Code : ${roomId}. Partagez ce code à vos amis (2 joueurs minimum pour lancer).`,
           time: Date.now(),
           system: true,
         },
@@ -721,6 +738,15 @@ export class MultiplayerClient {
           this.hostCollisionRetries++;
           const freshCode = generateShortRoomCode();
           this.currentRoom.id = freshCode;
+          if (this.hostRoomPasswordRaw) {
+            void hashRoomPassword(freshCode, this.hostRoomPasswordRaw).then((nextHash) => {
+              if (this.currentRoom && this.currentRoom.id === freshCode) {
+                this.currentRoom.passwordHash = nextHash;
+                this.currentRoom.hasPassword = nextHash.length === 64;
+                this.emit('room_updated', { ...this.currentRoom });
+              }
+            });
+          }
           this.currentRoom.chat.push({
             id: `msg_sys_${Date.now()}`,
             sender: 'Système P2P',
@@ -910,6 +936,17 @@ export class MultiplayerClient {
           return;
         }
 
+        if (this.currentRoom.hasPassword && this.currentRoom.passwordHash) {
+          const suppliedHash = typeof payload?.passwordHash === 'string' ? payload.passwordHash : '';
+          if (suppliedHash !== this.currentRoom.passwordHash) {
+            conn.send({
+              type: 'ERROR',
+              payload: { message: 'Mot de passe du salon requis ou incorrect.' },
+            });
+            return;
+          }
+        }
+
         if (this.currentRoom.status === 'playing') {
           conn.send({
             type: 'ERROR',
@@ -1096,7 +1133,8 @@ export class MultiplayerClient {
     roomCode: string,
     pseudo: string,
     isAutoReconnect: boolean = false,
-    useForcedRelay: boolean = false
+    useForcedRelay: boolean = false,
+    passwordAuth?: { password?: string; passwordHash?: string }
   ) {
     const cleanCode = normalizeRoomCode(roomCode);
     if (!cleanCode) {
@@ -1104,12 +1142,21 @@ export class MultiplayerClient {
       return;
     }
 
+    const resolvedPasswordHash =
+      passwordAuth?.passwordHash && /^[a-f0-9]{64}$/.test(passwordAuth.passwordHash)
+        ? passwordAuth.passwordHash
+        : passwordAuth?.password
+        ? await hashRoomPassword(cleanCode, passwordAuth.password)
+        : isAutoReconnect
+        ? this.lastJoinInfo?.passwordHash || ''
+        : '';
+
     const cleanPseudo = pseudo.trim().slice(0, 16) || 'Fourmi';
     const targetPeerId = formatP2PPeerId(cleanCode);
     const guestPeerId = `ant-guest-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     this.myPlayerId = guestPeerId;
     this.isHostRole = false;
-    this.lastJoinInfo = { roomCode: cleanCode, pseudo: cleanPseudo };
+    this.lastJoinInfo = { roomCode: cleanCode, pseudo: cleanPseudo, passwordHash: resolvedPasswordHash };
     this.forceTurnRelay = useForcedRelay;
 
     if (!isAutoReconnect) {
@@ -1200,7 +1247,11 @@ export class MultiplayerClient {
 
             conn.send({
               type: 'JOIN_REQUEST',
-              payload: { pseudo: cleanPseudo, reconnectToken: this.reconnectToken },
+              payload: {
+                pseudo: cleanPseudo,
+                reconnectToken: this.reconnectToken,
+                passwordHash: resolvedPasswordHash,
+              },
               msgId: this.createMsgId(),
             });
             if (this.currentRoom?.status === 'playing') {
@@ -1371,9 +1422,18 @@ export class MultiplayerClient {
         this.emit('rooms_updated', payload);
         break;
 
-      case 'ROOM_JOINED':
+      case 'ROOM_JOINED': {
         this.myPlayerId = payload.playerId || this.myPlayerId;
-        this.currentRoom = payload.room;
+        const incomingRoom = payload.room;
+        if (source === 'ws' && this.isHostRole && this.currentRoom && incomingRoom) {
+          this.currentRoom = {
+            ...incomingRoom,
+            hasPassword: this.currentRoom.hasPassword,
+            passwordHash: this.currentRoom.passwordHash,
+          };
+        } else {
+          this.currentRoom = incomingRoom;
+        }
         if (source === 'webrtc') {
           this.p2pConnected = true;
           this.transportType = 'webrtc';
@@ -1382,21 +1442,32 @@ export class MultiplayerClient {
           this.transportType = 'websocket';
           this.connectionPhase = 'connected';
         }
-        if (canUseSameOriginWsRelay() && payload?.room?.id) {
+        if (canUseSameOriginWsRelay() && this.currentRoom?.id) {
           try {
             const url = new URL(window.location.href);
-            url.searchParams.set('room', payload.room.id);
+            url.searchParams.set('room', this.currentRoom.id);
             window.history.replaceState({}, '', url.toString());
           } catch {}
         }
-        this.emit('room_joined', payload);
+        this.emit('room_joined', { ...payload, room: this.currentRoom });
         this.emitNetworkStats();
         break;
+      }
 
-      case 'ROOM_UPDATED':
-        this.currentRoom = payload.room;
-        this.emit('room_updated', payload.room);
+      case 'ROOM_UPDATED': {
+        const incomingRoom = payload.room;
+        if (source === 'ws' && this.isHostRole && this.currentRoom && incomingRoom) {
+          this.currentRoom = {
+            ...incomingRoom,
+            hasPassword: this.currentRoom.hasPassword,
+            passwordHash: this.currentRoom.passwordHash,
+          };
+        } else {
+          this.currentRoom = incomingRoom;
+        }
+        this.emit('room_updated', this.currentRoom);
         break;
+      }
 
       case 'CHAT_MESSAGE':
         if (this.currentRoom) {
@@ -1670,7 +1741,32 @@ export class MultiplayerClient {
     this.sendCtfEvent(event);
   }
 
+  public async setRoomPassword(password: string) {
+    if (!this.isHostRole || !this.currentRoom) return;
+    const trimmed = String(password || '').trim().slice(0, 32);
+    this.hostRoomPasswordRaw = trimmed;
+    const nextHash = trimmed ? await hashRoomPassword(this.currentRoom.id, trimmed) : '';
+    this.currentRoom.passwordHash = nextHash;
+    this.currentRoom.hasPassword = nextHash.length === 64;
+    this.currentRoom.chat.push({
+      id: `msg_sys_${Date.now()}`,
+      sender: 'Système P2P',
+      text: this.currentRoom.hasPassword
+        ? 'Mot de passe du salon mis à jour.'
+        : 'Mot de passe du salon retiré (salon ouvert).',
+      time: Date.now(),
+      system: true,
+    });
+    this.broadcastP2P({
+      type: 'ROOM_UPDATED',
+      payload: { room: this.currentRoom },
+      msgId: this.createMsgId(),
+    });
+    this.emit('room_updated', { ...this.currentRoom });
+  }
+
   public leaveRoom() {
+    this.hostRoomPasswordRaw = '';
     this.lastJoinInfo = null;
     this.reconnectAttempt = 0;
     this.pendingMessages = [];

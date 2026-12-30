@@ -1,0 +1,475 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private user account metadata including email (owner-only access, PII isolated).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified account email address (PII, never exposed publicly)."
+        },
+        "pseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Public player display nickname."
+        },
+        "friendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Unique shareable friend code (e.g. ANT-7K9P)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of account creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "email", "pseudo", "friendCode", "createdAt", "updatedAt"]
+    },
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Non-PII presence and current multiplayer room card readable by owner and confirmed friends.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID."
+        },
+        "pseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Public nickname."
+        },
+        "friendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Unique shareable friend code."
+        },
+        "presence": {
+          "type": "string",
+          "enum": ["online", "in_lobby", "in_game", "offline"],
+          "description": "Current live presence status."
+        },
+        "currentRoomId": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^[A-Z0-9\\-]*$",
+          "description": "Current active room code, or empty string."
+        },
+        "currentRoomName": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Current active room name, or empty string."
+        },
+        "currentRoomHasPassword": {
+          "type": "boolean",
+          "description": "Whether the current room requires a password."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last presence update."
+        }
+      },
+      "required": [
+        "uid",
+        "pseudo",
+        "friendCode",
+        "presence",
+        "currentRoomId",
+        "currentRoomName",
+        "currentRoomHasPassword",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FriendCodeLookup": {
+      "title": "FriendCodeLookup",
+      "description": "Exact-match friend code directory mapping ANT-XXXX codes to non-PII user summaries.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "pseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Owner nickname."
+        },
+        "friendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Exact friend code matching the document ID."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "pseudo", "friendCode", "createdAt", "updatedAt"]
+    },
+    "FriendLink": {
+      "title": "FriendLink",
+      "description": "Mutual friendship edge stored in each user's friends subcollection.",
+      "type": "object",
+      "properties": {
+        "friendUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the linked friend."
+        },
+        "pseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Cached nickname of the friend."
+        },
+        "friendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Friend code of the linked friend."
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Accepted friend request document ID authorizing this friendship."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when friendship was established."
+        }
+      },
+      "required": ["friendUid", "pseudo", "friendCode", "requestId", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Pending, accepted, or declined friend request between two players.",
+      "type": "object",
+      "properties": {
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Sender UID."
+        },
+        "fromPseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Sender nickname."
+        },
+        "fromFriendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Sender friend code."
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Recipient UID."
+        },
+        "toPseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Recipient nickname."
+        },
+        "toFriendCode": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 12,
+          "pattern": "^ANT-[A-Z0-9]{4,8}$",
+          "description": "Recipient friend code."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"],
+          "description": "Workflow state of the friend request."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "fromUid",
+        "fromPseudo",
+        "fromFriendCode",
+        "toUid",
+        "toPseudo",
+        "toFriendCode",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LobbyRoom": {
+      "title": "LobbyRoom",
+      "description": "Centralized multiplayer room entry synced with WebRTC P2P sessions, supporting optional salted password hashes.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9\\-]+$",
+          "description": "Short uppercase room code used for P2P PeerJS signaling."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Human-readable room name."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Host Firebase Auth UID."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Host display nickname."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["waves", "pvp", "ctf"],
+          "description": "Configured multiplayer game mode."
+        },
+        "waveLimit": {
+          "type": "number",
+          "description": "Wave count limit for waves mode (1 to 999)."
+        },
+        "flagScoreLimit": {
+          "type": "number",
+          "description": "Relic score limit for CTF mode (1 to 20)."
+        },
+        "playerCount": {
+          "type": "number",
+          "description": "Current connected player count (1 to 4)."
+        },
+        "maxPlayers": {
+          "type": "number",
+          "description": "Maximum allowed players (2 to 4)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["lobby", "playing", "ended"],
+          "description": "Room lifecycle state."
+        },
+        "hasPassword": {
+          "type": "boolean",
+          "description": "True if a room password is required to join."
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^([a-f0-9]{64})?$",
+          "description": "Salted SHA-256 hex digest of the room password, or empty string when public."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last host heartbeat/update."
+        }
+      },
+      "required": [
+        "roomId",
+        "name",
+        "hostUid",
+        "hostName",
+        "mode",
+        "waveLimit",
+        "flagScoreLimit",
+        "playerCount",
+        "maxPlayers",
+        "status",
+        "hasPassword",
+        "passwordHash",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomInvite": {
+      "title": "RoomInvite",
+      "description": "Direct invitation from a friend to join an active multiplayer lobby.",
+      "type": "object",
+      "properties": {
+        "fromUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Inviter UID."
+        },
+        "fromPseudo": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 16,
+          "description": "Inviter nickname."
+        },
+        "toUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Invited friend UID."
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9\\-]+$",
+          "description": "Target room code."
+        },
+        "roomName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Target room display name."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["waves", "pvp", "ctf"],
+          "description": "Target room game mode."
+        },
+        "hasPassword": {
+          "type": "boolean",
+          "description": "Whether the room is password-protected."
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^([a-f0-9]{64})?$",
+          "description": "Salted SHA-256 room pass digest shared privately with the invited friend."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted", "declined"],
+          "description": "Invitation state."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "fromUid",
+        "fromPseudo",
+        "toUid",
+        "roomId",
+        "roomName",
+        "mode",
+        "hasPassword",
+        "passwordHash",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Private owner-only account documents containing verified email and friend code."
+    },
+    "/users/{userId}/friends/{friendUid}": {
+      "schema": { "$ref": "#/entities/FriendLink" },
+      "description": "Mutual friendship links under each user, created atomically upon accepting a friend request."
+    },
+    "/profiles/{userId}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Non-PII presence and current room cards readable only by the owner and confirmed friends."
+    },
+    "/friendCodes/{code}": {
+      "schema": { "$ref": "#/entities/FriendCodeLookup" },
+      "description": "Exact-match friend code index allowing single-document lookups without listing users."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend requests keyed deterministically by {fromUid}_{toUid}."
+    },
+    "/lobbies/{roomId}": {
+      "schema": { "$ref": "#/entities/LobbyRoom" },
+      "description": "Centralized directory of open multiplayer lobbies with optional salted password hash."
+    },
+    "/roomInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/RoomInvite" },
+      "description": "Direct friend-to-friend invitations to active rooms, keyed by {roomId}_{toUid}."
+    }
+  }
+}

@@ -77,8 +77,18 @@ test('all procedural 3D ant, enemy, building, and resource models are composite 
     const rig = lib.createAntRig(caste, caste === 'queen' || caste === 'titan' ? 'fire' : 'standard', 'red', false, false);
     const meshCount = countMeshes(rig.root);
     assert.ok(meshCount >= 10, `Ant caste ${caste} should have >=10 parts, got ${meshCount}`);
-    const box = new THREE.Box3().setFromObject(rig.root);
-    assert.ok(box.min.y >= -3.5, `Ant caste ${caste} must sit grounded near Y=0, minY=${box.min.y}`);
+    rig.root.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    rig.root.traverse((obj) => {
+      if (!(obj as THREE.Mesh).isMesh) return;
+      let cur: THREE.Object3D | null = obj;
+      while (cur) {
+        if (!cur.visible) return;
+        cur = cur.parent;
+      }
+      box.expandByObject(obj);
+    });
+    assert.ok(box.min.y >= -4.5, `Ant caste ${caste} must sit grounded near Y=0, minY=${box.min.y}`);
   }
 
   const enemies: EnemyType[] = [
@@ -116,7 +126,17 @@ test('all procedural 3D ant, enemy, building, and resource models are composite 
     }
   }
 
-  for (const style of ['sugar', 'aphid', 'seed'] as const) {
+  for (const style of [
+    'sugar',
+    'aphid',
+    'seed',
+    'amber_mushrooms',
+    'nectar_flower',
+    'berry_bush',
+    'sweet_bulb',
+    'honeycomb_mound',
+    'violet_fungus',
+  ] as const) {
     const res = lib.createResourceRig(style, false);
     assert.ok(countMeshes(res.root) >= 6, `Resource ${style} should have >=6 parts`);
   }

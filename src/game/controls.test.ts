@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { AntColonyEngine } from './engine';
+import { AntColonyEngine, CONTROL_GROUP_SLOTS, MAX_CONTROL_GROUPS, isValidControlGroupSlot } from './engine';
 import { BUILDING_CONFIGS } from './rules';
 
 function createMockCanvas(): HTMLCanvasElement {
@@ -189,14 +189,30 @@ describe('Upgraded RTS Controls & Hotkeys', () => {
     assert.strictEqual(engine.pendingBuilds.length, 0, 'Pending build should cancel cleanly');
     assert.strictEqual(engine.colonyResources.food, 200, 'Cancelling pending build must refund 100% food');
 
-    // 3. Re-order and move Queen close to site -> builds on arrival
+    // 3. Re-order and move Queen close to site -> starts synchronized 5-second staged construction
     assert.strictEqual(engine.orderQueenToBuild('harvester', targetCol, targetRow, false), true);
     queen.x = targetTile.x + 30 + 20;
     queen.y = targetTile.y + 30;
     (engine as any).updateAnts(0.05);
     assert.strictEqual(engine.pendingBuilds.length, 0, 'Pending build should be consumed upon Queen arrival');
-    assert.strictEqual(engine.buildings.length, 1, 'Building must be constructed when Queen arrives');
-    assert.strictEqual(engine.buildings[0].type, 'harvester');
+    assert.strictEqual(engine.buildings.length, 1, 'Building must begin constructing when Queen arrives');
+    const nest = engine.buildings[0];
+    assert.strictEqual(nest.type, 'harvester');
+    assert.strictEqual(nest.isConstructing, true, 'Harvest Nest must enter 5-second staged construction');
+    assert.strictEqual(nest.constructionDuration, 5.0, 'Harvest Nest construction must last 5.0 seconds');
+    assert.strictEqual(queen.lastBuildDuration, 5.0, 'Queen bio-weaving animation must match 5.0 seconds');
+
+    // Mid-construction (2.5s): progress ~50%, worker not spawned yet
+    (engine as any).updateBuildings(2.5);
+    assert.strictEqual(nest.isConstructing, true);
+    assert.ok((nest.constructionProgress ?? 0) >= 0.49 && (nest.constructionProgress ?? 0) <= 0.51);
+    assert.strictEqual(nest.spawnedUnitIds.length, 0, 'Worker should wait until 5s construction finishes');
+
+    // Complete construction (another 2.6s): isConstructing = false, worker emerges
+    (engine as any).updateBuildings(2.6);
+    assert.strictEqual(nest.isConstructing, false);
+    assert.strictEqual(nest.constructionProgress, 1);
+    assert.strictEqual(nest.spawnedUnitIds.length, 1, 'Dedicated forager worker should emerge at 5s completion');
   });
 
   it('ALL units (Queen, Soldier, Harvester Worker, Temp Guard) can be pulled out of combat immediately', () => {
@@ -369,5 +385,88 @@ describe('Upgraded RTS Controls & Hotkeys', () => {
       assert.strictEqual(engine.handleHotKey(code), true, `${code} should be handled`);
       assert.strictEqual(queen.selected, true, `${code} should immediately select the Queen`);
     }
+  });
+
+  it('Control Groups support Shift+1..9/0 (strictly 10 slots max), append/replace/steal/clear, and building slots', () => {
+    const engine = createTestEngine();
+    const cx = engine.worldWidth / 2;
+    const cy = engine.worldHeight / 2;
+
+    assert.strictEqual(CONTROL_GROUP_SLOTS.length, 10);
+    assert.strictEqual(MAX_CONTROL_GROUPS, 10);
+    assert.deepStrictEqual([...CONTROL_GROUP_SLOTS], [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]);
+    assert.strictEqual(isValidControlGroupSlot(0), true);
+    assert.strictEqual(isValidControlGroupSlot(9), true);
+    assert.strictEqual(isValidControlGroupSlot(10), false);
+    assert.strictEqual(isValidControlGroupSlot(-1), false);
+
+    const s1 = engine.createAnt('soldier', cx, cy);
+    const s2 = engine.createAnt('soldier', cx + 15, cy);
+    const sp1 = engine.createAnt('spitter', cx + 30, cy);
+    engine.ants.push(s1, s2, sp1);
+
+    // Out-of-range slots (> 9 or < 0) are strictly ignored
+    engine.ants.forEach((a) => (a.selected = a.id === s1.id));
+    assert.strictEqual(engine.assignControlGroup(10, false), 0);
+    assert.strictEqual(engine.assignControlGroup(-1, false), 0);
+
+    // Shift+1 creates group 1 with s1; Shift+1 with s2 appends s2 into group 1
+    assert.strictEqual(engine.handleHotKey('Digit1', { shiftKey: true }), true);
+    assert.strictEqual(engine.getControlGroupCounts()[1], 1);
+
+    engine.ants.forEach((a) => (a.selected = a.id === s2.id));
+    assert.strictEqual(engine.handleHotKey('Digit1', { shiftKey: true }), true);
+    assert.strictEqual(engine.getControlGroupCounts()[1], 2);
+
+    // Shift+0 binds slot 0 (10th slot) with sp1
+    engine.ants.forEach((a) => (a.selected = a.id === sp1.id));
+    assert.strictEqual(engine.handleHotKey('Digit0', { shiftKey: true }), true);
+    assert.strictEqual(engine.getControlGroupCounts()[0], 1);
+    assert.strictEqual(engine.isControlGroupSelected(0), true);
+
+    // Recall group 1 via Digit1 -> selects s1 + s2
+    assert.strictEqual(engine.handleHotKey('Digit1'), true);
+    assert.strictEqual(s1.selected, true);
+    assert.strictEqual(s2.selected, true);
+    assert.strictEqual(sp1.selected, false);
+    assert.strictEqual(engine.isControlGroupSelected(1), true);
+    assert.strictEqual(engine.isControlGroupSelected(0), false);
+
+    // Recall group 0 via Digit0 -> selects sp1
+    assert.strictEqual(engine.handleHotKey('Digit0'), true);
+    assert.strictEqual(sp1.selected, true);
+    assert.strictEqual(s1.selected, false);
+
+    // Shift+6..9 work cleanly across all 10 slots
+    engine.ants.forEach((a) => (a.selected = a.id === s1.id));
+    assert.strictEqual(engine.handleHotKey('Digit6', { shiftKey: true }), true);
+    assert.strictEqual(engine.handleHotKey('Digit9', { shiftKey: true }), true);
+    assert.strictEqual(engine.getControlGroupCounts()[6], 1);
+    assert.strictEqual(engine.getControlGroupCounts()[9], 1);
+
+    // Clear group 6
+    assert.strictEqual(engine.clearControlGroup(6), true);
+    assert.strictEqual(engine.getControlGroupCounts()[6], undefined);
+
+    // Building binding via Shift+5 and recall via Digit5
+    const tile = engine.getTile(15, 15);
+    if (tile) {
+      tile.blocked = false;
+      tile.hasMucus = true;
+    }
+    engine.colonyResources.food = 1000;
+    assert.strictEqual(engine.constructBuilding('soldier_chamber', 15, 15), true);
+    const barracks = engine.buildings.find((b) => b.type === 'soldier_chamber')!;
+    engine.ants.forEach((a) => (a.selected = false));
+    engine.selectedBuilding = barracks;
+    assert.strictEqual(engine.handleHotKey('Digit5', { shiftKey: true }), true);
+    assert.strictEqual(engine.getControlGroupCounts()[5], 1);
+
+    // Deselect building, then recall with Digit5
+    engine.selectedBuilding = null;
+    assert.strictEqual(engine.handleHotKey('Digit5'), true);
+    const recalledBuilding = engine.selectedBuilding as { id: string } | null;
+    assert.strictEqual(recalledBuilding?.id, barracks.id);
+    assert.strictEqual(engine.isControlGroupSelected(5), true);
   });
 });

@@ -58,6 +58,8 @@ import {
   calculateSupportMitigationRatio,
   getSupportLinkUpgradeCost,
   calculateSupportMaxLinks,
+  HEAVY_SPITTER_MORPH_COST,
+  HEAVY_SPITTER_MORPH_DURATION,
 } from '../game/rules';
 import {
   DEFAULT_KEYBINDS,
@@ -74,6 +76,7 @@ import {
   Dna,
   Droplets,
   EyeOff,
+  Flag,
   Flame,
   Hammer,
   HeartPulse,
@@ -89,6 +92,7 @@ import {
   Swords,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 
 export type CommandSubmenu = 'root' | 'build' | 'upgrades';
@@ -109,6 +113,9 @@ interface CommandCardProps {
   queenMiningMode?: boolean;
   commandCursor: 'attack_move' | 'patrol' | 'move' | 'break_wall' | null;
   supportLinkSourceId?: string | null;
+  rallyPointSourceId?: string | null;
+  rallyPlacementMode?: 'rally' | 'patrol' | null;
+  patrolDraftCount?: number;
   storageDepotCount?: number;
   harvesterCount?: number;
   harvesterBuiltCount?: number;
@@ -160,6 +167,9 @@ export const CommandCard: React.FC<CommandCardProps> = ({
   queenMiningMode = true,
   commandCursor,
   supportLinkSourceId = null,
+  rallyPointSourceId = null,
+  rallyPlacementMode = null,
+  patrolDraftCount = 0,
   storageDepotCount = 0,
   harvesterCount = 0,
   harvesterBuiltCount = 0,
@@ -584,6 +594,63 @@ export const CommandCard: React.FC<CommandCardProps> = ({
                   : undefined,
           onClick: () => engine?.upgradeBuildingAntCapacity(b.id),
         };
+        const isPlacingClassicRally = rallyPointSourceId === b.id && rallyPlacementMode === 'rally';
+        const isPlacingPatrol = rallyPointSourceId === b.id && rallyPlacementMode === 'patrol';
+        const patrolCount = b.patrolRallyPoints?.length || 0;
+        slots[2] = {
+          id: 'building-rally-point',
+          label: isPlacingClassicRally ? 'Annuler' : 'Rallier',
+          sublabel: isPlacingClassicRally ? 'CARTE' : b.rallyPoint ? 'ACTIF' : 'POINT',
+          icon: <Flag className="w-4 h-4 text-amber-200" />,
+          variant: 'orange',
+          active: isPlacingClassicRally || Boolean(b.rallyPoint),
+          title: 'Point de ralliement classique (ou Clic Droit sur PC)',
+          tooltipTitle: 'Point de Ralliement Classique',
+          tooltipMeta: b.rallyPoint ? 'Ralliement actif · Clic Droit pour déplacer' : 'Rassemblement simple (1 point)',
+          tooltipDesc:
+            'Les nouvelles unités rejoignent ce point en attaquant sur le trajet puis gardent la position (sans patrouiller).',
+          onClick: () => engine?.enterRallyPointMode(b.id, 'rally'),
+        };
+        slots[3] = {
+          id: 'building-patrol-rally',
+          label: isPlacingPatrol ? (patrolDraftCount >= 2 ? 'Terminer' : 'Annuler') : 'Patr.',
+          topRight: patrolCount >= 2 ? `${patrolCount} pts` : undefined,
+          sublabel: isPlacingPatrol
+            ? patrolDraftCount === 0
+              ? 'PT A/B'
+              : patrolDraftCount === 1
+                ? 'PT B'
+                : `${patrolDraftCount} PTS`
+            : patrolCount >= 2
+              ? `A→${String.fromCharCode(64 + patrolCount)}`
+              : 'A→B',
+          icon: <Repeat className="w-4 h-4 text-sky-200" />,
+          variant: 'blue',
+          active: isPlacingPatrol || patrolCount >= 2,
+          title: 'Définir une route de patrouille multi-points (min. 2 points : A → B → C → D)',
+          tooltipTitle: 'Patrouille Multi-Points (A → B → C → D)',
+          tooltipMeta:
+            patrolCount >= 2
+              ? `Circuit actif : ${patrolCount} points (A → ${String.fromCharCode(64 + patrolCount)})`
+              : '2 points minimum requis (le point A seul ne suffit pas)',
+          tooltipDesc:
+            'Posez au moins 2 points (A, B, puis C, D...) sur la carte : les unités produites patrouilleront en boucle entre ces points.',
+          onClick: () => engine?.enterRallyPointMode(b.id, 'patrol'),
+        };
+        if (b.rallyPoint || patrolCount >= 2) {
+          slots[4] = {
+            id: 'building-clear-rally',
+            label: 'Retirer',
+            sublabel: patrolCount >= 2 ? 'PATR.' : 'RALL.',
+            icon: <X className="w-4 h-4 text-stone-200" />,
+            variant: 'neutral',
+            title: 'Retirer le point de ralliement ou la route de patrouille',
+            tooltipTitle: 'Retirer Ralliement / Patrouille',
+            tooltipMeta: 'Garde locale par défaut',
+            tooltipDesc: 'Supprime le ralliement et la patrouille : les prochaines unités resteront autour du bâtiment.',
+            onClick: () => engine?.clearBuildingRallyPoint(b.id),
+          };
+        }
       } else if (b.type === 'titan_chamber') {
         slots[0] = {
           id: 'titan-select',
@@ -630,6 +697,63 @@ export const CommandCard: React.FC<CommandCardProps> = ({
                 : undefined,
           onClick: () => engine?.buyTitan(b.id),
         };
+        const isPlacingClassicRally = rallyPointSourceId === b.id && rallyPlacementMode === 'rally';
+        const isPlacingPatrol = rallyPointSourceId === b.id && rallyPlacementMode === 'patrol';
+        const patrolCount = b.patrolRallyPoints?.length || 0;
+        slots[2] = {
+          id: 'building-rally-point',
+          label: isPlacingClassicRally ? 'Annuler' : 'Rallier',
+          sublabel: isPlacingClassicRally ? 'CARTE' : b.rallyPoint ? 'ACTIF' : 'POINT',
+          icon: <Flag className="w-4 h-4 text-amber-200" />,
+          variant: 'orange',
+          active: isPlacingClassicRally || Boolean(b.rallyPoint),
+          title: 'Point de ralliement classique (ou Clic Droit sur PC)',
+          tooltipTitle: 'Point de Ralliement Classique',
+          tooltipMeta: b.rallyPoint ? 'Ralliement actif · Clic Droit pour déplacer' : 'Rassemblement simple (1 point)',
+          tooltipDesc:
+            'Les Titans éclos rejoignent ce point en attaquant sur le trajet puis gardent la position (sans patrouiller).',
+          onClick: () => engine?.enterRallyPointMode(b.id, 'rally'),
+        };
+        slots[3] = {
+          id: 'building-patrol-rally',
+          label: isPlacingPatrol ? (patrolDraftCount >= 2 ? 'Terminer' : 'Annuler') : 'Patr.',
+          topRight: patrolCount >= 2 ? `${patrolCount} pts` : undefined,
+          sublabel: isPlacingPatrol
+            ? patrolDraftCount === 0
+              ? 'PT A/B'
+              : patrolDraftCount === 1
+                ? 'PT B'
+                : `${patrolDraftCount} PTS`
+            : patrolCount >= 2
+              ? `A→${String.fromCharCode(64 + patrolCount)}`
+              : 'A→B',
+          icon: <Repeat className="w-4 h-4 text-sky-200" />,
+          variant: 'blue',
+          active: isPlacingPatrol || patrolCount >= 2,
+          title: 'Définir une route de patrouille multi-points (min. 2 points : A → B → C → D)',
+          tooltipTitle: 'Patrouille Multi-Points (A → B → C → D)',
+          tooltipMeta:
+            patrolCount >= 2
+              ? `Circuit actif : ${patrolCount} points (A → ${String.fromCharCode(64 + patrolCount)})`
+              : '2 points minimum requis (le point A seul ne suffit pas)',
+          tooltipDesc:
+            'Posez au moins 2 points (A, B, puis C, D...) sur la carte : les Titans éclos patrouilleront en boucle entre ces points.',
+          onClick: () => engine?.enterRallyPointMode(b.id, 'patrol'),
+        };
+        if (b.rallyPoint || patrolCount >= 2) {
+          slots[4] = {
+            id: 'building-clear-rally',
+            label: 'Retirer',
+            sublabel: patrolCount >= 2 ? 'PATR.' : 'RALL.',
+            icon: <X className="w-4 h-4 text-stone-200" />,
+            variant: 'neutral',
+            title: 'Retirer le point de ralliement ou la route de patrouille',
+            tooltipTitle: 'Retirer Ralliement / Patrouille',
+            tooltipMeta: 'Garde locale par défaut',
+            tooltipDesc: 'Supprime le ralliement et la patrouille : les prochains Titans resteront autour de la chambre.',
+            onClick: () => engine?.clearBuildingRallyPoint(b.id),
+          };
+        }
       } else if (b.type === 'storage_depot') {
         const queueFull = localQueue.length >= MAX_RESEARCH_QUEUE;
         const workerLvl = b.storageWorkerLevel || 0;
@@ -1182,6 +1306,41 @@ export const CommandCard: React.FC<CommandCardProps> = ({
         tooltipDesc:
           'Active le mode casse-mur pour les Soldats et Ouvrières sélectionnés (accès frontal ou diagonal). Les dégâts sur le mur dépendent du niveau d’amélioration de la colonie.',
         onClick: () => engine?.setCommandCursor(commandCursor === 'break_wall' ? null : 'break_wall'),
+      };
+    }
+
+    const selectedSpitters = selectedAnts.filter((a) => a.caste === 'spitter' && a.hp > 0);
+    if (selectedSpitters.length > 0) {
+      const eligibleBase = selectedSpitters.filter(
+        (a) => a.spitterForm !== 'heavy' && !a.isMorphing
+      );
+      const morphingCount = selectedSpitters.filter((a) => a.isMorphing).length;
+      const heavyCount = selectedSpitters.filter((a) => a.spitterForm === 'heavy').length;
+      const morphSlot = hasWallBreakerSelected ? 6 : 5;
+      const allHeavy = eligibleBase.length === 0 && morphingCount === 0 && heavyCount > 0;
+      const allMorphing = eligibleBase.length === 0 && morphingCount > 0;
+
+      slots[morphSlot] = {
+        id: 'morph-heavy-spitter',
+        label: allMorphing ? 'Mutation' : allHeavy ? 'Lourd ✓' : 'Artilleur',
+        sublabel: allMorphing ? 'ŒUF' : allHeavy ? 'FORME 2' : `${HEAVY_SPITTER_MORPH_DURATION}s`,
+        topRight: eligibleBase.length > 0 ? `${HEAVY_SPITTER_MORPH_COST} N` : undefined,
+        icon: <Dna className="w-4 h-4 text-lime-200" />,
+        variant: 'orange',
+        active: allMorphing || allHeavy,
+        disabled: eligibleBase.length === 0 || resources.food < HEAVY_SPITTER_MORPH_COST,
+        title: allHeavy
+          ? 'Déjà muté en Artilleur Lourd (canon dorsal)'
+          : allMorphing
+            ? 'Mutation en cours dans le cocon-œuf'
+            : `Muter en Artilleur Lourd (${HEAVY_SPITTER_MORPH_COST} N · ${HEAVY_SPITTER_MORPH_DURATION}s)`,
+        tooltipTitle: 'Muter : Artilleur Lourd',
+        tooltipMeta: allHeavy
+          ? 'Forme 2 active'
+          : `${HEAVY_SPITTER_MORPH_COST} N · ${HEAVY_SPITTER_MORPH_DURATION}s (Œuf-Cocon)`,
+        tooltipDesc:
+          'Enferme le Cracheur dans un œuf-cocon pour le transformer en Artilleur Lourd avec canon dorsal à mortier d’acide (+75 PV, portée +75, dégâts ×1,7 et éclaboussure de zone). À sa mort, le nid réengendre un Cracheur de base.',
+        onClick: () => engine?.morphSelectedSpittersToHeavy(),
       };
     }
   }

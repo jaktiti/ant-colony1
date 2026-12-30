@@ -59,8 +59,8 @@ export interface Room {
 const app = express();
 app.use(express.json());
 
-// Enable permissive CORS for remote players connecting across preview/dev origins
-app.use((req, res, next) => {
+// Enable permissive CORS on /api endpoints only
+app.use('/api', (req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
@@ -706,27 +706,82 @@ wss.on('connection', (ws) => {
   ws.on('error', handleDisconnect);
 });
 
-// Mount Vite or Static Frontend
+function getLatestMtimeMs(targetPath: string): number {
+  let latest = 0;
+  try {
+    const stat = fs.statSync(targetPath);
+    if (stat.isFile()) return stat.mtimeMs;
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+        if (entry.name.endsWith('.test.ts') || entry.name === 'node_modules' || entry.name === 'dist') {
+          continue;
+        }
+        const m = getLatestMtimeMs(path.join(targetPath, entry.name));
+        if (m > latest) latest = m;
+      }
+    }
+  } catch {
+    // ignore missing paths
+  }
+  return latest;
+}
+
+// Mount Static Compiled Bundle (production or HMR-disabled preview) or Vite Dev Middleware
 async function startServer() {
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
-      });
+  const distPath = path.resolve(process.cwd(), 'dist');
+  const distIndex = path.join(distPath, 'index.html');
+  const wantsCompiledDist = isProd || process.env.DISABLE_HMR === 'true';
+
+  if (wantsCompiledDist) {
+    const distMtime = fs.existsSync(distIndex) ? fs.statSync(distIndex).mtimeMs : 0;
+    const latestSrcMtime = Math.max(
+      getLatestMtimeMs(path.resolve(process.cwd(), 'src')),
+      getLatestMtimeMs(path.resolve(process.cwd(), 'index.html')),
+      getLatestMtimeMs(path.resolve(process.cwd(), 'vite.config.ts'))
+    );
+    if (distMtime === 0 || latestSrcMtime > distMtime) {
+      console.log('[Ant Colony Server] Rebuilding stale dist/ bundle before serving...');
+      const { build } = await import('vite');
+      await build({ logLevel: 'warn' });
     }
   }
 
+  const serveCompiledDist = wantsCompiledDist && fs.existsSync(distIndex);
+
+  if (serveCompiledDist) {
+    app.use(
+      '/assets',
+      express.static(path.join(distPath, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        setHeaders(res, filePath) {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(distIndex);
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, allowedHosts: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Ant Colony Server] Running on http://0.0.0.0:${PORT} in ${isProd ? 'production' : 'development'} mode`);
+    console.log(
+      `[Ant Colony Server] Running on http://0.0.0.0:${PORT} (${serveCompiledDist ? 'compiled-dist' : 'vite-dev'} mode)`
+    );
   });
 }
 

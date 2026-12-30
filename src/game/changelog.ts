@@ -28,7 +28,7 @@ export interface ReleaseNoteEntry {
 }
 
 export const CHANGELOG_CATEGORY_LABELS: Record<ChangelogCategory, string> = {
-  nouveaute: 'Nouveau bâtiment',
+  nouveaute: 'Nouveauté',
   amelioration: 'Amélioration',
   equilibrage: 'Équilibrage',
   correctif: 'Correctif',
@@ -39,6 +39,60 @@ export const CHANGELOG_CATEGORY_LABELS: Record<ChangelogCategory, string> = {
  * Éditez / ajoutez vos notes de patch ici à chaque mise à jour !
  */
 export const CHANGELOG_ENTRIES: ReleaseNoteEntry[] = [
+  {
+    version: '1.1.0',
+    date: 'Mise à jour 1.1.0',
+    headline: 'Refonte 3D Majeure, Patrouilles Multi-Points & Groupes de Contrôle 1–0',
+    intro:
+      'La colonie franchit un cap visuel et tactique : nouveaux modèles 3D et animations organiques pour les bâtiments, unités et décors rocheux, liens de soutien animés et corrigés sur Android, ralliement classique + patrouilles multi-points (A → B → C → D) et 10 groupes de contrôle PC.',
+    items: [
+      {
+        title: 'Refonte 3D des Bâtiments, Unités & Décors Rocheux',
+        category: 'nouveaute',
+        summary:
+          'Nouveaux modèles 3D détaillés et animations vivantes pour la majorité des structures de la colonie, des unités de combat et du terrain.',
+        details: [
+          'Bâtiments animés : nouvelles animations de construction, d’amélioration et de respiration organique pour la Tourelle de Défense, le Grenier de Stockage, la Caserne de Soldats (avec œuf de production visible), le Repaire de Cracheurs, le Bastion de Soutien et le Nid de Défense.',
+          'Unités retravaillées : nouvelles animations d’attente et d’attaque propres au Soldat, au Titan, au Cracheur (projectile revisité avec effet de recul) et aux Larves Explosives / Chancres du Nid de Défense.',
+          'Mutation Cracheur Artilleur Lourd : améliorez un Cracheur sur le terrain pour déclencher sa mutation en œuf/cocon vers la forme lourde à canon dorsal (si un Artilleur Lourd meurt, il faudra refaire muter un nouveau Cracheur).',
+          'Terrain et ressources : nouvelles plantes de ressources et remplacement des anciens blocs de terre par des blocs de roche sculptés.',
+        ],
+      },
+      {
+        title: 'Bastion de Soutien : Variantes Visuelles, Liens Animés & Correctif Android',
+        category: 'amelioration',
+        summary:
+          'Les liaisons de soutien s’intègrent directement à l’apparence des bâtiments protégés et fonctionnent désormais de façon fiable sur Android.',
+        details: [
+          'Intégration visuelle & état actif/terne : les bâtiments liés adoptent une variante dédiée avec une liaison animée lorsqu’ils sont soutenus (et un effet supplémentaire sur les Tourelles soutenues). Si la réserve du Bastion s’épuise, la liaison devient terne pour signaler la coupure.',
+          'Animations de soutien : le Bastion s’anime distinctement lorsqu’il absorbe des dégâts pour ses alliés ou lorsqu’il s’améliore.',
+          'Correctif tactile Android : l’activation et la suppression des liens de soutien sur bâtiments adjacents répondent désormais exactement comme sur PC.',
+        ],
+      },
+      {
+        title: 'Point de Ralliement Classique & Patrouille Multi-Points (A → B → C → D)',
+        category: 'nouveaute',
+        summary:
+          'Deux ordres de ralliement distincts sur la Caserne de Soldats, le Repaire de Cracheurs et la Chambre des Titans, compatibles PC et Android.',
+        details: [
+          'Point de ralliement classique (Rallier / Clic droit) : drapeau ambré unique vers lequel les nouvelles unités se déplacent en attaque-mouvement avant de tenir la position.',
+          'Patrouille multi-points (Patr.) : placez de 2 à 8 points (A, B, C, D…). Le premier point A seul n’active pas encore la patrouille ; dès le deuxième point posé, les unités produites patrouillent en boucle stricte entre les points placés.',
+          'Bouton Retirer dédié pour effacer instantanément un ralliement classique ou un circuit de patrouille actif.',
+        ],
+      },
+      {
+        title: 'Groupes de Contrôle 1 à 0 (PC / Windows)',
+        category: 'nouveaute',
+        summary:
+          'Jusqu’à 10 groupes de contrôle (1, 2, 3, 4, 5, 6, 7, 8, 9, 0) intégrés dans la zone centrale de l’interface bureau.',
+        details: [
+          'Raccourcis clavier PC : Shift + 1..0 pour créer ou ajouter au groupe, Ctrl + 1..0 pour remplacer, Alt + 1..0 pour voler depuis un autre groupe, et 1..0 pour rappeler (double appui pour centrer la caméra).',
+          'Barre centrale Windows : les 10 emplacements s’affichent proprement au-dessus du panneau central (clic pour sélectionner, clic droit pour vider).',
+          'Expérience Android dédiée : aucun raccourci clavier n’est affiché sur Android afin de préserver la variante tactile déjà en place.',
+        ],
+      },
+    ],
+  },
   {
     version: '1.0.9',
     date: 'Mise à jour 1.0.9',

@@ -642,4 +642,82 @@ test('Wall breaking requires explicit Break Wall mode, works diagonally on conta
   assert.equal(wallTile.blocked, false, 'Soldier finishes breaking wall cleanly');
 });
 
+test('Wall-break attack animation never triggers early while walking toward a distant block; it triggers only right in front of the block', () => {
+  const engine = new AntColonyEngine(
+    createMockCanvasForEngine(),
+    { onStateUpdate: () => {}, onGameOver: () => {}, onVictory: () => {} },
+    { mapSize: 'small', mapLayout: 'random' }
+  );
+
+  const queen = engine.ants.find((a) => a.caste === 'queen')!;
+  engine.ants.forEach((a) => (a.selected = a.id === queen.id));
+
+  // Find a breakable wall tile at least 180px away from the Queen
+  const farWall = engine.mapTiles.find(
+    (t) =>
+      t.blocked &&
+      t.maxHp > 0 &&
+      t.maxHp < 9999 &&
+      Math.hypot(t.x + 30 - queen.x, t.y + 30 - queen.y) > 180
+  )!;
+  assert.ok(farWall, 'Should find a breakable wall tile far from the Queen');
+
+  // Case 1: Mining Mode OFF (continuous breaking)
+  engine.queenMiningMode = false;
+  queen.lastAttackTime = 0;
+  engine.issueBreakWallOrder(farWall.x + 30, farWall.y + 30, false);
+  assert.equal(queen.targetTileKey, `${farWall.col},${farWall.row}`);
+  assert.equal(queen.state, 'moving', 'Queen must stay in moving state immediately after ordering a distant wall break');
+  assert.equal(queen.lastAttackTime, 0, 'Queen must NOT trigger attack strike while far from the wall');
+
+  // Tick a few walking steps while still far from the wall
+  for (let i = 0; i < 10; i++) {
+    (engine as unknown as { updateAnts: (dt: number) => void }).updateAnts(0.05);
+  }
+  assert.equal(
+    isWithinWallBreakReach(queen.x, queen.y, queen.radius, farWall.x, farWall.y, 60),
+    false,
+    'Queen should still be far from the target wall after 0.5s'
+  );
+  assert.equal(queen.state, 'moving', 'Queen must remain in moving state (no digging/attack animation) while walking toward the block');
+
+  // Even at 32px in front of the block face, Queen must STILL be walking closer (no premature slashing!)
+  queen.x = farWall.x - 32;
+  queen.y = farWall.y + 30;
+  (engine as unknown as { updateAnts: (dt: number) => void }).updateAnts(0.05);
+  assert.equal(queen.state, 'moving', 'Queen must still be moving at 32px before the block face');
+
+  // Move Queen right in front of the block face (22px) -> now she switches to 'digging'
+  queen.x = farWall.x - 22;
+  queen.y = farWall.y + 30;
+  (engine as unknown as { updateAnts: (dt: number) => void }).updateAnts(0.05);
+  assert.equal(queen.state, 'digging', 'Queen must switch to digging state once right in front of the block');
+
+  // Case 2: Mining Mode ON (instant smash with 20 energy) on another far wall
+  const farWall2 = engine.mapTiles.find(
+    (t) =>
+      t.blocked &&
+      t.maxHp > 0 &&
+      t.maxHp < 9999 &&
+      t !== farWall &&
+      Math.hypot(t.x + 30 - queen.x, t.y + 30 - queen.y) > 180
+  )!;
+  assert.ok(farWall2, 'Should find a second distant breakable wall');
+  engine.queenMiningMode = true;
+  queen.energy = 100;
+  queen.lastAttackTime = 0;
+  engine.issueBreakWallOrder(farWall2.x + 30, farWall2.y + 30, false);
+  assert.equal(queen.state, 'moving', 'Mining-mode Queen must stay moving while walking to a distant wall');
+  assert.equal(queen.lastAttackTime, 0, 'Mining-mode Queen must NOT slash early while far from the wall');
+  assert.equal(farWall2.blocked, true, 'Distant wall must remain intact until Queen reaches it');
+
+  // Place Queen right in front of farWall2 (22px) -> strike triggers & block breaks right at the face
+  queen.x = farWall2.x - 22;
+  queen.y = farWall2.y + 30;
+  (engine as unknown as { updateAnts: (dt: number) => void }).updateAnts(0.05);
+  assert.equal(farWall2.blocked, false, 'Wall breaks once Queen arrives right in front of it');
+  assert.ok(queen.lastAttackTime > 0, 'Queen melee strike animation triggers right in front of the block');
+});
+
+
 

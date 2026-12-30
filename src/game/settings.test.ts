@@ -164,3 +164,25 @@ test('AntColonyEngine honors custom rebound hotkeys and particle density setting
     (globalThis as { window?: unknown }).window = prevWindow;
   }
 });
+
+test('loadSettings and saveSettings do not throw when window.localStorage getter throws SecurityError', async () => {
+  const { loadSettings, saveSettings } = await import('./settings');
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const restrictedWindow = {};
+  Object.defineProperty(restrictedWindow, 'localStorage', {
+    configurable: true,
+    get() {
+      throw new DOMException('Access is denied for this document.', 'SecurityError');
+    },
+  });
+  (globalThis as { window?: unknown }).window = restrictedWindow;
+
+  try {
+    const loaded = loadSettings();
+    assert.equal(loaded.qualityPreset, 'high');
+    assert.equal(loaded.keybinds.selectQueen, DEFAULT_KEYBINDS.selectQueen);
+    assert.doesNotThrow(() => saveSettings(loaded));
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});

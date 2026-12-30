@@ -39,6 +39,7 @@ export interface AntOrder {
   targetTileKey?: string | null;
   pendingBuildId?: string | null;
   patrolOrigin?: Vector2D | null;
+  patrolWaypoints?: Vector2D[];
   description?: string;
 }
 
@@ -86,8 +87,24 @@ export interface AntEntity {
   commandMode?: AntCommandMode; // SC2 command stance ('move' = strict disengage, 'attack_move', 'hold', 'patrol', 'build', 'auto')
   patrolOrigin?: Vector2D | null; // Origin point for SC2 Patrol loop
   patrolTarget?: Vector2D | null; // Destination point for SC2 Patrol loop
+  patrolWaypoints?: Vector2D[] | null; // Multi-point patrol route [A, B, C, D...] (loops A -> B -> C -> D -> A)
+  patrolWaypointIndex?: number;   // Active waypoint index inside patrolWaypoints
   activeBuildId?: string | null;  // Pending building construction assigned to the Queen
+  lastBuildTime?: number;         // Timestamp (sec) when the Queen constructed a building (triggers 3D build animation)
+  lastBuildDuration?: number;     // Duration (sec) of the Queen's active construction bio-weaving animation (e.g. 5.0s)
+  lastHarvestTime?: number;       // Timestamp (sec) when a Resource Worker harvested/picked up food (triggers 3D harvest animation)
+  lastDepositTime?: number;       // Timestamp (sec) when a Resource Worker deposited food (triggers 3D deposit animation)
+  workerActionTimer?: number;     // Brief visual pause (sec) facing target while completing harvest or deposit animation
+  workerActionStartX?: number;    // Worker X when action pause started (auto-cancels if repositioned or manually ordered)
+  workerActionStartY?: number;    // Worker Y when action pause started
+  workerActionFaceX?: number;     // Target X to face during active harvest or deposit animation
+  workerActionFaceY?: number;     // Target Y to face during active harvest or deposit animation
   depositTargetBuildingId?: string; // Currently reserved Forager Nest target for smart anti-overflow deposit routing
+  spitterForm?: 'base' | 'heavy';   // Spitter evolution form: base ('Cracheur') or mutated ('Cracheur Lourd / Artilleur Lourd')
+  isMorphing?: boolean;             // True while encased in mutation egg cocoon evolving into Heavy Artillery Spitter
+  morphTimer?: number;              // Remaining morph seconds
+  morphDuration?: number;           // Total morph duration in seconds
+  lastMorphCompleteTime?: number;   // Timestamp (sec) when Heavy Spitter broke out of its mutation egg cocoon
 }
 
 export type QueenType = 'standard' | 'fire';
@@ -211,6 +228,7 @@ export interface BuildingEntity {
   spawnInterval: number;
   spawnedUnitIds: string[];
   unitRespawnTimer?: number;                   // Countdown to auto-replenish lost unit
+  lastUnitHatchTime?: number;                  // Timestamp (sec) when this building most recently hatched a soldier/unit
   hasSlowUpgrade: boolean;
   slowRadius: number;
   mode?: 'standard' | 'stealth_worker' | 'passive_siphon'; // For Harvester buildings
@@ -227,7 +245,12 @@ export interface BuildingEntity {
   linkedBuildingIds?: string[];                // Friendly adjacent (<=1 tile) buildings protected by this Support Bastion
   internalFood?: number;                       // Internal fuel food reserve on Support Bastion (required for mitigation)
   internalFoodCapacity?: number;               // Max internal food reserve on Support Bastion
+  lastSupportAbsorbTime?: number;              // Timestamp (sec) when this Support Bastion absorbed damage for a linked building
+  lastSupportAbsorbTargetId?: string;          // ID of the linked building most recently shielded by this Support Bastion
+  lastSupportProtectedTime?: number;           // Timestamp (sec) when this building had incoming damage absorbed by a Support Bastion
   turretAttackTimer?: number;                  // For turret shooting
+  lastTurretAttackTime?: number;               // Timestamp (sec) of most recent turret shot for 3D recoil/muzzle VFX
+  turretAimAngle?: number;                     // Last 2D sim aim angle (rad) when turret fired
   turretRange?: number;
   turretDamage?: number;
   turretDamageLevel?: number;                  // Local turret damage upgrade level (0..4)
@@ -246,6 +269,11 @@ export interface BuildingEntity {
   isProducingTitan?: boolean;                  // True while Titan is being constructed
   titanProductionTimer?: number;               // Remaining seconds for Titan production
   titanProductionDuration?: number;            // Total seconds for Titan production (e.g. 15s)
+  isConstructing?: boolean;                    // True while building is undergoing progressive construction (e.g. 5s)
+  constructionProgress?: number;               // Normalized construction progress in [0..1]
+  constructionDuration?: number;               // Total construction duration in seconds (5.0s for Harvest Nest)
+  rallyPoint?: { x: number; y: number } | null; // Classic single rally point (new units march & guard here)
+  patrolRallyPoints?: Vector2D[];               // Multi-point patrol route (min 2 pts: A -> B -> C -> D -> A)
 }
 
 export interface MapTile {
@@ -305,7 +333,16 @@ export interface EnemyEntity {
 export interface ResourceNode {
   id: string;
   type: ResourceType;
-  visualStyle?: 'sugar' | 'aphid' | 'seed';
+  visualStyle?:
+    | 'sugar'
+    | 'aphid'
+    | 'seed'
+    | 'amber_mushrooms'
+    | 'nectar_flower'
+    | 'berry_bush'
+    | 'sweet_bulb'
+    | 'honeycomb_mound'
+    | 'violet_fungus';
   x: number;
   y: number;
   amount: number;
@@ -322,7 +359,7 @@ export interface Projectile {
   speed: number;
   damage: number;
   isFriendly: boolean;
-  type: 'acid' | 'web' | 'spine' | 'fire' | 'fire_meteor';
+  type: 'acid' | 'acid_heavy' | 'web' | 'spine' | 'fire' | 'fire_meteor';
   life: number;
   maxLife: number;
 }
